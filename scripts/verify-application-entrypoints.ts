@@ -61,6 +61,11 @@ const ROOT_LAUNCHER_POLICIES = new Map<string, LauncherPolicy>([
   ['dev:web', { kind: 'dsh-wrapper', wrapper: 'scripts/dev-web.ts' }],
 ])
 
+/** Explicit Node --import preloads permitted before apps/cli/src/bin.ts in dsh-direct root scripts. */
+const LAUNCHER_PRELOAD_ALLOWLIST = new Map<string, string>([
+  ['packages/host/voice-edge/src/register.ts', 'VoiceEdge Harness runtime interceptor preload'],
+])
+
 const SOURCE_PATTERNS = [
   '*.ts',
   '*.js',
@@ -134,8 +139,33 @@ function referencesDshCli(source: string): boolean {
   return source.includes('apps/cli/src/bin.ts')
 }
 
-function referencesPackageEntry(source: string): boolean {
-  return /packages\/[^/\s'"`]+\/[^/\s'"`]+\/(?:src|lib)\/[^\s'"`]+/.test(source)
+function isAllowedLauncherPreload(source: string, matchIndex: number, matchedPath: string): boolean {
+  if (!LAUNCHER_PRELOAD_ALLOWLIST.has(matchedPath)) return false
+  const prefix = source.slice(0, matchIndex)
+  const importMatch = /(?:^|\s)--import(?:=|\s+)(['"])?(?:\.\/)?$/.exec(prefix)
+  if (importMatch === null) return false
+  const quote = importMatch[1]
+  const endIndex = matchIndex + matchedPath.length
+  if (quote !== undefined) {
+    if (source[endIndex] !== quote) return false
+    const afterQuote = source[endIndex + 1]
+    if (afterQuote !== undefined && !/^\s$/.test(afterQuote)) return false
+  } else {
+    const afterPath = source[endIndex]
+    if (afterPath !== undefined && !/^\s$/.test(afterPath)) return false
+  }
+  const dshCliIndex = source.indexOf('apps/cli/src/bin.ts')
+  if (dshCliIndex === -1 || matchIndex >= dshCliIndex) return false
+  return !/[;&|\r\n]/.test(source.slice(endIndex, dshCliIndex))
+}
+
+function referencesPackageEntry(source: string, options?: { allowLauncherPreloads?: boolean }): boolean {
+  const allowLauncherPreloads = options?.allowLauncherPreloads ?? false
+  for (const match of source.matchAll(/packages\/[^/\s'"`]+\/[^/\s'"`]+\/(?:src|lib)\/[^\s'"`]+/g)) {
+    if (!allowLauncherPreloads) return true
+    if (!isAllowedLauncherPreload(source, match.index, match[0])) return true
+  }
+  return false
 }
 
 function rootLauncherViolations(root: string): string[] {
@@ -154,7 +184,9 @@ function rootLauncherViolations(root: string): string[] {
     const command = typeof commandValue === 'string' ? commandValue : ''
     if (policy.kind === 'dsh-direct') {
       if (!referencesDshCli(command)) failures.push(`package.json scripts.${name}: application launcher script must launch apps/cli/src/bin.ts`)
-      if (referencesPackageEntry(command)) failures.push(`package.json scripts.${name}: application launcher script must not launch a package entry directly`)
+      if (referencesPackageEntry(command, { allowLauncherPreloads: true })) {
+        failures.push(`package.json scripts.${name}: application launcher script must not launch a package entry directly`)
+      }
       continue
     }
     const wrapper = policy.wrapper

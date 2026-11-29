@@ -132,4 +132,191 @@ describe('application entrypoints', () => {
       'package.json scripts.demo:new-app: demo launcher has no explicit dsh or in-process classification',
     ])
   })
+
+  it('[BUG_REPRO] accepts dsh-direct launchers with allowlisted --import preload', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'demo:inspector':
+            'node --import tsx/esm --import ./packages/host/voice-edge/src/register.ts apps/cli/src/bin.ts web --patch ./packages/experimental/inspector/cordis.source.patch.yml',
+          'start:web':
+            'node --import tsx/esm --import ./packages/host/voice-edge/src/register.ts apps/cli/src/bin.ts web',
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([])
+  })
+
+  it('[BUG_REPRO] accepts allowlisted --import= and quoted preload forms', () => {
+    const quotedRoot = fixture()
+    write(
+      quotedRoot,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'demo:inspector': "node --import './packages/host/voice-edge/src/register.ts' apps/cli/src/bin.ts web",
+          'start:web': 'node --import="./packages/host/voice-edge/src/register.ts" apps/cli/src/bin.ts web',
+        },
+      }),
+    )
+    expect(applicationEntrypointViolations(quotedRoot)).toEqual([])
+
+    const equalsRoot = fixture()
+    write(
+      equalsRoot,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'demo:inspector': 'node --import packages/host/voice-edge/src/register.ts apps/cli/src/bin.ts web',
+          'start:web': 'node --import=./packages/host/voice-edge/src/register.ts apps/cli/src/bin.ts web',
+        },
+      }),
+    )
+    expect(applicationEntrypointViolations(equalsRoot)).toEqual([])
+  })
+
+  it('[PRESERVATION] rejects --import pointing to an unclassified package entry', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'start:web': 'node --import ./packages/example/app/src/bin.ts apps/cli/src/bin.ts web',
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'package.json scripts.start:web: application launcher script must not launch a package entry directly',
+    ])
+  })
+
+  it('[PRESERVATION] rejects executing the allowlisted preload directly without --import', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'start:web': 'node ./packages/host/voice-edge/src/register.ts apps/cli/src/bin.ts web',
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'package.json scripts.start:web: application launcher script must not launch a package entry directly',
+    ])
+  })
+
+  it('[PRESERVATION] rejects smuggling an unclassified package entry alongside an allowlisted preload', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'start:web':
+            'node --import ./packages/host/voice-edge/src/register.ts apps/cli/src/bin.ts web && node packages/example/app/src/bin.ts',
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'package.json scripts.start:web: application launcher script must not launch a package entry directly',
+    ])
+  })
+
+  it('[PRESERVATION] rejects a launcher with an allowed preload but no dsh cli', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'start:web': 'node --import ./packages/host/voice-edge/src/register.ts',
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'package.json scripts.start:web: application launcher script must launch apps/cli/src/bin.ts',
+      'package.json scripts.start:web: application launcher script must not launch a package entry directly',
+    ])
+  })
+
+  it('[PRESERVATION] rejects quoted suffix and truncated quote concatenation bypasses', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'demo:inspector':
+            'node --import ./packages/host/voice-edge/src/register.ts"/../../evil.ts" apps/cli/src/bin.ts web',
+          'start:web':
+            "node --import './packages/host/voice-edge/src/register.ts'../evil.ts apps/cli/src/bin.ts web",
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'package.json scripts.demo:inspector: application launcher script must not launch a package entry directly',
+      'package.json scripts.start:web: application launcher script must not launch a package entry directly',
+    ])
+  })
+
+  it('[PRESERVATION] rejects backtick command substitution around the allowlisted preload', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'start:web': 'node --import `./packages/host/voice-edge/src/register.ts` apps/cli/src/bin.ts web',
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'package.json scripts.start:web: application launcher script must not launch a package entry directly',
+    ])
+  })
+
+  it('[PRESERVATION] rejects --import after apps/cli/src/bin.ts or across a command separator', () => {
+    const root = fixture()
+    write(
+      root,
+      'package.json',
+      JSON.stringify({
+        scripts: {
+          'demo:inspector': 'node --import ./packages/host/voice-edge/src/register.ts; node apps/cli/src/bin.ts web',
+          'start:web': 'node apps/cli/src/bin.ts web --import ./packages/host/voice-edge/src/register.ts',
+        },
+      }),
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'package.json scripts.demo:inspector: application launcher script must not launch a package entry directly',
+      'package.json scripts.start:web: application launcher script must not launch a package entry directly',
+    ])
+  })
+
+  it('[PRESERVATION] rejects the allowlisted preload path inside a dsh-wrapper source', () => {
+    const root = fixture()
+    write(root, 'package.json', JSON.stringify({ scripts: { 'demo:ptc': 'node scripts/demo-ptc.mjs' } }))
+    write(
+      root,
+      'scripts/demo-ptc.mjs',
+      "execSync('node --import ./packages/host/voice-edge/src/register.ts apps/cli/src/bin.ts')\n",
+    )
+
+    expect(applicationEntrypointViolations(root)).toEqual([
+      'scripts/demo-ptc.mjs: application launcher wrapper must not launch a package entry directly',
+    ])
+  })
 })
