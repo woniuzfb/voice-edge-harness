@@ -7,6 +7,7 @@ import css from './GenericCommandCard.module.css'
 type CommandRowState = 'running' | 'ok' | 'error'
 
 const COMMAND_ICON = <IconApiOutlineRegular size={14} />
+const VE_COMMAND_NAME = 've'
 
 /** Node state → row state semantic (running while unsettled; outcome kind after). */
 function stateOf(outcome: CommandRowOwnerProps['node']['outcome']): CommandRowState {
@@ -21,6 +22,30 @@ export interface GenericCommandCardProps extends CommandRowOwnerProps {
   runningSummary?: string | undefined
 }
 
+/** Format single-line header title for `/ve` commands with newlines collapsed to spaces. */
+export function formatVeCommandTitle(args: string | null): string {
+  const trimmedArgs = args?.trim() ?? ''
+  if (trimmedArgs.length === 0) return `/${VE_COMMAND_NAME}`
+  return `/${VE_COMMAND_NAME} ${trimmedArgs.replace(/\r?\n+/gu, ' ')}`
+}
+
+/**
+ * Format expandable body for `/ve` commands.
+ * When args are present, always expose the untruncated raw command line (followed
+ * by non-empty outcome text separated by a blank line); when args are absent,
+ * preserve the default multiline-outcome expansion rule.
+ */
+export function formatVeCommandBody(args: string | null, outcomeText: string | undefined): string | null {
+  const trimmedArgs = args?.trim() ?? ''
+  if (trimmedArgs.length > 0) {
+    const fullCommand = `/${VE_COMMAND_NAME} ${trimmedArgs}`
+    return outcomeText !== undefined && outcomeText.trim().length > 0
+      ? `${fullCommand}\n\n${outcomeText}`
+      : fullCommand
+  }
+  return outcomeText !== undefined && outcomeText.includes('\n') ? outcomeText : null
+}
+
 /**
  * Render a command summary and its lazily mounted multiline output.
  * @param props - command, locale, and optional running label.
@@ -32,12 +57,16 @@ export const GenericCommandCard = memo(function GenericCommandCard({ node, t, ru
   const summary = node.outcome === null
     ? runningSummary ?? t('command.running')
     : text ?? (node.outcome.kind === 'error' ? t('command.failed') : t('command.done'))
-  // The summary already carries the settlement text, so the title is the bare
-  // command name.
-  const title = node.name ?? t('command.title')
+  const isVe = node.name === VE_COMMAND_NAME
+  // Non-`/ve` rows keep the bare command name as the title since the summary
+  // carries the settlement text; `/ve` preserves the full invoked command line.
+  const title = isVe ? formatVeCommandTitle(node.args) : (node.name ?? t('command.title'))
+  const titleClassName = isVe ? `${css.title} ${css.veCommandTitle}` : css.title
   const state = stateOf(node.outcome)
   const running = state === 'running'
-  const body = text !== undefined && text.includes('\n') ? text : null
+  const body = isVe
+    ? formatVeCommandBody(node.args, text)
+    : (text !== undefined && text.includes('\n') ? text : null)
   const open = expanded && body !== null
   const toggle = useCallback(() => { setExpanded(value => !value) }, [])
   const collapsedContent = useMemo(() => (
@@ -57,7 +86,7 @@ export const GenericCommandCard = memo(function GenericCommandCard({ node, t, ru
       {state === 'error' && <span className={a11yCss.visuallyHidden}>{t('row.failed')}</span>}
       <DisclosureRow
         leadingClassName={css.leading}
-        titleClassName={css.title}
+        titleClassName={titleClassName}
         icon={COMMAND_ICON}
         title={title}
         running={running}

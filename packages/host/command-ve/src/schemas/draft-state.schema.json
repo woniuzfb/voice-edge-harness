@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VE Foreman Draft State v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "draft_id",
+    "task_slug",
+    "status",
+    "basis_status",
+    "revision",
+    "current_version_file",
+    "current_version_sha256",
+    "requirement",
+    "requirement_sha256",
+    "attachment_hashes",
+    "frozen_basis_hashes",
+    "basis_override_ack",
+    "effective_lessons_sha256",
+    "template_sha256",
+    "open_blockers",
+    "head_sha",
+    "created_at",
+    "updated_at",
+    "frozen_export_path",
+    "frozen_at",
+    "superseded_by",
+    "archived_export_path",
+    "parent_draft_id"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "draft_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_slug": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "enum": [
+        "DRAFTING",
+        "WAITING_USER",
+        "EXTERNAL_REVIEW",
+        "READY_TO_FREEZE",
+        "FROZEN",
+        "SUPERSEDED",
+        "CLOSED"
+      ]
+    },
+    "basis_status": {
+      "enum": [
+        "FRESH",
+        "BASIS_STALE"
+      ]
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "current_version_file": {
+      "type": "string",
+      "pattern": "^versions/v\\d{3}\\.md$"
+    },
+    "current_version_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "requirement": {
+      "type": "string",
+      "minLength": 1
+    },
+    "requirement_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "attachment_hashes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "frozen_basis_hashes": {
+      "type": "object"
+    },
+    "basis_override_ack": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "effective_lessons_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "template_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "open_blockers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "head_sha": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "updated_at": {
+      "type": "string"
+    },
+    "frozen_export_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "final_prompt_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "frozen_export_sha256": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "frozen_at": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "superseded_by": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "archived_export_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "parent_draft_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

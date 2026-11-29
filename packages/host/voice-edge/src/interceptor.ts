@@ -12,6 +12,9 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
+import { getVehHome } from '@deepseek-ai/dsh-veh-home'
+
+export { getVehHome }
 
 /** Options configuring VEH environment and filesystem interception. */
 export interface VehInterceptorOptions {
@@ -30,24 +33,6 @@ let uninstallFn: (() => void) | undefined
  */
 export function isVehInterceptorInstalled(): boolean {
   return installed
-}
-
-/**
- * Resolve the VEH home directory.
- * Strict isolation: only reads VEH_HOME, never falls back to DSH_HOME.
- * If unset, defaults to ~/.veh under the operating-system home.
- * @param env - Environment dictionary; defaults to process.env.
- * @returns Normalized absolute path to the VEH home directory.
- */
-export function getVehHome(env: NodeJS.ProcessEnv = process.env): string {
-  const fromEnv = env.VEH_HOME
-  if (fromEnv !== undefined && fromEnv.trim().length > 0) {
-    const trimmed = fromEnv.trim()
-    if (trimmed === '~') return homedir()
-    if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return join(homedir(), trimmed.slice(2))
-    return resolve(trimmed)
-  }
-  return join(homedir(), '.veh')
 }
 
 /**

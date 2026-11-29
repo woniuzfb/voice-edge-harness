@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Comando de fluxo VE",
+    "description": "Gerencia rascunhos persistentes, auditorias externas de prompts e fluxos de retropropagação entre repositórios."
+  }
+}

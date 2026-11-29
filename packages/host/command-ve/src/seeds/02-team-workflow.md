@@ -1,0 +1,7 @@
+# 02 — Team Lead 执行与 Fresh-Pair 审查规范（Team Workflow）
+
+1. **阶段 0.0 Preflight（早停不建 run 目录）**：依次核验定稿冻结守门（含 `DRAFT_ONLY / NOT_FROZEN` 拦截报 `DRAFT_NOT_FROZEN` 与 `FROZEN_PROOF` 磁盘状态/SHA-256 校验报 `PROMPT_NOT_FROZEN`）以及 Agent Teams 工具可用性（不可用报 `TEAM_MODE_REQUIRED`）；任一未过均直接停机，不建空 run 目录、不写 `manifest.json` 与 `06_finalize.md`。
+2. **里程碑 A / B 常规双审 + 精准交叉质询**：里程碑 A 与里程碑 B 各自上限 3 轮，阶段 5 返工上限 2 轮；实施中执行**并行独立双审**——当两位审员审查同一对象、双方结论一致（均 `APPROVE`）且均无有效问题（0 个 P0/P1/P2 且无分歧/待证实项）时，免除无意义的交叉质询轮次直接收敛进入下一阶段；只要双方结论不一致，或任一方提出任意 P0/P1/P2 有效问题/待证实项，必须照常执行 **1 轮并发交叉质询**去重与核验，严禁跳过；`P0/P1` 与经交叉质询确认的真实、低成本、不扩范围 `P2` 均须修复（仅纯主观风格偏好或超范围 `P2` 说明理由标 `REJECTED / DEFERRED`）。
+3. **最后阶段 3A 全绿后 Fresh-Pair 终验审查**：全部实现完成且本地自动门禁（阶段 3A）全绿后、`02_team_pre_pass.md` 冻结前，Team Lead 派发 **2 个全新上下文、严格只读且禁止再派生子代理的审员**（`reviewer-arch-r<k>` + `reviewer-exec-r<k>`，必读只读已决决策账本 `01_milestone_a_design.md`）执行**并行独立审查**（上限 3 轮）——若两位审员对同一对象均 `APPROVE` 且 0 个 P0/P1/P2、无分歧/待证实项则免除交叉质询直接通过，否则强制执行 **1 轮并发交叉质询**；查出 `P0/P1` 回流 Worker 修复并重过 3A 后换新 Fresh-Pair 复验，查出经确认的真实 `P2` 一并修复后轻复核收口。
+4. **四层路径与 Symlink 安全校验**：在 B 写入、Collector 采集、阶段 4 对比重放与阶段 5 导入全程执行，全程采用 `lstat` 非跟随语义并强绑定载荷哈希。
+5. **正交四维状态机**：`manifest.json` 必须满足静态 Schema v2 与 `state-machine.ts` 全部 10 组可达终态映射校验。

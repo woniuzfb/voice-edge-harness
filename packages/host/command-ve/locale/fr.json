@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Commande de flux VE",
+    "description": "Gère les brouillons persistants, les audits externes de prompts et les flux de rétropropagation entre dépôts."
+  }
+}

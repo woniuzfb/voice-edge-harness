@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VE Run Manifest v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run_id",
+    "repo_root",
+    "draft_id",
+    "task_prompt",
+    "task_prompt_sha256",
+    "lifecycle_state",
+    "status",
+    "final_outcome",
+    "selected_candidate",
+    "selected_attempt_id",
+    "base_head",
+    "stage0_tmp_dir",
+    "base_tree_hash_algorithm",
+    "base_a_tree_manifest_sha256",
+    "base_b_tree_manifest_sha256",
+    "frozen_contracts",
+    "runtime_meta",
+    "attempts",
+    "comparisons",
+    "verifications",
+    "applied_lessons",
+    "new_proposal_ids"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 2
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repo_root": {
+      "type": "string",
+      "minLength": 1
+    },
+    "draft_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_prompt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_prompt_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "lifecycle_state": {
+      "enum": [
+        "active",
+        "finalized"
+      ]
+    },
+    "status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "implementation_status",
+        "runtime_verification",
+        "ci_verification",
+        "comparison_status"
+      ],
+      "properties": {
+        "implementation_status": {
+          "enum": [
+            "IN_PROGRESS",
+            "TEAM_MODE_REQUIRED",
+            "LOCAL_PASS",
+            "BLOCKED",
+            "HUMAN_DECISION_REQUIRED"
+          ]
+        },
+        "runtime_verification": {
+          "enum": [
+            "NOT_REQUESTED",
+            "PENDING",
+            "PASS",
+            "FAIL"
+          ]
+        },
+        "ci_verification": {
+          "enum": [
+            "NOT_REQUESTED",
+            "PENDING",
+            "PASS",
+            "FAIL"
+          ]
+        },
+        "comparison_status": {
+          "enum": [
+            "NOT_RUN",
+            "VALID",
+            "BASE_MISMATCH",
+            "EVIDENCE_UNAVAILABLE",
+            "DEGRADED_FAILED",
+            "DEGRADED_PROTOCOL_VIOLATION"
+          ]
+        }
+      }
+    },
+    "final_outcome": {
+      "enum": [
+        "TEAM_MODE_REQUIRED",
+        "BLOCKED",
+        "HUMAN_DECISION_REQUIRED",
+        "LOCAL_PASS_ONLY",
+        "PASS",
+        "FUSION_C_PASS",
+        "PASS_WITH_BASE_MISMATCH",
+        "PASS_WITHOUT_DEGRADED",
+        "PASS_WITH_EVIDENCE_WAIVER",
+        "FUSION_C_PASS_WITH_EVIDENCE_WAIVER"
+      ]
+    },
+    "selected_candidate": {
+      "enum": [
+        "PENDING",
+        "A",
+        "B",
+        "A'",
+        "B'",
+        "C"
+      ]
+    },
+    "selected_attempt_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "evidence_waiver_signed": {
+      "type": "boolean"
+    },
+    "base_head": {
+      "type": "string",
+      "minLength": 1
+    },
+    "stage0_tmp_dir": {
+      "type": "string",
+      "minLength": 1
+    },
+    "base_tree_hash_algorithm": {
+      "const": "sha256-sorted-relpath-type-mode-hash"
+    },
+    "base_a_tree_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "base_b_tree_manifest_sha256": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "frozen_contracts": {
+      "type": "object"
+    },
+    "runtime_meta": {
+      "type": "object"
+    },
+    "attempts": {
+      "type": "array"
+    },
+    "comparisons": {
+      "type": "array"
+    },
+    "verifications": {
+      "type": "array"
+    },
+    "applied_lessons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "namespaced_id",
+          "ring",
+          "origin_sha256",
+          "outcome"
+        ],
+        "properties": {
+          "namespaced_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "ring": {
+            "type": "string",
+            "minLength": 1
+          },
+          "origin_sha256": {
+            "type": "string",
+            "minLength": 1
+          },
+          "outcome": {
+            "enum": [
+              "NOT_APPLICABLE",
+              "EFFECTIVE",
+              "INEFFECTIVE",
+              "HARMFUL"
+            ]
+          }
+        }
+      }
+    },
+    "new_proposal_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

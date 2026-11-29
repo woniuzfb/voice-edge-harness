@@ -11,6 +11,14 @@
   font-weight: 400;
 }
 
+.veCommandTitle {
+  min-width: 0;
+  max-width: 65%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .separator {
   flex: none;
   width: 2px;

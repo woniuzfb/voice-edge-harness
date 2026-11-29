@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Comando de flujo VE",
+    "description": "Gestiona borradores persistentes, auditorías externas de prompts y flujos de retropropagación entre repositorios."
+  }
+}

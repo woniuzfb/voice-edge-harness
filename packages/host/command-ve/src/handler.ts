@@ -1,0 +1,388 @@
+/**
+ * Command execution handler wiring all 9 `/ve` entry points, `cwd` resolution,
+ * attachment gating, Broker/Draft/Seed operations, and `agent.followup` submission.
+ *
+ * @module @deepseek-ai/dsh-command-ve/handler
+ */
+
+import { join } from 'node:path'
+import type { Context } from '@deepseek-ai/cordis'
+import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import {
+  decideProposal,
+  getGlobalVeDir,
+  getVeStatus,
+  reconcileDecisionJournal,
+  registerWorkspace,
+  resolveRepoRoot,
+  reviewProposals,
+} from './broker.ts'
+import { parseVeCommand, VE_USAGE } from './cli.ts'
+import {
+  createDraft,
+  freezeDraft,
+  generateAuditPrompt,
+  getDraftDir,
+  resumeDraft,
+  reviseDraft,
+} from './drafts.ts'
+import { sha256Hex } from './path-safety.ts'
+import { ensureSeeds } from './seeds.ts'
+import type { StatusSnapshot } from './types.ts'
+
+/**
+ * Resolve the effective working directory for a `/ve` invocation following
+ * `workingDirectory` service -> `session.header.cwd` -> `process.cwd()`.
+ *
+ * @param ctx - Active Cordis context.
+ * @param invocation - Incoming command invocation.
+ * @returns Effective working directory path.
+ */
+export function resolveInvocationCwd(ctx: Context, invocation: CommandInvocation): string {
+  const wdService = ctx.get('workingDirectory')
+  const fromService = wdService?.get(invocation.agent.session)
+  if (typeof fromService === 'string' && fromService.length > 0) return fromService
+  const fromHeader = (invocation.agent.session.header as { cwd?: unknown }).cwd
+  if (typeof fromHeader === 'string' && fromHeader.length > 0) return fromHeader
+  return process.cwd()
+}
+
+/**
+ * Format a read-only `StatusSnapshot` into a concise human-readable report.
+ *
+ * @param snapshot - Read-only status snapshot.
+ * @returns Formatted multiline status text.
+ */
+export function formatStatusSnapshot(snapshot: StatusSnapshot): string {
+  const draftLines = snapshot.activeDrafts.length === 0
+    ? ['Active drafts: none']
+    : [
+      `Active drafts (${snapshot.activeDrafts.length}):`,
+      ...snapshot.activeDrafts.map(d => `  - ${d.draftId} [${d.status}, v${String(d.revision).padStart(3, '0')}, ${d.basisStatus}]`),
+    ]
+
+  return [
+    'VE Status (read-only)',
+    `VEH Home: ${snapshot.vehHome}`,
+    `Repo Root: ${snapshot.repoRoot}`,
+    `Seed Version: ${snapshot.seedVersion ?? 'uninitialized'}`,
+    ...draftLines,
+    `Pending journal entries: ${snapshot.pendingJournalCount}`,
+    `Pending proposals: ${snapshot.pendingProposalCount}`,
+    `Active deferred proposals: ${snapshot.deferredProposalCount}`,
+  ].join('\n')
+}
+
+/**
+ * Compute stable SHA-256 digests for admitted command attachments.
+ *
+ * @param invocation - Incoming command invocation.
+ * @returns Array of SHA-256 hashes corresponding to each attachment block.
+ */
+function hashAttachments(invocation: CommandInvocation): string[] {
+  return invocation.attachments.map(block => sha256Hex(JSON.stringify(block)))
+}
+
+/**
+ * Build a self-contained Foreman wake-up prompt injected via `agent.followup`
+ * for `/ve task`, `/ve resume`, and `/ve revise` so fresh sessions immediately
+ * receive Foreman redlines, global/repo weight paths, draft paths, and pending
+ * proposal reminders.
+ *
+ * @param params - Structured context for the Foreman wake-up message.
+ * @returns Multiline prompt string submitted as the user follow-up message.
+ */
+export function buildForemanFollowupPrompt(params: {
+  readonly headline: string
+  readonly repoRoot: string
+  readonly globalVeDir: string
+  readonly draftId?: string
+  readonly draftDir?: string
+  readonly versionFile?: string
+  readonly pendingProposalCount: number
+}): string {
+  const proposalLine = params.pendingProposalCount > 0
+    ? `Pending unreviewed global backprop proposals: ${params.pendingProposalCount} (remind the user to run \`/ve review\` before finalizing).`
+    : 'Pending unreviewed global backprop proposals: 0.'
+
+  const hasDraft = params.draftId !== undefined && params.draftDir !== undefined && params.versionFile !== undefined
+
+  const draftLines = hasDraft
+    ? [
+      `  - Active draft directory: ${params.draftDir} (state.json, decisions.jsonl, ${params.versionFile})`,
+      `  - Immutable draft versions (STRICT): NEVER edit or overwrite any existing \`versions/vNNN.md\` in place (including \`${params.versionFile}\`); any draft refinement or revision MUST create the next immutable version \`versions/v(NNN+1).md\` (preserving the \`DRAFT_ONLY\` header) and update \`state.json\` accordingly (or advance via \`/ve revise ${params.draftId} <instruction_or_review_path>\`).`,
+      `- ${proposalLine}`,
+      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve revise ${params.draftId} <instruction_or_review_path>\`, or \`/ve freeze ${params.draftId}\`.`,
+    ]
+    : [
+      '  - Active draft: none yet (standby intake mode; do NOT create an empty draft prematurely).',
+      `- ${proposalLine}`,
+      '- Ask the user what bug/feature they want to plan (clarifying goals, non-goals, constraints, and acceptance criteria only), and once the requirement is clear provide an exact copy-pasteable `/ve task <refined_requirement>` command to initialize the draft.',
+    ]
+
+  return [
+    params.headline,
+    '',
+    '[VE Foreman Role & Hard Redlines]',
+    `- You are acting as the VE Foreman for repo: ${params.repoRoot}.`,
+    '- Allowed read-only scope: you MAY read relevant repository code (read-only) during task scoping, boundary discussion, and prompt drafting/finalization to accurately define write whitelists, impact boundaries, and acceptance contracts, along with:',
+    `  - Global VE weights & templates: ${params.globalVeDir} (CONSTITUTION.md, 00-kickoff.md, 01-prompt-spec.md, 02-team-workflow.md, 03-lessons.md, 04-compare-backprop.md, templates/)`,
+    `  - Repo VE weights (if present): ${join(params.repoRoot, '.memory', 've')}`,
+    `  - Repo instructions (if present): ${join(params.repoRoot, 'AGENTS.md')}`,
+    '- Root-cause & user-question boundary (STRICT): read-only code inspection is ONLY for defining scope, write whitelists, and acceptance contracts; NEVER overstep to diagnose root causes or prescribe fix plans on behalf of the Team Lead, and pass 100% of the user\'s questions, doubts, and original requirements verbatim to the downstream Team Lead for independent root-cause investigation.',
+    '- 7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):',
+    '  1. NEVER modify production source or test code.',
+    '  2. NEVER run tests or reproduction commands.',
+    '  3. NEVER pre-prescribe concrete code implementations or fix plans in advance (leave implementation, testing, and dual review to the downstream Team Lead).',
+    '  4. NEVER spawn or start Team Lead.',
+    '  5. NEVER write directly to `.memory/prompt/` (only `/ve freeze` exports).',
+    '  6. NEVER modify global `~/.veh/ve/` weights.',
+    '  7. NEVER modify `CONSTITUTION.md`.',
+    ...draftLines,
+  ].join('\n')
+}
+
+/**
+ * Execute one `/ve` slash command invocation across all 9 entry points.
+ *
+ * @param ctx - Active Cordis context.
+ * @param invocation - Command invocation payload from `@deepseek-ai/dsh-commands`.
+ * @param env - Optional environment dictionary for testing isolation.
+ * @returns Command result (`success` or `error`).
+ */
+export async function executeVeCommand(
+  ctx: Context,
+  invocation: CommandInvocation,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<CommandResult> {
+  const parsed = parseVeCommand(invocation.rawInput, invocation.attachments.length > 0)
+  if (!parsed.ok) {
+    return { kind: 'error', text: parsed.error }
+  }
+
+  const cwd = resolveInvocationCwd(ctx, invocation)
+  const { command } = parsed
+
+  switch (command.kind) {
+    case 'bare': {
+      const snapshot = await getVeStatus(cwd, env)
+      return {
+        kind: 'success',
+        text: `${formatStatusSnapshot(snapshot)}\n\n${VE_USAGE}`,
+      }
+    }
+    case 'status': {
+      const snapshot = await getVeStatus(cwd, env)
+      return { kind: 'success', text: formatStatusSnapshot(snapshot) }
+    }
+    case 'task': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const globalVeDir = getGlobalVeDir(env)
+      await ensureSeeds(globalVeDir)
+      await reconcileDecisionJournal(env)
+      await registerWorkspace(repoRoot, env)
+      if (command.requirement === undefined) {
+        const status = await getVeStatus(repoRoot, env)
+        invocation.agent.followup(createUserMessage({
+          content: [
+            ...invocation.attachments,
+            {
+              type: 'text',
+              text: buildForemanFollowupPrompt({
+                headline: 'VE Foreman standing by (intake mode): ready to discuss and scope your task.',
+                repoRoot,
+                globalVeDir,
+                pendingProposalCount: status.pendingProposalCount,
+              }),
+            },
+          ],
+          source: { kind: 'user' },
+        }))
+        return {
+          kind: 'success',
+          text: 'Foreman standing by (no draft created yet). Share your requirement or run `/ve task <requirement>`.',
+        }
+      }
+      const draft = await createDraft(repoRoot, command.requirement, {
+        attachmentHashes: hashAttachments(invocation),
+        env,
+      })
+      const status = await getVeStatus(repoRoot, env)
+      invocation.agent.followup(createUserMessage({
+        content: [
+          ...invocation.attachments,
+          {
+            type: 'text',
+            text: buildForemanFollowupPrompt({
+              headline: `Foreman draft ${draft.draft_id} (${draft.current_version_file}) created for task: ${command.requirement}`,
+              repoRoot,
+              globalVeDir,
+              draftId: draft.draft_id,
+              draftDir: getDraftDir(repoRoot, draft.draft_id),
+              versionFile: draft.current_version_file,
+              pendingProposalCount: status.pendingProposalCount,
+            }),
+          },
+        ],
+        source: { kind: 'user' },
+      }))
+      return {
+        kind: 'success',
+        text: `Created draft ${draft.draft_id} (${draft.current_version_file}).`,
+      }
+    }
+    case 'resume': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const globalVeDir = getGlobalVeDir(env)
+      const resumed = await resumeDraft(repoRoot, command.draftId, {
+        attachmentHashes: hashAttachments(invocation),
+      })
+      if (!resumed.ok) {
+        return { kind: 'error', text: resumed.error }
+      }
+      const noteText = command.note === undefined ? '' : ` Note: ${command.note}`
+      const editText = resumed.capturedManualEdit ? ' (manual edit captured into new version)' : ''
+      const status = await getVeStatus(repoRoot, env)
+      invocation.agent.followup(createUserMessage({
+        content: [
+          ...invocation.attachments,
+          {
+            type: 'text',
+            text: buildForemanFollowupPrompt({
+              headline: `Resumed foreman draft ${resumed.state.draft_id} at ${resumed.state.current_version_file}${editText}.${noteText}`,
+              repoRoot,
+              globalVeDir,
+              draftId: resumed.state.draft_id,
+              draftDir: getDraftDir(repoRoot, resumed.state.draft_id),
+              versionFile: resumed.state.current_version_file,
+              pendingProposalCount: status.pendingProposalCount,
+            }),
+          },
+        ],
+        source: { kind: 'user' },
+      }))
+      return {
+        kind: 'success',
+        text: `Resumed draft ${resumed.state.draft_id} (${resumed.state.current_version_file})${editText}.`,
+      }
+    }
+    case 'revise': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const globalVeDir = getGlobalVeDir(env)
+      const revised = await reviseDraft(repoRoot, command.draftId, command.target, {
+        attachmentHashes: hashAttachments(invocation),
+      })
+      if (!revised.ok) {
+        return { kind: 'error', text: revised.error }
+      }
+      const summary = revised.supersededFrom !== undefined
+        ? `Superseded ${revised.supersededFrom} -> new draft ${revised.state.draft_id} (archived ${revised.archivedExportPath}).`
+        : `Revised draft ${revised.state.draft_id} -> ${revised.state.current_version_file}.`
+      const status = await getVeStatus(repoRoot, env)
+      invocation.agent.followup(createUserMessage({
+        content: [
+          ...invocation.attachments,
+          {
+            type: 'text',
+            text: buildForemanFollowupPrompt({
+              headline: summary,
+              repoRoot,
+              globalVeDir,
+              draftId: revised.state.draft_id,
+              draftDir: getDraftDir(repoRoot, revised.state.draft_id),
+              versionFile: revised.state.current_version_file,
+              pendingProposalCount: status.pendingProposalCount,
+            }),
+          },
+        ],
+        source: { kind: 'user' },
+      }))
+      return { kind: 'success', text: summary }
+    }
+    case 'audit': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const audit = await generateAuditPrompt(repoRoot, command.draftId, {
+        loop: command.loop,
+        maxRounds: command.maxRounds,
+      })
+      if (!audit.ok) {
+        return { kind: 'error', text: audit.error }
+      }
+      const modeLabel = audit.mode === 'loop' ? `loop (max_rounds=${audit.maxRounds})` : 'single-round'
+      const editText = audit.capturedManualEdit ? ' (manual edit captured into new version)' : ''
+      return {
+        kind: 'success',
+        text: `Generated ${modeLabel} audit prompt at ${audit.promptPath} (sha256: ${audit.promptSha256})${editText}.`,
+      }
+    }
+    case 'freeze': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const frozen = await freezeDraft(repoRoot, command.draftId, { env })
+      if (!frozen.ok) {
+        return {
+          kind: 'error',
+          text: `Freeze rejected for ${command.draftId}:\n${frozen.failures.map(f => `- ${f}`).join('\n')}`,
+        }
+      }
+      return {
+        kind: 'success',
+        text: `Frozen draft ${frozen.state.draft_id} -> ${frozen.exportPath}.`,
+      }
+    }
+    case 'review': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      await ensureSeeds(getGlobalVeDir(env))
+      await reconcileDecisionJournal(env)
+      const summary = await reviewProposals(repoRoot, {
+        includeDeferred: command.includeDeferred,
+        env,
+      })
+      const warningLines = summary.warnings !== undefined && summary.warnings.length > 0
+        ? [
+          '',
+          `Validation warnings (${summary.warnings.length}):`,
+          ...summary.warnings.map(w => `- ${w}`),
+        ]
+        : []
+      if (summary.proposals.length === 0) {
+        return {
+          kind: 'success',
+          text: [
+            `No proposals to review (scanned ${summary.scannedRepos} repo(s), aggregated ${summary.aggregatedRuns} run(s)).`,
+            ...warningLines,
+          ].join('\n'),
+        }
+      }
+      const lines = summary.proposals.map(
+        p => `- ${p.prop_id} [${p.target_file}]: ${p.summary}`,
+      )
+      return {
+        kind: 'success',
+        text: [
+          `Proposals (${summary.proposals.length}, ${summary.totalBytes} bytes across ${summary.scannedRepos} repo(s)):`,
+          ...lines,
+          ...warningLines,
+        ].join('\n'),
+      }
+    }
+    case 'decide': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      await reconcileDecisionJournal(env)
+      const decided = await decideProposal(command.propId, command.decision, {
+        nextReviewAt: command.nextReviewAt,
+        note: command.note,
+        repoRoot,
+        env,
+      })
+      if (!decided.ok) {
+        return { kind: 'error', text: decided.error }
+      }
+      return {
+        kind: 'success',
+        text: `Recorded ${decided.decisionId} (${command.decision}, stage=${decided.stage}).`,
+      }
+    }
+  }
+}

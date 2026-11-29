@@ -1,0 +1,1554 @@
+/**
+ * Durable foreman draft lifecycle manager supporting immutable versions,
+ * manual-edit ingestion, orthogonal `basis_status` + `basis_override_ack`,
+ * single/loop external audit prompt generation, `PROMPT_HASH_MISMATCH` rejection,
+ * `FROZEN -> SUPERSEDED` archival derivation, and 7-gate freezing.
+ *
+ * @module @deepseek-ai/dsh-command-ve/drafts
+ */
+
+import { existsSync } from 'node:fs'
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { withFileLock, writeFileAtomic } from '@deepseek-ai/dsh-atomic-write'
+import { getVehHome } from '@deepseek-ai/dsh-veh-home'
+import { DEFAULT_AUDIT_LOOP_MAX_ROUNDS, isSafeDraftId } from './cli.ts'
+import { sha256Hex } from './path-safety.ts'
+import {
+  isPlainRecord,
+  isStringRecord,
+  parseJsonSafe,
+  validateDraftState,
+  validateExternalReviewRecord,
+  type ValidationResult,
+} from './schemas.ts'
+import { loadBundledSeed } from './seeds.ts'
+import type {
+  DraftAuditResult,
+  DraftFreezeResult,
+  DraftReviseResult,
+  DraftState,
+  DraftStatus,
+  ExternalReviewRecord,
+  FreezeGateResult,
+} from './types.ts'
+
+export { validateExternalReviewRecord } from './schemas.ts'
+
+const MUTABLE_DRAFT_STATUSES: ReadonlySet<DraftStatus> = new Set([
+  'DRAFTING',
+  'WAITING_USER',
+  'EXTERNAL_REVIEW',
+  'READY_TO_FREEZE',
+])
+
+/** Mandatory top-of-file warning banner injected into every foreman draft version. */
+export const DRAFT_ONLY_HEADER = '⛔ [DRAFT_ONLY / NOT_FROZEN] 此文件为包工头起草中的不可变草稿，严禁直接作为 Team Lead 执行 Prompt；请通过 /ve freeze 定稿导出。'
+
+const DRAFT_ONLY_LINE_PATTERN = /^[ \t]*⛔\s*\[DRAFT_ONLY\s*\/\s*NOT_FROZEN\].*$/u
+const DRAFT_ONLY_TOP_PATTERN = /^[ \t]*⛔\s*\[DRAFT_ONLY\s*\/\s*NOT_FROZEN\]/u
+const DRAFT_TITLE_LINE_PATTERN = /^[ \t]*#\s+Draft:.*$/u
+const ATX_HEADING_LINE_PATTERN = /^(#{1,6}[ \t]+)(.*)$/gmu
+const COPY_PASTE_HEADING_PATTERN = new RegExp(
+  [
+    '(?:可)?直接复制使用(?:的)?(?:[ \\t]*Prompt)?',
+    '可复制使用(?:的)?(?:[ \\t]*Prompt)?',
+    'Direct\\s+Copy-?Paste(?:\\s+Prompt)?',
+    'Ready\\s+to\\s+Copy(?:\\s+Prompt)?',
+  ].join('|'),
+  'giu',
+)
+const FROZEN_PROOF_TOP_PATTERN = new RegExp(
+  [
+    '^\\uFEFF?(?:[ \\t]*\\r?\\n)*<!-- VE_FROZEN_PROOF:BEGIN -->\\r?\\n',
+    '[\\s\\S]*?\\r?\\n<!-- VE_FROZEN_PROOF:END -->(?:\\r?\\n\\r?\\n|\\r?\\n)?',
+  ].join(''),
+  'u',
+)
+const CLOSE_FENCE_PATTERN = /^\s*(`{3,})\s*$/u
+const OPEN_FENCE_PATTERN = /^\s*(`{3,})[ \t]*([^\s`]*)[^`]*$/u
+const STRUCTURED_HEADING_PATTERNS: readonly RegExp[] = [
+  /^\s*#{1,6}\s+(.+?)\s*#*\s*$/u,
+  /^\s*\d+[.)]\s+\*\*(.+?)\*\*/u,
+  /^\s*\d+[.)]\s+([^：\n:*`]{1,32})[：:]/u,
+  /^\s*[-*+]\s+\*\*(.+?)\*\*/u,
+]
+const NON_GOAL_PATTERN = /(?:非目标|Non[\s-]?Goals?)/giu
+
+const SHA256_PATTERN = /^[a-f0-9]{64}$/u
+const PLACEHOLDER_PATTERN = /<[a-zA-Z0-9_\u4e00-\u9fa5][^>\n]{0,80}>/u
+
+const REQUIRED_SECTIONS: readonly { readonly label: string; readonly matches: (heading: string) => boolean }[] = [
+  {
+    label: '目标 / Goals',
+    matches: heading => /(?:目标|Goals?)/iu.test(heading.replace(NON_GOAL_PATTERN, '')),
+  },
+  {
+    label: '非目标 / Non-Goals',
+    matches: heading => /(?:非目标|Non[\s-]?Goals?)/iu.test(heading),
+  },
+  {
+    label: '白名单 / Whitelist',
+    matches: heading => /(?:白名单|Whitelist|Write\s*Scope)/iu.test(heading),
+  },
+  {
+    label: 'Oracle',
+    matches: heading => /Oracle/iu.test(heading),
+  },
+  {
+    label: 'DoD / 验收',
+    matches: heading => /(?:DoD|验收|Definition\s+of\s+Done)/iu.test(heading),
+  },
+]
+
+/** Structured fields rendered into the top-of-file `FROZEN_PROOF` metadata block. */
+export interface FrozenProofFields {
+  /** Source foreman draft identifier. */
+  readonly draftId: string
+  /** Snake-case task slug. */
+  readonly taskSlug: string
+  /** Repo-relative frozen export path (`.memory/prompt/<draft_id>.md`). */
+  readonly finalPromptPath: string
+  /** SHA-256 hash of the canonical prompt body (excluding the proof block). */
+  readonly finalPromptSha256: string
+  /** ISO-8601 UTC freeze timestamp. */
+  readonly frozenAt: string
+}
+
+/**
+ * Normalize raw draft content by idempotently ensuring a top `DRAFT_ONLY` warning banner
+ * and deterministically rewriting copy-paste ATX headings.
+ *
+ * @param rawContent - Raw draft markdown content.
+ * @returns Normalized draft markdown content.
+ */
+export function normalizeDraftContent(rawContent: string): string {
+  const trimmedTop = rawContent.replace(/^\uFEFF/u, '').replace(/^(?:[ \t]*\r?\n)*/u, '')
+  const withHeader = DRAFT_ONLY_TOP_PATTERN.test(trimmedTop)
+    ? trimmedTop.replace(/^[ \t]+/u, '')
+    : `${DRAFT_ONLY_HEADER}\n\n${trimmedTop}`
+  return withHeader.replace(
+    ATX_HEADING_LINE_PATTERN,
+    (_match, prefix: string, headingText: string) =>
+      `${prefix}${headingText.replace(COPY_PASTE_HEADING_PATTERN, 'Team Lead 执行任务契约')}`,
+  )
+}
+
+/**
+ * Strip leading UTF-8 BOM, blank lines, `DRAFT_ONLY` warning banners, and `# Draft:` title lines
+ * from the top of a draft while preserving original line endings (LF/CRLF) and any in-body
+ * references to `DRAFT_ONLY / NOT_FROZEN`.
+ *
+ * @param content - Raw draft markdown content.
+ * @returns Canonical body starting at the first non-header line, or `''` if no body remains.
+ */
+export function stripDraftHeaderLines(content: string): string {
+  const clean = content.replace(/^\uFEFF/u, '')
+  let offset = 0
+  while (offset < clean.length) {
+    const lfIdx = clean.indexOf('\n', offset)
+    const lineEnd = lfIdx === -1 ? clean.length : lfIdx
+    const rawLine = clean.slice(offset, lineEnd)
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (
+      /^[ \t]*$/u.test(line)
+      || DRAFT_ONLY_LINE_PATTERN.test(line)
+      || DRAFT_TITLE_LINE_PATTERN.test(line)
+    ) {
+      offset = lfIdx === -1 ? clean.length : lfIdx + 1
+      continue
+    }
+    return clean.slice(offset)
+  }
+  return ''
+}
+
+/**
+ * Format the non-self-referential `FROZEN_PROOF` metadata block prepended to frozen prompt exports.
+ *
+ * @param proof - Frozen proof metadata fields.
+ * @returns Formatted markdown block delimited by `VE_FROZEN_PROOF:BEGIN/END`.
+ */
+export function formatFrozenProof(proof: FrozenProofFields): string {
+  return [
+    '<!-- VE_FROZEN_PROOF:BEGIN -->',
+    '> **FROZEN_PROOF**',
+    `> - \`draft_id\`: \`${proof.draftId}\``,
+    `> - \`task_slug\`: \`${proof.taskSlug}\``,
+    `> - \`final_prompt_path\`: \`${proof.finalPromptPath}\``,
+    `> - \`final_prompt_sha256\`: \`${proof.finalPromptSha256}\``,
+    `> - \`frozen_at\`: \`${proof.frozenAt}\``,
+    '<!-- VE_FROZEN_PROOF:END -->',
+  ].join('\n')
+}
+
+const BACKTICK_RUN_PATTERN = /`+/gu
+const FROZEN_EXPORT_WRAPPER_PATTERN = new RegExp(
+  [
+    '^\\uFEFF?(?:[ \\t]*\\r?\\n)*## 可直接复制使用的 Prompt\\r?\\n\\r?\\n',
+    '(`{4,})markdown\\r?\\n',
+    '([\\s\\S]*?)(?:\\r\\n|\\n)\\1(?:\\r?\\n)?$',
+  ].join(''),
+  'u',
+)
+
+/**
+ * Wrap a `FROZEN_PROOF` metadata block and canonical prompt body in a dynamically
+ * fenced copy-pasteable Markdown block (`## 可直接复制使用的 Prompt`) so copying
+ * the fenced block alone preserves `FROZEN_PROOF` and passes Stage 0.0 Preflight.
+ *
+ * Unconditionally inserts exactly one `\n` between `canonicalBody` and the closing
+ * fence so {@link stripFrozenProof} is strictly bijective regardless of trailing newlines.
+ *
+ * @param proofBlock - Rendered `FROZEN_PROOF` block.
+ * @param canonicalBody - Canonical prompt body (without draft headers or proof block).
+ * @returns Full exported frozen prompt markdown content.
+ */
+export function formatFrozenExport(proofBlock: string, canonicalBody: string): string {
+  let maxTicks = 0
+  for (const match of canonicalBody.matchAll(BACKTICK_RUN_PATTERN)) {
+    if (match[0].length > maxTicks) {
+      maxTicks = match[0].length
+    }
+  }
+  const fence = '`'.repeat(Math.max(4, maxTicks + 1))
+  return `## 可直接复制使用的 Prompt\n\n${fence}markdown\n${proofBlock}\n\n${canonicalBody}\n${fence}\n`
+}
+
+/**
+ * Strip an optional outer copy-pasteable frozen export wrapper and leading `FROZEN_PROOF`
+ * metadata block from a frozen export, leaving the canonical body byte-for-byte intact.
+ *
+ * @param content - Frozen prompt content (wrapped or legacy unwrapped) or plain markdown.
+ * @returns Content with any verified frozen export wrapper and top-anchored `FROZEN_PROOF` block removed.
+ */
+export function stripFrozenProof(content: string): string {
+  const inner = FROZEN_EXPORT_WRAPPER_PATTERN.exec(content)?.[2]
+  const unwrapped = inner !== undefined && inner.startsWith('<!-- VE_FROZEN_PROOF:BEGIN -->')
+    ? inner
+    : content
+  return unwrapped.replace(FROZEN_PROOF_TOP_PATTERN, '')
+}
+
+/**
+ * Resolve the effective prompt SHA-256 hash for audit and review verification.
+ *
+ * For `FROZEN` drafts with an active export and recorded `frozen_export_sha256`,
+ * returns `frozen_export_sha256`; otherwise falls back to `current_version_sha256`
+ * for mutable drafts or legacy frozen states.
+ *
+ * @param state - Draft state record.
+ * @returns Effective lowercase SHA-256 hex digest.
+ */
+export function resolveEffectivePromptHash(state: DraftState): string {
+  if (
+    state.status === 'FROZEN'
+    && state.frozen_export_path !== null
+    && typeof state.frozen_export_sha256 === 'string'
+  ) {
+    return state.frozen_export_sha256
+  }
+  return state.current_version_sha256
+}
+
+/**
+ * Extract structured Markdown section headings and bold/numbered section labels
+ * while tracking CommonMark §4.5 backtick code fences (scanning inside `markdown`/`md`
+ * fences and ignoring non-Markdown fences, blockquotes, and plain prose).
+ *
+ * @param content - Draft markdown content.
+ * @returns List of normalized section heading texts.
+ */
+export function extractStructuredSectionHeadings(content: string): string[] {
+  const headings: string[] = []
+  const fenceStack: { readonly len: number; readonly isMarkdown: boolean }[] = []
+
+  for (const line of content.split(/\r?\n/u)) {
+    const top = fenceStack[fenceStack.length - 1]
+
+    if (top !== undefined) {
+      const closeTicks = CLOSE_FENCE_PATTERN.exec(line)?.[1]
+      if (closeTicks !== undefined && closeTicks.length >= top.len) {
+        fenceStack.pop()
+        continue
+      }
+      if (!top.isMarkdown) {
+        continue
+      }
+    }
+
+    const openMatch = OPEN_FENCE_PATTERN.exec(line)
+    const openTicks = openMatch?.[1]
+    if (openTicks !== undefined) {
+      const lang = String(openMatch?.[2]).toLowerCase()
+      fenceStack.push({
+        len: openTicks.length,
+        isMarkdown: lang === 'markdown' || lang === 'md',
+      })
+      continue
+    }
+
+    for (const pattern of STRUCTURED_HEADING_PATTERNS) {
+      const heading = pattern.exec(line)?.[1]
+      if (heading !== undefined) {
+        headings.push(heading.replace(/\*\*|__|`/gu, '').trim())
+        break
+      }
+    }
+  }
+
+  return headings
+}
+
+/**
+ * Compute SHA-256 digests of the existing drafting basis files across the repository
+ * and global `$VEH_HOME/ve` directory. Missing basis files are skipped without error.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param env - Optional environment dictionary used to resolve `$VEH_HOME`.
+ * @returns Map from logical basis file identifier to its lowercase SHA-256 hex digest.
+ */
+export async function computeBasisHashes(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Record<string, string>> {
+  const veDir = join(getVehHome(env), 've')
+  const candidates: readonly (readonly [string, string])[] = [
+    [
+      '.memory/architecture/ve-command-backprop-architecture.md',
+      join(repoRoot, '.memory', 'architecture', 've-command-backprop-architecture.md'),
+    ],
+    ['$VEH_HOME/ve/01-prompt-spec.md', join(veDir, '01-prompt-spec.md')],
+    ['$VEH_HOME/ve/02-team-workflow.md', join(veDir, '02-team-workflow.md')],
+    [
+      '$VEH_HOME/ve/templates/team-task-prompt.template.md',
+      join(veDir, 'templates', 'team-task-prompt.template.md'),
+    ],
+  ]
+
+  const hashes: Record<string, string> = {}
+  for (const [key, absPath] of candidates) {
+    if (!existsSync(absPath)) continue
+    const content = await readFile(absPath, 'utf8')
+    hashes[key] = sha256Hex(content)
+  }
+  return hashes
+}
+
+/**
+ * Convert a free-form task requirement into a safe snake_case slug.
+ *
+ * @param requirement - Raw requirement string.
+ * @returns Normalized snake_case slug (max 48 chars, fallback `'task'`).
+ */
+export function slugifyTask(requirement: string): string {
+  const normalized = requirement
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, '_')
+    .replace(/^_+|_+$/gu, '')
+    .slice(0, 48)
+  return normalized.length > 0 ? normalized : 'task'
+}
+
+/**
+ * Format a 1-based revision number as an immutable version relative path.
+ *
+ * @param revision - 1-based version number.
+ * @returns Relative version path (`versions/vNNN.md`).
+ */
+export function versionFilename(revision: number): string {
+  return `versions/v${String(revision).padStart(3, '0')}.md`
+}
+
+/**
+ * Format a Date as `YYYY-MM-DD_HHMM` in UTC for deterministic `draft_id` generation.
+ *
+ * @param now - Date instance.
+ * @returns Formatted timestamp prefix.
+ */
+function formatDraftTimestamp(now: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${now.getUTCFullYear()}-${pad(now.getUTCMonth() + 1)}-${pad(now.getUTCDate())}_${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}`
+}
+
+/**
+ * Return the directory path for a specific foreman draft after verifying `draftId`
+ * cannot escape the drafts root directory.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Draft identifier.
+ * @returns Absolute path to `<repoRoot>/.memory/foreman/drafts/<draftId>`.
+ */
+export function getDraftDir(repoRoot: string, draftId: string): string {
+  if (!isSafeDraftId(draftId)) {
+    throw new Error(`Invalid draft_id: ${draftId}`)
+  }
+  return join(repoRoot, '.memory', 'foreman', 'drafts', draftId)
+}
+
+/**
+ * Deep-compare two string-to-hash maps for exact key and value equality.
+ *
+ * @param left - First hash record.
+ * @param right - Second hash record.
+ * @returns `true` if both records contain identical keys and values.
+ */
+function hashMapsEqual(
+  left: Readonly<Record<string, string>>,
+  right: Readonly<Record<string, string>>,
+): boolean {
+  const leftKeys = Object.keys(left).sort()
+  const rightKeys = Object.keys(right).sort()
+  if (leftKeys.length !== rightKeys.length) return false
+  return leftKeys.every((key, idx) => key === rightKeys[idx] && left[key] === right[key])
+}
+
+/**
+ * Allocate a collision-free `draft_id` under `<repoRoot>/.memory/foreman/drafts/`.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param slug - Snake-case task slug.
+ * @param now - Timestamp used for prefix.
+ * @returns Unique `draft_id`.
+ */
+function allocateDraftId(repoRoot: string, slug: string, now: Date): string {
+  const base = `${formatDraftTimestamp(now)}_${slug}`
+  if (!existsSync(getDraftDir(repoRoot, base))) return base
+  let attempt = 2
+  while (existsSync(getDraftDir(repoRoot, `${base}_a${attempt}`))) {
+    attempt += 1
+  }
+  return `${base}_a${attempt}`
+}
+
+/**
+ * Render the initial `v001.md` draft markdown skeleton from a requirement.
+ *
+ * @param draftId - Allocated draft ID.
+ * @param requirement - Original user requirement.
+ * @returns Initial markdown draft content.
+ */
+function buildInitialDraftContent(draftId: string, requirement: string): string {
+  return [
+    `# Draft: ${draftId}`,
+    '',
+    '## 目标',
+    `- ${requirement}`,
+    '',
+    '## 非目标',
+    '- <待与用户确认非目标>',
+    '',
+    '## 写入白名单',
+    '- <待确认允许修改路径>',
+    '',
+    '## Oracle',
+    '- <待锁定确定性验收样例>',
+    '',
+    '## DoD',
+    '- <待确认终验门禁>',
+    '',
+  ].join('\n')
+}
+
+/**
+ * Read and validate a draft's `state.json` if it exists; returns `null` when absent or corrupted.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Draft identifier.
+ * @returns Validated `DraftState` or `null` when absent or invalid.
+ */
+export async function readDraftState(repoRoot: string, draftId: string): Promise<DraftState | null> {
+  const statePath = join(getDraftDir(repoRoot, draftId), 'state.json')
+  if (!existsSync(statePath)) return null
+  const raw = await readFile(statePath, 'utf8')
+  const parsed = parseJsonSafe(raw, statePath)
+  if (!parsed.ok) return null
+  const validated = validateDraftState(parsed.value, statePath)
+  return validated.ok ? validated.value : null
+}
+
+/**
+ * Read and validate a draft's `state.json` assuming the caller verified existence and holds the draft lock.
+ *
+ * @param draftDir - Absolute draft directory path.
+ * @returns Validated `DraftState` or field-level schema errors.
+ */
+async function readDraftStateUnlocked(draftDir: string): Promise<ValidationResult<DraftState>> {
+  const statePath = join(draftDir, 'state.json')
+  const raw = await readFile(statePath, 'utf8')
+  const parsed = parseJsonSafe(raw, statePath)
+  if (!parsed.ok) return parsed
+  return validateDraftState(parsed.value, statePath)
+}
+
+/**
+ * Write a draft's `state.json` atomically.
+ *
+ * @param draftDir - Absolute draft directory path.
+ * @param state - Draft state to persist.
+ * @returns Resolves once atomically committed.
+ */
+async function writeDraftState(draftDir: string, state: DraftState): Promise<void> {
+  await writeFileAtomic(join(draftDir, 'state.json'), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 })
+}
+
+type DraftReviewEntry =
+  | { readonly sourceLabel: string; readonly ok: true; readonly raw: unknown }
+  | { readonly sourceLabel: string; readonly ok: false; readonly error: string }
+
+/**
+ * Safely read and parse all `reviews/*.json` files in a draft directory without throwing
+ * on malformed JSON syntax, preserving `reviews/<filename>` labels for diagnostics.
+ *
+ * @param draftDir - Absolute draft directory path.
+ * @returns Ordered list of parsed or syntax-error review entries.
+ */
+async function loadDraftReviewEntries(draftDir: string): Promise<DraftReviewEntry[]> {
+  const reviewsDir = join(draftDir, 'reviews')
+  if (!existsSync(reviewsDir)) return []
+  const entries = (await readdir(reviewsDir)).filter(name => name.endsWith('.json')).sort()
+  const results: DraftReviewEntry[] = []
+  for (const name of entries) {
+    const sourceLabel = `reviews/${name}`
+    const text = await readFile(join(reviewsDir, name), 'utf8')
+    const parsed = parseJsonSafe(text, sourceLabel)
+    if (parsed.ok) {
+      results.push({ sourceLabel, ok: true, raw: parsed.value })
+    } else {
+      results.push({ sourceLabel, ok: false, error: parsed.errors.join('; ') })
+    }
+  }
+  return results
+}
+
+/**
+ * Read all valid structured external review JSON files (`reviews/*.json`) for a draft,
+ * skipping malformed or schema-invalid files in Fail-Soft mode.
+ *
+ * @param draftDir - Absolute draft directory path.
+ * @returns Array of validated `ExternalReviewRecord` items.
+ */
+export async function readDraftReviews(draftDir: string): Promise<ExternalReviewRecord[]> {
+  const entries = await loadDraftReviewEntries(draftDir)
+  const records: ExternalReviewRecord[] = []
+  for (const entry of entries) {
+    if (!entry.ok) continue
+    const validated = validateExternalReviewRecord(entry.raw, entry.sourceLabel)
+    if (validated.ok) {
+      records.push(validated.record)
+    }
+  }
+  return records
+}
+
+/**
+ * Create a new durable foreman draft (`v001.md`, `state.json`, `decisions.jsonl`).
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param requirement - User task requirement text.
+ * @param options - Optional metadata overrides (attachments, basis hashes, template hashes, env, clock).
+ * @returns Newly persisted `DraftState`.
+ */
+export async function createDraft(
+  repoRoot: string,
+  requirement: string,
+  options?: {
+    readonly attachmentHashes?: readonly string[]
+    readonly basisHashes?: Readonly<Record<string, string>>
+    readonly effectiveLessonsSha256?: string | null
+    readonly templateSha256?: string | null
+    readonly headSha?: string | null
+    readonly env?: NodeJS.ProcessEnv | undefined
+    readonly now?: Date
+    readonly draftId?: string
+    readonly initialContent?: string
+    readonly parentDraftId?: string | null
+  },
+): Promise<DraftState> {
+  const now = options?.now ?? new Date()
+  const slug = slugifyTask(requirement)
+  const draftId = options?.draftId ?? allocateDraftId(repoRoot, slug, now)
+  const draftDir = getDraftDir(repoRoot, draftId)
+  const lockTarget = join(draftDir, '.draft')
+  await mkdir(dirname(lockTarget), { recursive: true })
+
+  return withFileLock(lockTarget, async () => {
+    const content = normalizeDraftContent(options?.initialContent ?? buildInitialDraftContent(draftId, requirement))
+    const v1File = versionFilename(1)
+    const v1Hash = sha256Hex(content)
+    const iso = now.toISOString()
+    const frozenBasisHashes = options?.basisHashes === undefined
+      ? await computeBasisHashes(repoRoot, options?.env)
+      : { ...options.basisHashes }
+
+    await mkdir(join(draftDir, 'versions'), { recursive: true })
+    await mkdir(join(draftDir, 'reviews'), { recursive: true })
+    await writeFileAtomic(join(draftDir, v1File), content, { mode: 0o600 })
+    await writeFileAtomic(join(draftDir, 'decisions.jsonl'), '', { mode: 0o600 })
+
+    const state: DraftState = {
+      schema_version: 2,
+      draft_id: draftId,
+      task_slug: slug,
+      status: 'DRAFTING',
+      basis_status: 'FRESH',
+      revision: 1,
+      current_version_file: v1File,
+      current_version_sha256: v1Hash,
+      requirement,
+      requirement_sha256: sha256Hex(requirement),
+      attachment_hashes: [...(options?.attachmentHashes ?? [])],
+      frozen_basis_hashes: frozenBasisHashes,
+      basis_override_ack: null,
+      effective_lessons_sha256: options?.effectiveLessonsSha256 ?? null,
+      template_sha256: options?.templateSha256 ?? null,
+      open_blockers: [],
+      head_sha: options?.headSha ?? null,
+      created_at: iso,
+      updated_at: iso,
+      frozen_export_path: null,
+      final_prompt_sha256: null,
+      frozen_export_sha256: null,
+      frozen_at: null,
+      superseded_by: null,
+      archived_export_path: null,
+      parent_draft_id: options?.parentDraftId ?? null,
+    }
+    await writeDraftState(draftDir, state)
+    return state
+  })
+}
+
+/**
+ * Acquire the per-draft file lock (`<draftDir>/.draft`) after ensuring its parent directory exists.
+ *
+ * @param draftDir - Absolute draft directory path.
+ * @param fn - Critical section to run while holding the lock.
+ * @returns Result produced by `fn`.
+ */
+async function withDraftLock<T>(draftDir: string, fn: () => Promise<T>): Promise<T> {
+  const lockTarget = join(draftDir, '.draft')
+  await mkdir(dirname(lockTarget), { recursive: true })
+  return withFileLock(lockTarget, fn)
+}
+
+/**
+ * Atomically write the next immutable version file `versions/v(NNN+1).md`, refusing to
+ * overwrite an already-existing file or skip version numbers.
+ *
+ * Callers must already hold `withDraftLock(draftDir, ...)`.
+ *
+ * @param draftDir - Absolute draft directory path.
+ * @param currentRevision - Current 1-based revision number.
+ * @param content - UTF-8 content to persist into the new immutable version.
+ * @returns Written version metadata or a version conflict error.
+ */
+async function writeNextVersionUnlocked(
+  draftDir: string,
+  currentRevision: number,
+  content: string,
+): Promise<
+  | { readonly ok: true; readonly revision: number; readonly file: string; readonly sha256: string }
+  | { readonly ok: false; readonly error: string }
+> {
+  const nextRevision = currentRevision + 1
+  const nextFile = versionFilename(nextRevision)
+  const nextPath = join(draftDir, nextFile)
+  if (existsSync(nextPath)) {
+    return {
+      ok: false,
+      error: `Version file conflict: ${nextFile} already exists on disk; refusing to overwrite or skip version.`,
+    }
+  }
+  await writeFileAtomic(nextPath, content, { mode: 0o600 })
+  return {
+    ok: true,
+    revision: nextRevision,
+    file: nextFile,
+    sha256: sha256Hex(content),
+  }
+}
+
+/**
+ * Unlocked internal helper that checks whether the current draft version was edited on disk
+ * and ingests manual edits as the next immutable `vNNN.md` version.
+ *
+ * Callers must already hold `withDraftLock(draftDir, ...)` and verify `state.json` exists.
+ * Terminal drafts are returned untouched without disk writes.
+ *
+ * @param draftDir - Absolute draft directory path.
+ * @param now - Timestamp for `updated_at`.
+ * @returns Updated state and manual-edit flag, or a structured error on missing/conflicting version file.
+ */
+async function syncManualEditUnlocked(
+  draftDir: string,
+  now: Date,
+): Promise<
+  | { readonly ok: true; readonly state: DraftState; readonly capturedManualEdit: boolean }
+  | { readonly ok: false; readonly error: string }
+> {
+  const loaded = await readDraftStateUnlocked(draftDir)
+  if (!loaded.ok) {
+    return { ok: false, error: `Invalid draft state: ${loaded.errors.join('; ')}` }
+  }
+  const state = loaded.value
+  if (!MUTABLE_DRAFT_STATUSES.has(state.status)) {
+    return { ok: true, state, capturedManualEdit: false }
+  }
+  const currentPath = join(draftDir, state.current_version_file)
+  if (!existsSync(currentPath)) {
+    return { ok: false, error: `Draft version file missing on disk: ${state.current_version_file}` }
+  }
+  const currentContent = await readFile(currentPath, 'utf8')
+  const currentHash = sha256Hex(currentContent)
+  if (currentHash === state.current_version_sha256) {
+    return { ok: true, state, capturedManualEdit: false }
+  }
+
+  const written = await writeNextVersionUnlocked(draftDir, state.revision, currentContent)
+  if (!written.ok) {
+    return written
+  }
+  const nextState: DraftState = {
+    ...state,
+    revision: written.revision,
+    current_version_file: written.file,
+    current_version_sha256: written.sha256,
+    updated_at: now.toISOString(),
+  }
+  await writeDraftState(draftDir, nextState)
+  return { ok: true, state: nextState, capturedManualEdit: true }
+}
+
+/**
+ * Detect whether the user manually edited the current version file on disk and,
+ * if so, ingest those edits as the next immutable `vNNN.md` version.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Draft identifier.
+ * @param now - Optional timestamp for `updated_at`.
+ * @returns Updated state and a boolean indicating whether a manual edit was captured, or `null` if absent/failed.
+ */
+export async function syncManualEdit(
+  repoRoot: string,
+  draftId: string,
+  now: Date = new Date(),
+): Promise<{ readonly state: DraftState; readonly capturedManualEdit: boolean } | null> {
+  const draftDir = getDraftDir(repoRoot, draftId)
+  if (!existsSync(join(draftDir, 'state.json'))) return null
+  const result = await withDraftLock(draftDir, () => syncManualEditUnlocked(draftDir, now))
+  if (!result.ok) return null
+  return { state: result.state, capturedManualEdit: result.capturedManualEdit }
+}
+
+/**
+ * Resume an existing mutable draft, capturing any manual edits and merging new attachment hashes.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Draft identifier.
+ * @param options - Optional attachment hashes and timestamp.
+ * @returns Resumed draft state or error result.
+ */
+export async function resumeDraft(
+  repoRoot: string,
+  draftId: string,
+  options?: {
+    readonly attachmentHashes?: readonly string[]
+    readonly now?: Date
+  },
+): Promise<
+  | { readonly ok: true; readonly state: DraftState; readonly capturedManualEdit: boolean }
+  | { readonly ok: false; readonly error: string }
+> {
+  const draftDir = getDraftDir(repoRoot, draftId)
+  if (!existsSync(join(draftDir, 'state.json'))) {
+    return { ok: false, error: `Draft not found: ${draftId}` }
+  }
+
+  return withDraftLock(draftDir, async () => {
+    const now = options?.now ?? new Date()
+    const loaded = await readDraftStateUnlocked(draftDir)
+    if (!loaded.ok) {
+      return { ok: false, error: `Invalid draft state: ${loaded.errors.join('; ')}` }
+    }
+    const existing = loaded.value
+    if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
+      return {
+        ok: false,
+        error: `Draft ${draftId} is in terminal status ${existing.status} and cannot be resumed.`,
+      }
+    }
+
+    const synced = await syncManualEditUnlocked(draftDir, now)
+    if (!synced.ok) {
+      return synced
+    }
+
+    const incomingHashes = options?.attachmentHashes ?? []
+    if (incomingHashes.length === 0) {
+      return { ok: true, state: synced.state, capturedManualEdit: synced.capturedManualEdit }
+    }
+
+    const merged = Array.from(new Set([...synced.state.attachment_hashes, ...incomingHashes]))
+    const nextState: DraftState = {
+      ...synced.state,
+      attachment_hashes: merged,
+      updated_at: now.toISOString(),
+    }
+    await writeDraftState(draftDir, nextState)
+    return { ok: true, state: nextState, capturedManualEdit: synced.capturedManualEdit }
+  })
+}
+
+/**
+ * Build the self-contained `--loop` external audit prompt locking the full
+ * `ExternalReviewRecord` JSON schema and cross-round closure rules.
+ */
+function buildAuditLoopPrompt(
+  draftId: string,
+  state: DraftState,
+  versionTag: string,
+  maxRounds: number,
+): string {
+  return [
+    `# External Audit Team Lead Loop Prompt (${draftId} / ${versionTag})`,
+    '',
+    `- draft_id: \`${draftId}\``,
+    `- target_version: \`${state.current_version_file}\``,
+    `- prompt_sha256: \`${state.current_version_sha256}\``,
+    `- max_rounds: \`${maxRounds}\``,
+    `- allowed_write_dir: \`.memory/foreman/drafts/${draftId}/{versions/,reviews/,state.json,decisions.jsonl}\``,
+    '',
+    '## Mandatory Loop Protocol',
+    '1. Dispatch 2 fresh-context, read-only, non-spawning reviewers (`reviewer-arch-r<k>` and `reviewer-exec-r<k>`) per round for parallel independent dual-review of the same target; when both agree (`READY`) with 0 P0/P1/P2 findings and no disagreements/open questions, skip cross-examination and converge immediately, otherwise run 1 round of concurrent cross-examination.',
+    '2. Verify `prompt_sha256` before and after each review round; on `PROMPT_HASH_MISMATCH`, halt immediately and do not create a new version.',
+    '3. Persist `reviews/rev-<ts>-r<k>.md` and `reviews/rev-<ts>-r<k>.json` after every round.',
+    '4. Convergence & severity rules: stop with `READY` when `P0 == 0 && P1 == 0` and no pending confirmed real `P2` remain; when `P0/P1` exist, fix them together with confirmed real, low-cost, in-scope `P2` into immutable `versions/v(NNN+1).md`, update `state.json`/`reviews/`, and rotate to a new Fresh-Pair for the next round; when only confirmed real `P2` remain, fix them into immutable `versions/v(NNN+1).md` and close after a light re-check; mark only purely subjective style or out-of-scope `P2` as `REJECTED / DEFERRED` with explicit rationale.',
+    `5. Circuit breakers: stop immediately when reaching max_rounds (${maxRounds}), encountering a human architecture trade-off, or observing the same issue oscillate across 2 consecutive rounds.`,
+    '6. Hard boundary: never modify repository source code, `.memory/ve/`, `~/.veh/ve/`, or auto-freeze into `.memory/prompt/`.',
+    '',
+    '## Mandatory ExternalReviewRecord JSON Schema (`reviews/rev-{ts}-r{k}.json`)',
+    'Every `reviews/rev-{ts}-r{k}.json` file MUST strictly conform to the `ExternalReviewRecord` schema below. Custom field names (e.g. `"id"` instead of `"finding_id"`) and custom status values (e.g. `"FIXED_IN_V002"`) are STRICTLY FORBIDDEN and will cause `/ve freeze` Gate 3 to fail immediately.',
+    '',
+    '### Required Top-Level Fields (all 8 mandatory)',
+    '- `review_id`: non-empty string (e.g. `"rev-20261129-1630-r1"`)',
+    `- \`draft_id\`: non-empty string matching this draft (\`"${draftId}"\`)`,
+    '- `target_state`: `"DRAFT"` | `"FROZEN"` (always `"DRAFT"` in `--loop` mode)',
+    '- `prompt_sha256`: 64-char lowercase hex SHA-256 of the reviewed immutable version file',
+    '- `start_sha256_verified`: boolean (`true` only when pre-review SHA-256 matched)',
+    '- `end_sha256_verified`: boolean (`true` only when post-review SHA-256 matched)',
+    '- `verdict`: `"READY"` | `"FIX_BEFORE_FREEZE"` | `"SUPERSEDE_AND_REVISE"` | `"PROMPT_HASH_MISMATCH"` (mutable drafts use `"READY"`, `"FIX_BEFORE_FREEZE"`, or `"PROMPT_HASH_MISMATCH"`)',
+    '- `findings`: array of finding objects (may be `[]` when zero defects)',
+    '',
+    '### Required Finding Fields (all 9 mandatory per item in `findings`)',
+    '- `finding_id`: non-empty string (e.g. `"F-01"`; NEVER use `"id"`)',
+    '- `severity`: `"P0"` | `"P1"` | `"P2"`',
+    '- `location`: string (e.g. `"versions/v001.md:42-48"`)',
+    '- `summary`: string',
+    '- `evidence`: string',
+    '- `suggestion`: string',
+    '- `status`: `"OPEN"` | `"ACCEPTED"` | `"REJECTED"` | `"DEFERRED"` | `"FIXED"` | `"NEEDS_RECONFIRM"` (NEVER invent custom values such as `"FIXED_IN_V002"`)',
+    '- `fixed_in_version`: string (e.g. `"versions/v002.md"`) or `null`',
+    '- `rationale`: string (empty string `""` allowed when not yet resolved)',
+    '',
+    '### Cross-Round Closure Convention',
+    '- When a finding from an earlier round is fixed in a newer immutable version, record `status: "FIXED"` together with `fixed_in_version: "versions/vNNN.md"` (do NOT encode the version inside `status`).',
+    '- Each new round MUST bind `prompt_sha256` to the latest immutable `versions/vNNN.md` and emit `verdict: "READY"` with `start_sha256_verified: true`, `end_sha256_verified: true`, and zero blocking P0/P1 findings once converged.',
+    '',
+    '### Valid JSON Example',
+    '```json',
+    JSON.stringify({
+      review_id: 'rev-20261129-1630-r1',
+      draft_id: draftId,
+      target_state: 'DRAFT',
+      prompt_sha256: state.current_version_sha256,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      findings: [
+        {
+          finding_id: 'F-01',
+          severity: 'P1',
+          location: `${state.current_version_file}:10-15`,
+          summary: 'Example defect summary',
+          evidence: 'Concrete file:line evidence',
+          suggestion: 'Minimal actionable fix',
+          status: 'OPEN',
+          fixed_in_version: null,
+          rationale: '',
+        },
+      ],
+    }, null, 2),
+    '```',
+    '',
+  ].join('\n')
+}
+
+/**
+ * Generate an external read-only audit prompt (`audit_prompt_vNNN.md` or
+ * `audit_loop_prompt_vNNN.md`) inside `<draftDir>/reviews/`, never inside `.memory/prompt/`.
+ *
+ * - Mutable drafts automatically ingest disk hash drift into a new immutable version before generating the prompt.
+ * - `FROZEN` drafts reject `--loop`, verify on-disk integrity for single-round audits, and never mutate versions.
+ * - `SUPERSEDED` and `CLOSED` terminal drafts are rejected in both single-round and `--loop` modes.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Draft identifier.
+ * @param options - Audit mode (`loop`), `maxRounds`, and optional package root URL.
+ * @returns Generated audit prompt path and metadata, or an error result.
+ */
+export async function generateAuditPrompt(
+  repoRoot: string,
+  draftId: string,
+  options?: {
+    readonly loop?: boolean
+    readonly maxRounds?: number
+    readonly startUrl?: string
+  },
+): Promise<DraftAuditResult> {
+  const draftDir = getDraftDir(repoRoot, draftId)
+  if (!existsSync(join(draftDir, 'state.json'))) {
+    return { ok: false, error: `Draft not found: ${draftId}` }
+  }
+
+  return withDraftLock(draftDir, async () => {
+    const loaded = await readDraftStateUnlocked(draftDir)
+    if (!loaded.ok) {
+      return { ok: false, error: `Invalid draft state: ${loaded.errors.join('; ')}` }
+    }
+    const existing = loaded.value
+    const loop = options?.loop ?? false
+    const maxRounds = options?.maxRounds ?? DEFAULT_AUDIT_LOOP_MAX_ROUNDS
+
+    if (existing.status === 'SUPERSEDED' || existing.status === 'CLOSED') {
+      return {
+        ok: false,
+        error: `Draft ${draftId} is in terminal status ${existing.status} and cannot be audited.`,
+      }
+    }
+
+    if (loop) {
+      if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
+        return {
+          ok: false,
+          error: `Draft ${draftId} is in status ${existing.status}; --loop audit is only allowed for mutable drafts. Run single-round /ve audit and then /ve revise to derive a new draft.`,
+        }
+      }
+
+      const synced = await syncManualEditUnlocked(draftDir, new Date())
+      if (!synced.ok) {
+        return synced
+      }
+      const state = synced.state
+      const versionTag = `v${String(state.revision).padStart(3, '0')}`
+      const promptRel = `.memory/foreman/drafts/${draftId}/reviews/audit_loop_prompt_${versionTag}.md`
+      const loopPrompt = buildAuditLoopPrompt(draftId, state, versionTag, maxRounds)
+
+      await writeFileAtomic(join(repoRoot, promptRel), loopPrompt, { mode: 0o600 })
+      return {
+        ok: true,
+        promptPath: promptRel,
+        mode: 'loop',
+        maxRounds,
+        promptSha256: state.current_version_sha256,
+        capturedManualEdit: synced.capturedManualEdit,
+      }
+    }
+
+    if (existing.status === 'FROZEN') {
+      let targetPromptPath: string
+      let effectiveHash: string
+
+      if (typeof existing.frozen_export_sha256 === 'string') {
+        if (existing.frozen_export_path === null) {
+          return {
+            ok: false,
+            error: `FROZEN draft ${draftId} is missing frozen_export_path.`,
+          }
+        }
+        const exportAbs = join(repoRoot, existing.frozen_export_path)
+        if (!existsSync(exportAbs)) {
+          return {
+            ok: false,
+            error: `Frozen export file missing on disk: ${existing.frozen_export_path}`,
+          }
+        }
+        const actualExportHash = sha256Hex(await readFile(exportAbs, 'utf8'))
+        if (actualExportHash !== existing.frozen_export_sha256) {
+          return {
+            ok: false,
+            error: `Frozen export hash drift detected for ${existing.frozen_export_path}: expected ${existing.frozen_export_sha256}, got ${actualExportHash}.`,
+          }
+        }
+        targetPromptPath = existing.frozen_export_path
+        effectiveHash = existing.frozen_export_sha256
+      } else {
+        const currentAbs = join(draftDir, existing.current_version_file)
+        if (!existsSync(currentAbs)) {
+          return {
+            ok: false,
+            error: `Draft version file missing on disk: ${existing.current_version_file}`,
+          }
+        }
+        const actualCurrentHash = sha256Hex(await readFile(currentAbs, 'utf8'))
+        if (actualCurrentHash !== existing.current_version_sha256) {
+          return {
+            ok: false,
+            error: `FROZEN draft version hash drift detected for ${existing.current_version_file}: expected ${existing.current_version_sha256}, got ${actualCurrentHash}.`,
+          }
+        }
+        targetPromptPath = `.memory/foreman/drafts/${draftId}/${existing.current_version_file}`
+        effectiveHash = existing.current_version_sha256
+      }
+
+      const versionTag = `v${String(existing.revision).padStart(3, '0')}`
+      const template = loadBundledSeed('templates/prompt-audit-team.template.md', options?.startUrl)
+      const promptRel = `.memory/foreman/drafts/${draftId}/reviews/audit_prompt_${versionTag}.md`
+      const rendered = [
+        `# External Single-Round Audit Prompt (${draftId} / ${versionTag})`,
+        '',
+        `- draft_id: \`${draftId}\``,
+        '- target_state: `FROZEN`',
+        `- target_prompt_path: \`${targetPromptPath}\``,
+        `- prompt_sha256: \`${effectiveHash}\``,
+        `- review_output_dir: \`.memory/foreman/drafts/${draftId}/reviews/\``,
+        '',
+        template,
+      ].join('\n')
+
+      await writeFileAtomic(join(repoRoot, promptRel), rendered, { mode: 0o600 })
+      return {
+        ok: true,
+        promptPath: promptRel,
+        mode: 'single',
+        maxRounds: 1,
+        promptSha256: effectiveHash,
+        capturedManualEdit: false,
+      }
+    }
+
+    const synced = await syncManualEditUnlocked(draftDir, new Date())
+    if (!synced.ok) {
+      return synced
+    }
+    const state = synced.state
+    const versionTag = `v${String(state.revision).padStart(3, '0')}`
+    const targetPromptPath = `.memory/foreman/drafts/${draftId}/${state.current_version_file}`
+    const effectiveHash = state.current_version_sha256
+    const template = loadBundledSeed('templates/prompt-audit-team.template.md', options?.startUrl)
+    const promptRel = `.memory/foreman/drafts/${draftId}/reviews/audit_prompt_${versionTag}.md`
+    const rendered = [
+      `# External Single-Round Audit Prompt (${draftId} / ${versionTag})`,
+      '',
+      `- draft_id: \`${draftId}\``,
+      '- target_state: `DRAFT`',
+      `- target_prompt_path: \`${targetPromptPath}\``,
+      `- prompt_sha256: \`${effectiveHash}\``,
+      `- review_output_dir: \`.memory/foreman/drafts/${draftId}/reviews/\``,
+      '',
+      template,
+    ].join('\n')
+
+    await writeFileAtomic(join(repoRoot, promptRel), rendered, { mode: 0o600 })
+    return {
+      ok: true,
+      promptPath: promptRel,
+      mode: 'single',
+      maxRounds: 1,
+      promptSha256: effectiveHash,
+      capturedManualEdit: synced.capturedManualEdit,
+    }
+  })
+}
+
+/**
+ * Resolve an optional external review JSON path from user input.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftDir - Absolute draft directory path.
+ * @param target - User-supplied path or revision instruction.
+ * @returns Absolute path to the review JSON file if it exists, otherwise `null`.
+ */
+function resolveReviewJsonPath(repoRoot: string, draftDir: string, target: string): string | null {
+  if (!target.endsWith('.json')) return null
+  const candidates = isAbsolute(target)
+    ? [target]
+    : [resolve(repoRoot, target), resolve(draftDir, target)]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  return null
+}
+
+/**
+ * Import an external read-only review JSON (enforcing `prompt_sha256` match and
+ * handling `FROZEN -> SUPERSEDED` archival + derivation) or revise a mutable draft
+ * into a new immutable version.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Target draft identifier.
+ * @param target - External review JSON path or revision instruction text.
+ * @param options - Optional replacement content, attachment hashes, and clock.
+ * @returns Revised or newly derived draft state, or an error result.
+ */
+export async function reviseDraft(
+  repoRoot: string,
+  draftId: string,
+  target: string,
+  options?: {
+    readonly newContent?: string
+    readonly attachmentHashes?: readonly string[]
+    readonly now?: Date
+  },
+): Promise<DraftReviseResult> {
+  const now = options?.now ?? new Date()
+  const draftDir = getDraftDir(repoRoot, draftId)
+  if (!existsSync(join(draftDir, 'state.json'))) {
+    return { ok: false, error: `Draft not found: ${draftId}` }
+  }
+
+  return withDraftLock(draftDir, async () => {
+    const loaded = await readDraftStateUnlocked(draftDir)
+    if (!loaded.ok) {
+      return { ok: false, error: `Invalid draft state: ${loaded.errors.join('; ')}` }
+    }
+    const existing = loaded.value
+
+    const reviewPath = resolveReviewJsonPath(repoRoot, draftDir, target)
+    if (reviewPath !== null) {
+      const rawReview = await readFile(reviewPath, 'utf8')
+      let parsedRaw: unknown
+      try {
+        parsedRaw = JSON.parse(rawReview) as unknown
+      } catch {
+        return { ok: false, error: `Invalid review JSON syntax in ${target}.` }
+      }
+      const validated = validateExternalReviewRecord(parsedRaw, target)
+      if (!validated.ok) {
+        return { ok: false, error: `Invalid review schema: ${validated.errors.join('; ')}` }
+      }
+      const review = validated.record
+      if (review.draft_id !== draftId) {
+        return {
+          ok: false,
+          error: `Review draft_id mismatch: expected ${draftId}, got ${review.draft_id}.`,
+        }
+      }
+      if (!isSafeDraftId(review.review_id)) {
+        return {
+          ok: false,
+          error: `Invalid review_id: ${review.review_id}`,
+        }
+      }
+
+      const expectedHash = resolveEffectivePromptHash(existing)
+      if (
+        review.verdict === 'PROMPT_HASH_MISMATCH'
+        || !review.start_sha256_verified
+        || !review.end_sha256_verified
+        || review.prompt_sha256 !== expectedHash
+      ) {
+        return {
+          ok: false,
+          error: `PROMPT_HASH_MISMATCH: review ${review.review_id} hash does not match draft ${draftId} (${expectedHash}).`,
+        }
+      }
+
+      if (existing.status === 'FROZEN') {
+        if (review.verdict !== 'SUPERSEDE_AND_REVISE') {
+          return {
+            ok: false,
+            error: `FROZEN draft ${draftId} only accepts SUPERSEDE_AND_REVISE reviews, got ${review.verdict}.`,
+          }
+        }
+
+        const shortSha = expectedHash.slice(0, 8)
+        const archivedRel = `.memory/prompt/archive/${existing.draft_id}_superseded_${shortSha}.md`
+        const exportAbs = existing.frozen_export_path !== null
+          ? join(repoRoot, existing.frozen_export_path)
+          : null
+        let archivedContent: string
+        if (exportAbs !== null && existsSync(exportAbs)) {
+          archivedContent = await readFile(exportAbs, 'utf8')
+        } else {
+          const fallbackPath = join(draftDir, existing.current_version_file)
+          if (!existsSync(fallbackPath)) {
+            return {
+              ok: false,
+              error: `Draft version file missing on disk: ${existing.current_version_file}`,
+            }
+          }
+          archivedContent = await readFile(fallbackPath, 'utf8')
+        }
+        await writeFileAtomic(join(repoRoot, archivedRel), archivedContent, { mode: 0o600 })
+        if (exportAbs !== null) {
+          await rm(exportAbs, { force: true })
+        }
+
+        const strippedBody = stripFrozenProof(archivedContent)
+        const derived = await createDraft(repoRoot, existing.requirement, {
+          attachmentHashes: [...existing.attachment_hashes, ...(options?.attachmentHashes ?? [])],
+          basisHashes: existing.frozen_basis_hashes,
+          effectiveLessonsSha256: existing.effective_lessons_sha256,
+          templateSha256: existing.template_sha256,
+          headSha: existing.head_sha,
+          now,
+          initialContent: strippedBody,
+          parentDraftId: existing.draft_id,
+        })
+        const derivedDir = getDraftDir(repoRoot, derived.draft_id)
+        await writeFileAtomic(
+          join(derivedDir, 'reviews', `${review.review_id}.json`),
+          `${JSON.stringify(review, null, 2)}\n`,
+          { mode: 0o600 },
+        )
+
+        const supersededOld: DraftState = {
+          ...existing,
+          status: 'SUPERSEDED',
+          superseded_by: derived.draft_id,
+          archived_export_path: archivedRel,
+          updated_at: now.toISOString(),
+        }
+        await writeDraftState(draftDir, supersededOld)
+
+        return {
+          ok: true,
+          state: derived,
+          supersededFrom: existing.draft_id,
+          archivedExportPath: archivedRel,
+          importedReviewId: review.review_id,
+        }
+      }
+
+      if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
+        return {
+          ok: false,
+          error: `Draft ${draftId} is in immutable terminal status ${existing.status}.`,
+        }
+      }
+
+      const synced = await syncManualEditUnlocked(draftDir, now)
+      if (!synced.ok) {
+        return synced
+      }
+
+      let nextState: DraftState = {
+        ...synced.state,
+        status: review.verdict === 'READY' ? 'READY_TO_FREEZE' : 'EXTERNAL_REVIEW',
+        updated_at: now.toISOString(),
+      }
+
+      if (options?.newContent !== undefined) {
+        const written = await writeNextVersionUnlocked(draftDir, nextState.revision, options.newContent)
+        if (!written.ok) {
+          return written
+        }
+        nextState = {
+          ...nextState,
+          revision: written.revision,
+          current_version_file: written.file,
+          current_version_sha256: written.sha256,
+        }
+      }
+
+      await writeFileAtomic(
+        join(draftDir, 'reviews', `${review.review_id}.json`),
+        `${JSON.stringify(review, null, 2)}\n`,
+        { mode: 0o600 },
+      )
+      await writeDraftState(draftDir, nextState)
+      return { ok: true, state: nextState, importedReviewId: review.review_id }
+    }
+
+    if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
+      return {
+        ok: false,
+        error: `Draft ${draftId} is ${existing.status}; only mutable drafts accept direct revisions.`,
+      }
+    }
+
+    const synced = await syncManualEditUnlocked(draftDir, now)
+    if (!synced.ok) {
+      return synced
+    }
+    const baseState = synced.state
+    const prevContent = await readFile(join(draftDir, baseState.current_version_file), 'utf8')
+    const nextContent = options?.newContent ?? `${prevContent.trimEnd()}\n\n<!-- Revision note: ${target} -->\n`
+    const written = await writeNextVersionUnlocked(draftDir, baseState.revision, nextContent)
+    if (!written.ok) {
+      return written
+    }
+
+    const nextState: DraftState = {
+      ...baseState,
+      status: 'DRAFTING',
+      revision: written.revision,
+      current_version_file: written.file,
+      current_version_sha256: written.sha256,
+      attachment_hashes: Array.from(new Set([...baseState.attachment_hashes, ...(options?.attachmentHashes ?? [])])),
+      updated_at: now.toISOString(),
+    }
+    await writeDraftState(draftDir, nextState)
+    return { ok: true, state: nextState }
+  })
+}
+
+function deriveReviewSourceLabel(raw: unknown, index: number): string {
+  if (isPlainRecord(raw) && typeof raw.review_id === 'string' && raw.review_id.trim().length > 0) {
+    return raw.review_id
+  }
+  return `reviews[${index}]`
+}
+
+function evaluateGate3(
+  state: DraftState,
+  entries: readonly DraftReviewEntry[],
+  failures: string[],
+): void {
+  const validReviews: { readonly sourceLabel: string; readonly record: ExternalReviewRecord }[] = []
+
+  // Step 1: Malformed JSON or invalid schema fails unconditionally
+  for (const entry of entries) {
+    if (!entry.ok) {
+      failures.push(`Gate 3 failed: ${entry.error}`)
+      continue
+    }
+    const validated = validateExternalReviewRecord(entry.raw, entry.sourceLabel)
+    if (!validated.ok) {
+      for (const err of validated.errors) {
+        failures.push(`Gate 3 failed: invalid review schema (${err})`)
+      }
+      continue
+    }
+    validReviews.push({ sourceLabel: entry.sourceLabel, record: validated.record })
+  }
+
+  // Step 2 (Priority 1): Any NEEDS_RECONFIRM across all valid reviews blocks unconditionally
+  for (const { sourceLabel, record } of validReviews) {
+    for (const finding of record.findings) {
+      if (finding.status === 'NEEDS_RECONFIRM') {
+        failures.push(`Gate 3 failed: finding ${finding.finding_id} in ${sourceLabel} is NEEDS_RECONFIRM.`)
+      }
+    }
+  }
+
+  // Step 3 (Priority 3): Conservative union across all reviews targeting current version
+  const currentReviews = validReviews.filter(r => r.record.prompt_sha256 === state.current_version_sha256)
+  let currentBlockingCount = 0
+  for (const { sourceLabel, record } of currentReviews) {
+    if (
+      record.verdict === 'PROMPT_HASH_MISMATCH'
+      || !record.start_sha256_verified
+      || !record.end_sha256_verified
+    ) {
+      currentBlockingCount += 1
+      failures.push(
+        `Gate 3 failed: review ${sourceLabel} for current version failed hash verification (verdict=${record.verdict}, start=${String(record.start_sha256_verified)}, end=${String(record.end_sha256_verified)}).`,
+      )
+    }
+    for (const finding of record.findings) {
+      if (
+        (finding.severity === 'P0' || finding.severity === 'P1')
+        && finding.status !== 'FIXED'
+        && finding.status !== 'REJECTED'
+        && finding.status !== 'NEEDS_RECONFIRM'
+      ) {
+        currentBlockingCount += 1
+        failures.push(`Gate 3 failed: blocking ${finding.severity} finding ${finding.finding_id} in ${sourceLabel} is ${finding.status}.`)
+      }
+    }
+  }
+
+  const hasValidCurrentReady = currentBlockingCount === 0
+    && currentReviews.some(r => r.record.verdict === 'READY')
+
+  // Step 4 (Priority 2): Historical open P0/P1 findings block unless superseded by a valid current-version READY review
+  if (!hasValidCurrentReady) {
+    const historicalReviews = validReviews.filter(r => r.record.prompt_sha256 !== state.current_version_sha256)
+    for (const { sourceLabel, record } of historicalReviews) {
+      for (const finding of record.findings) {
+        if (
+          (finding.severity === 'P0' || finding.severity === 'P1')
+          && finding.status !== 'FIXED'
+          && finding.status !== 'REJECTED'
+          && finding.status !== 'NEEDS_RECONFIRM'
+        ) {
+          failures.push(`Gate 3 failed: historical blocking ${finding.severity} finding ${finding.finding_id} in ${sourceLabel} is ${finding.status}.`)
+        }
+      }
+    }
+  }
+}
+
+function evaluateFreezeGatesFromEntries(
+  state: DraftState,
+  content: string,
+  reviewEntries: readonly DraftReviewEntry[],
+  currentBasisHashes?: Readonly<Record<string, string>>,
+): FreezeGateResult {
+  const failures: string[] = []
+
+  // Gate 1: Zero <...> placeholders
+  if (PLACEHOLDER_PATTERN.test(content)) {
+    failures.push('Gate 1 failed: unresolved <...> placeholder remains in draft.')
+  }
+
+  // Gate 2: Zero open blockers
+  if (state.open_blockers.length > 0) {
+    failures.push(`Gate 2 failed: ${state.open_blockers.length} open blocker(s) remain.`)
+  }
+
+  // Gate 3: Schema-validated reviews, NEEDS_RECONFIRM, current-version union & multi-round closure
+  evaluateGate3(state, reviewEntries, failures)
+
+  // Gate 4: Core sections complete (structured headings only)
+  const headings = extractStructuredSectionHeadings(content)
+  for (const section of REQUIRED_SECTIONS) {
+    if (!headings.some(heading => section.matches(heading))) {
+      failures.push(`Gate 4 failed: missing required section (${section.label}).`)
+    }
+  }
+
+  // Gate 5: effective_lessons_sha256 & template_sha256 present and valid
+  if (state.effective_lessons_sha256 === null || !SHA256_PATTERN.test(state.effective_lessons_sha256)) {
+    failures.push('Gate 5 failed: missing or invalid effective_lessons_sha256.')
+  }
+  if (state.template_sha256 === null || !SHA256_PATTERN.test(state.template_sha256)) {
+    failures.push('Gate 5 failed: missing or invalid template_sha256.')
+  }
+
+  // Gate 6: Prompt consistency check
+  if (content.trim().length === 0 || sha256Hex(content) !== state.current_version_sha256) {
+    failures.push('Gate 6 failed: draft version content does not match state.current_version_sha256.')
+  }
+
+  // Gate 7: Basis freshness or exact freeze-time basis_override_ack match
+  const effectiveBasis = currentBasisHashes ?? state.frozen_basis_hashes
+  const basisStale = state.basis_status === 'BASIS_STALE' || !hashMapsEqual(state.frozen_basis_hashes, effectiveBasis)
+  if (basisStale) {
+    const ack: unknown = state.basis_override_ack
+    if (
+      !isPlainRecord(ack)
+      || ack.acknowledged !== true
+      || ack.acknowledged_by !== 'user'
+      || !isStringRecord(ack.current_basis_hashes)
+      || !hashMapsEqual(ack.current_basis_hashes, effectiveBasis)
+    ) {
+      failures.push('Gate 7 failed: BASIS_STALE requires a valid user basis_override_ack matching freeze-time basis hashes.')
+    }
+  }
+
+  return { ok: failures.length === 0, failures }
+}
+
+/**
+ * Evaluate all 7 mandatory freeze gates on a draft version and its reviews.
+ *
+ * Gates:
+ * 1. Zero unresolved `<...>` placeholders.
+ * 2. Zero open blockers.
+ * 3. All external review JSONs valid against schema, zero `NEEDS_RECONFIRM`, and P0/P1 findings closed.
+ * 4. Core sections present (Goals, Non-Goals, Whitelist, Oracle, DoD).
+ * 5. Valid `effective_lessons_sha256` and `template_sha256`.
+ * 6. Prompt content hash consistency with `state.current_version_sha256`.
+ * 7. Fresh basis or `basis_override_ack` (`acknowledged === true`, `acknowledged_by === 'user'`,
+ *    and `current_basis_hashes` matching measured freeze-time hashes).
+ *
+ * @param state - Draft state record.
+ * @param content - Current draft version markdown content.
+ * @param reviews - Loaded external review records for this draft.
+ * @param currentBasisHashes - Measured basis hashes at freeze instant.
+ * @returns Gate evaluation result listing every failure reason.
+ */
+export function evaluateFreezeGates(
+  state: DraftState,
+  content: string,
+  reviews: readonly ExternalReviewRecord[],
+  currentBasisHashes?: Readonly<Record<string, string>>,
+): FreezeGateResult {
+  const entries: DraftReviewEntry[] = reviews.map((review, idx) => ({
+    sourceLabel: deriveReviewSourceLabel(review, idx),
+    ok: true,
+    raw: review,
+  }))
+  return evaluateFreezeGatesFromEntries(state, content, entries, currentBasisHashes)
+}
+
+/**
+ * Freeze a draft after enforcing all 7 freeze gates and export the final prompt to
+ * `<repoRoot>/.memory/prompt/<draft_id>.md` with a non-self-referential `FROZEN_PROOF` block.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Draft identifier.
+ * @param options - Optional measured freeze-time basis hashes, env, and timestamp.
+ * @returns Freeze result with exported path or list of gate failures.
+ */
+export async function freezeDraft(
+  repoRoot: string,
+  draftId: string,
+  options?: {
+    readonly currentBasisHashes?: Readonly<Record<string, string>>
+    readonly env?: NodeJS.ProcessEnv | undefined
+    readonly now?: Date
+  },
+): Promise<DraftFreezeResult> {
+  const draftDir = getDraftDir(repoRoot, draftId)
+  if (!existsSync(join(draftDir, 'state.json'))) {
+    return { ok: false, failures: [`Draft not found: ${draftId}`] }
+  }
+
+  return withDraftLock(draftDir, async () => {
+    const loaded = await readDraftStateUnlocked(draftDir)
+    if (!loaded.ok) {
+      return { ok: false, failures: [`Invalid draft state: ${loaded.errors.join('; ')}`] }
+    }
+    const state = loaded.value
+    if (!MUTABLE_DRAFT_STATUSES.has(state.status)) {
+      return { ok: false, failures: [`Draft ${draftId} is already in terminal status ${state.status}.`] }
+    }
+
+    const currentPath = join(draftDir, state.current_version_file)
+    if (!existsSync(currentPath)) {
+      return {
+        ok: false,
+        failures: [`Gate 6 failed: draft version file missing on disk (${state.current_version_file}).`],
+      }
+    }
+
+    const content = await readFile(currentPath, 'utf8')
+    const reviewEntries = await loadDraftReviewEntries(draftDir)
+    const measuredBasis = options?.currentBasisHashes ?? await computeBasisHashes(repoRoot, options?.env)
+    const gate = evaluateFreezeGatesFromEntries(state, content, reviewEntries, measuredBasis)
+    if (!gate.ok) {
+      return { ok: false, failures: gate.failures }
+    }
+
+    const exportRel = `.memory/prompt/${state.draft_id}.md`
+    const iso = (options?.now ?? new Date()).toISOString()
+    const canonicalBody = stripDraftHeaderLines(content)
+    const finalPromptSha256 = sha256Hex(canonicalBody)
+    const proofBlock = formatFrozenProof({
+      draftId: state.draft_id,
+      taskSlug: state.task_slug,
+      finalPromptPath: exportRel,
+      finalPromptSha256,
+      frozenAt: iso,
+    })
+    const exportedContent = formatFrozenExport(proofBlock, canonicalBody)
+    const frozenExportSha256 = sha256Hex(exportedContent)
+    await writeFileAtomic(join(repoRoot, exportRel), exportedContent, { mode: 0o600 })
+
+    const frozenState: DraftState = {
+      ...state,
+      status: 'FROZEN',
+      frozen_export_path: exportRel,
+      final_prompt_sha256: finalPromptSha256,
+      frozen_export_sha256: frozenExportSha256,
+      frozen_at: iso,
+      updated_at: iso,
+    }
+    await writeDraftState(draftDir, frozenState)
+    return { ok: true, state: frozenState, exportPath: exportRel }
+  })
+}

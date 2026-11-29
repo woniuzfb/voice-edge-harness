@@ -1,0 +1,586 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { CommandInvocation } from '@deepseek-ai/dsh-commands'
+import { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import { createDraft, getDraftDir, readDraftState } from '../src/drafts.ts'
+import { buildForemanFollowupPrompt, executeVeCommand, resolveInvocationCwd } from '../src/handler.ts'
+import { sha256Hex } from '../src/path-safety.ts'
+
+const tempDirs: string[] = []
+
+async function makeTempDir(prefix: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+function makeInvocation(
+  rawInput: string,
+  options?: {
+    readonly cwd?: string
+    readonly attachments?: CommandInvocation['attachments']
+  },
+): { invocation: CommandInvocation; followup: ReturnType<typeof vi.fn> } {
+  const followup = vi.fn()
+  const agent = {
+    session: {
+      header: options?.cwd === undefined ? {} : { cwd: options.cwd },
+    },
+    followup,
+  } as unknown as Agent
+  const invocation: CommandInvocation = {
+    commandId: CommandId('cmd-ve-test'),
+    agent,
+    rawInput,
+    attachments: options?.attachments ?? [],
+    signal: new AbortController().signal,
+  }
+  return { invocation, followup }
+}
+
+function makeCtx(wd?: string): Context {
+  return {
+    get: (key: string) => (key === 'workingDirectory' && wd !== undefined ? { get: () => wd } : undefined),
+  } as unknown as Context
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    await rm(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('VE command handler (all 9 entry points + cwd chain + attachment gate)', () => {
+  it('resolves cwd via workingDirectory -> session.header.cwd -> process.cwd()', () => {
+    const { invocation: withHeader } = makeInvocation('status', { cwd: '/tmp/header-cwd' })
+    expect(resolveInvocationCwd(makeCtx('/tmp/service-cwd'), withHeader)).toBe('/tmp/service-cwd')
+    expect(resolveInvocationCwd(makeCtx(), withHeader)).toBe('/tmp/header-cwd')
+    const { invocation: noHeader } = makeInvocation('status')
+    expect(resolveInvocationCwd(makeCtx(), noHeader)).toBe(process.cwd())
+  })
+
+  it('rejects attachments on all 6 restricted entries without invoking agent.followup (Oracle 1)', async () => {
+    const ceiling = await makeTempDir('ve-handler-att-')
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
+
+    for (const raw of ['', 'status', 'review', 'freeze d-1', 'audit d-1', 'audit d-1 --loop --max-rounds 3', 'decide PROP-1 rejected']) {
+      const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
+      const res = await executeVeCommand(makeCtx(), invocation, env)
+      expect(res.kind).toBe('error')
+      expect(followup).not.toHaveBeenCalled()
+    }
+  })
+
+  it('executes bare /ve, status, task, resume, revise, audit, freeze, review, and decide end-to-end', async () => {
+    const ceiling = await makeTempDir('ve-handler-e2e-')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    // 1. Bare /ve and /ve status
+    const bareRes = await executeVeCommand(ctx, makeInvocation('').invocation, env)
+    expect(bareRes.kind).toBe('success')
+    expect(bareRes.text).toContain('Usage:')
+
+    const statusRes = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+    expect(statusRes.kind).toBe('success')
+    expect(statusRes.text).toContain('VE Status (read-only)')
+
+    // 2. /ve task review auth middleware (with attachment -> routed to task, invokes followup)
+    const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
+    const taskCall = makeInvocation('task review auth middleware', { attachments: sampleAttachment })
+    const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
+    expect(taskRes.kind).toBe('success')
+    expect(taskCall.followup).toHaveBeenCalledTimes(1)
+    const draftId = /Created draft (\S+)/u.exec(taskRes.text ?? '')![1]!
+
+    // Status now displays active draft
+    const statusAfterTask = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+    expect(statusAfterTask.text).toContain(draftId)
+
+    // 3. /ve resume (success with note + manual edit, and missing draft error)
+    const draftDir = getDraftDir(repo, draftId)
+    await writeFile(join(draftDir, 'versions/v001.md'), '# Edited manually\n', 'utf8')
+    const resumeCall = makeInvocation(`resume ${draftId} check details`)
+    const resumeRes = await executeVeCommand(ctx, resumeCall.invocation, env)
+    expect(resumeRes.kind).toBe('success')
+    expect(resumeRes.text).toContain('manual edit captured')
+    expect(resumeCall.followup).toHaveBeenCalledTimes(1)
+
+    const resumePlain = makeInvocation(`resume ${draftId}`)
+    const resumePlainRes = await executeVeCommand(ctx, resumePlain.invocation, env)
+    expect(resumePlainRes.kind).toBe('success')
+    expect(resumePlainRes.text).not.toContain('manual edit captured')
+
+    const resumeMissing = await executeVeCommand(ctx, makeInvocation('resume missing-id').invocation, env)
+    expect(resumeMissing.kind).toBe('error')
+
+    // 4. /ve revise (text revision + error on missing draft)
+    const reviseCall = makeInvocation(`revise ${draftId} clarify whitelist`)
+    const reviseRes = await executeVeCommand(ctx, reviseCall.invocation, env)
+    expect(reviseRes.kind).toBe('success')
+    expect(reviseCall.followup).toHaveBeenCalledTimes(1)
+
+    const reviseMissing = await executeVeCommand(ctx, makeInvocation('revise missing-id note').invocation, env)
+    expect(reviseMissing.kind).toBe('error')
+
+    // 5. /ve audit single-round, --loop, and error on missing draft
+    const auditSingle = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
+    expect(auditSingle.kind).toBe('success')
+    expect(auditSingle.text).toContain('single-round')
+
+    const auditLoop = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --loop --max-rounds 3`).invocation, env)
+    expect(auditLoop.kind).toBe('success')
+    expect(auditLoop.text).toContain('loop (max_rounds=3)')
+
+    const auditMissing = await executeVeCommand(ctx, makeInvocation('audit missing-id').invocation, env)
+    expect(auditMissing.kind).toBe('error')
+
+    // 6. /ve freeze (rejected on incomplete draft, succeeds on valid draft)
+    const freezeFail = await executeVeCommand(ctx, makeInvocation(`freeze ${draftId}`).invocation, env)
+    expect(freezeFail.kind).toBe('error')
+    expect(freezeFail.text).toContain('Freeze rejected')
+
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Done',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- 1+1=2',
+      '## DoD\n- Green',
+    ].join('\n')
+    const readyDraft = await createDraft(repo, 'ready task', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const freezeOk = await executeVeCommand(ctx, makeInvocation(`freeze ${readyDraft.draft_id}`).invocation, env)
+    expect(freezeOk.kind).toBe('success')
+    expect(freezeOk.text).toContain(`.memory/prompt/${readyDraft.draft_id}.md`)
+
+    // Basis drift on disk causes CLI /ve freeze to reject with BASIS_STALE (Gate 7)
+    const driftDraft = await createDraft(repo, 'drift task', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const specFile = join(ceiling, 'veh', 've', '01-prompt-spec.md')
+    await writeFile(specFile, '# Modified basis spec on disk\n', 'utf8')
+    const freezeDrift = await executeVeCommand(ctx, makeInvocation(`freeze ${driftDraft.draft_id}`).invocation, env)
+    expect(freezeDrift.kind).toBe('error')
+    expect(freezeDrift.text).toContain('Gate 7')
+    expect(freezeDrift.text).toContain('BASIS_STALE')
+
+    // Supersede via /ve revise on frozen draft
+    const frozenState = await readDraftState(repo, readyDraft.draft_id)
+    expect(frozenState?.frozen_export_sha256).toMatch(/^[a-f0-9]{64}$/)
+    const readyDir = getDraftDir(repo, readyDraft.draft_id)
+    const supReviewPath = join(readyDir, 'reviews', 'rev-sup.json')
+    await writeFile(supReviewPath, JSON.stringify({
+      review_id: 'rev-sup',
+      draft_id: readyDraft.draft_id,
+      target_state: 'FROZEN',
+      prompt_sha256: frozenState!.frozen_export_sha256,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'SUPERSEDE_AND_REVISE',
+      findings: [],
+    }))
+    const supRes = await executeVeCommand(ctx, makeInvocation(`revise ${readyDraft.draft_id} ${supReviewPath}`).invocation, env)
+    expect(supRes.kind).toBe('success')
+    expect(supRes.text).toContain('Superseded')
+
+    // 7. /ve review (empty -> with proposal) and /ve decide (error + success)
+    const emptyReview = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
+    expect(emptyReview.kind).toBe('success')
+    expect(emptyReview.text).toContain('No proposals to review')
+
+    const queueDir = join(repo, '.memory', 've')
+    await mkdir(queueDir, { recursive: true })
+    await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
+      prop_id: 'PROP-H1',
+      run_id: 'run-h1',
+      target_file: '03-lessons.md',
+      summary: 'Handler proposal',
+      patch: '- handler lesson',
+      status: 'unreviewed',
+    })}\n`)
+
+    const populatedReview = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
+    expect(populatedReview.kind).toBe('success')
+    expect(populatedReview.text).toContain('PROP-H1')
+
+    const decideErr = await executeVeCommand(ctx, makeInvocation('decide PROP-NONE rejected').invocation, env)
+    expect(decideErr.kind).toBe('error')
+
+    const decideOk = await executeVeCommand(ctx, makeInvocation('decide PROP-H1 merged_global approved').invocation, env)
+    expect(decideOk.kind).toBe('success')
+    expect(decideOk.text).toContain('DEC-PROP-H1-r1')
+
+    // 8. Automatic journal reconciliation via /ve review for crashed ledger_committed entry
+    await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
+      prop_id: 'PROP-CRASH-H1',
+      run_id: 'run-crash-h1',
+      target_file: '03-lessons.md',
+      summary: 'Crashed proposal',
+      patch: '- crashed lesson',
+      status: 'unreviewed',
+    })}\n`)
+    const journalPath = join(ceiling, 'veh', 've', 'decision_journal.jsonl')
+    await writeFile(journalPath, `${JSON.stringify({
+      decision_id: 'DEC-PROP-CRASH-H1-r1',
+      decision_revision: 1,
+      prop_id: 'PROP-CRASH-H1',
+      decision: 'local_only',
+      stage: 'ledger_committed',
+      expected_patch_sha256: sha256Hex('- crashed lesson'),
+      source_repo: repo,
+      target_file: '03-lessons.md',
+      timestamp: '2026-11-28T03:00:00Z',
+    })}\n`)
+    const reconcileReview = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
+    expect(reconcileReview.kind).toBe('success')
+    const statusAfterReconcile = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+    expect(statusAfterReconcile.text).toContain('Pending journal entries: 0')
+  })
+
+  it('injects Foreman role redlines, weight paths, draft paths, and pending proposal reminders into followup prompts', async () => {
+    const ceiling = await makeTempDir('ve-handler-foreman-')
+    const repo = join(ceiling, 'repo')
+    const queueDir = join(repo, '.memory', 've')
+    await mkdir(queueDir, { recursive: true })
+    await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
+      prop_id: 'PROP-REMIND-1',
+      run_id: 'run-r1',
+      target_file: '03-lessons.md',
+      summary: 'Pending proposal',
+      patch: '- lesson',
+      status: 'unreviewed',
+    })}\n`)
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    const taskCall = makeInvocation('task harden foreman wake-up prompt')
+    const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
+    expect(taskRes.kind).toBe('success')
+    expect(taskCall.followup).toHaveBeenCalledTimes(1)
+    const msg = taskCall.followup.mock.calls[0]?.[0] as { content: { type: string; text?: string }[] }
+    const text = msg.content.find(c => c.type === 'text')?.text ?? ''
+    expect(text).toContain('[VE Foreman Role & Hard Redlines]')
+    expect(text).toContain('NEVER spawn or start Team Lead')
+    expect(text).toContain(join(ceiling, 'veh', 've'))
+    expect(text).toContain('Pending unreviewed global backprop proposals: 1')
+    expect(text).toContain('/ve review')
+
+    const zeroPrompt = buildForemanFollowupPrompt({
+      headline: 'Created draft d-0',
+      repoRoot: repo,
+      globalVeDir: join(ceiling, 'veh', 've'),
+      draftId: 'd-0',
+      draftDir: getDraftDir(repo, 'd-0'),
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 0,
+    })
+    expect(zeroPrompt).toContain('Pending unreviewed global backprop proposals: 0.')
+    expect(zeroPrompt).toContain('/ve freeze d-0')
+
+    // Bare /ve task wakes Foreman in standby intake mode without creating an empty draft
+    const standbyRepo = join(ceiling, 'standby-repo')
+    await mkdir(standbyRepo, { recursive: true })
+    const standbyCall = makeInvocation('task')
+    const standbyRes = await executeVeCommand(makeCtx(standbyRepo), standbyCall.invocation, env)
+    expect(standbyRes.kind).toBe('success')
+    expect(standbyRes.text).toContain('no draft created yet')
+    expect(standbyCall.followup).toHaveBeenCalledTimes(1)
+    const standbyMsg = standbyCall.followup.mock.calls[0]?.[0] as { content: { type: string; text?: string }[] }
+    const standbyText = standbyMsg.content.find(c => c.type === 'text')?.text ?? ''
+    expect(standbyText).toContain('standby intake mode')
+    expect(standbyText).toContain('/ve task <refined_requirement>')
+    const standbyStatus = await executeVeCommand(makeCtx(standbyRepo), makeInvocation('status').invocation, env)
+    expect(standbyStatus.text).toContain('Active drafts: none')
+  })
+
+  it('enforces Foreman/Team Lead boundary redlines, preserves attachments first, and covers pendingProposalCount 0 and >0 across all 4 followup entries', async () => {
+    const assertBoundaryPrompt = (text: string, repoRoot: string, globalVeDir: string): void => {
+      expect(text).toContain('[VE Foreman Role & Hard Redlines]')
+      expect(text).toContain('Allowed read-only scope: you MAY read relevant repository code (read-only)')
+      expect(text).toContain('7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):')
+      expect(text).toContain('NEVER modify production source or test code.')
+      expect(text).toContain('NEVER run tests or reproduction commands.')
+      expect(text).toContain('NEVER pre-prescribe concrete code implementations or fix plans in advance')
+      expect(text).toContain('NEVER spawn or start Team Lead.')
+      expect(text).toContain('NEVER write directly to `.memory/prompt/`')
+      expect(text).toContain('NEVER modify global `~/.veh/ve/` weights.')
+      expect(text).toContain('NEVER modify `CONSTITUTION.md`.')
+      expect(text).toContain(globalVeDir)
+      expect(text).toContain(join(repoRoot, '.memory', 've'))
+      expect(text).toContain(join(repoRoot, 'AGENTS.md'))
+      expect(text).not.toContain('DO NOT deep-read business implementation source code')
+      expect(text).not.toContain('Allowed lightweight read scope ONLY')
+    }
+
+    const extractFollowupText = (
+      followup: ReturnType<typeof vi.fn>,
+      expectedAttachment: unknown,
+    ): string => {
+      expect(followup).toHaveBeenCalledTimes(1)
+      const msg = followup.mock.calls[0]?.[0] as { content: { type: string; text?: string }[] }
+      expect(msg.content).toHaveLength(2)
+      expect(msg.content[0]).toEqual(expectedAttachment)
+      expect(msg.content[1]?.type).toBe('text')
+      return msg.content[1]?.text ?? ''
+    }
+
+    const ceiling = await makeTempDir('ve-handler-boundary-')
+    const vehHome = join(ceiling, 'veh')
+    const globalVeDir = join(vehHome, 've')
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const attachmentBlock = {
+      type: 'image' as const,
+      source: { type: 'base64' as const, media_type: 'image/png', data: 'AQID' },
+    }
+    const sampleAttachments = [attachmentBlock] as unknown as CommandInvocation['attachments']
+
+    // Branch A: pendingProposalCount === 0 across all 4 followup entries
+    const zeroRepo = join(ceiling, 'repo-zero')
+    await mkdir(zeroRepo, { recursive: true })
+    const zeroCtx = makeCtx(zeroRepo)
+
+    // 1. Bare /ve task (standby intake mode)
+    const bareTaskCall = makeInvocation('task', { attachments: sampleAttachments })
+    const bareTaskRes = await executeVeCommand(zeroCtx, bareTaskCall.invocation, env)
+    expect(bareTaskRes.kind).toBe('success')
+    const bareTaskText = extractFollowupText(bareTaskCall.followup, attachmentBlock)
+    assertBoundaryPrompt(bareTaskText, zeroRepo, globalVeDir)
+    expect(bareTaskText).toContain('standby intake mode')
+    expect(bareTaskText).toContain('Pending unreviewed global backprop proposals: 0.')
+    expect(bareTaskText).not.toContain('/ve review')
+
+    // 2. /ve task <req>
+    const reqTaskCall = makeInvocation('task enforce foreman redline', { attachments: sampleAttachments })
+    const reqTaskRes = await executeVeCommand(zeroCtx, reqTaskCall.invocation, env)
+    expect(reqTaskRes.kind).toBe('success')
+    const draftId = /Created draft (\S+)/u.exec(reqTaskRes.text ?? '')![1]!
+    const reqTaskText = extractFollowupText(reqTaskCall.followup, attachmentBlock)
+    assertBoundaryPrompt(reqTaskText, zeroRepo, globalVeDir)
+    expect(reqTaskText).toContain('Draft planning only:')
+    expect(reqTaskText).toContain('Pending unreviewed global backprop proposals: 0.')
+    expect(reqTaskText).not.toContain('/ve review')
+
+    // 3. /ve resume <id> [note]
+    const resumeCall = makeInvocation(`resume ${draftId} tighten scope`, { attachments: sampleAttachments })
+    const resumeRes = await executeVeCommand(zeroCtx, resumeCall.invocation, env)
+    expect(resumeRes.kind).toBe('success')
+    const resumeText = extractFollowupText(resumeCall.followup, attachmentBlock)
+    assertBoundaryPrompt(resumeText, zeroRepo, globalVeDir)
+    expect(resumeText).toContain('Draft planning only:')
+    expect(resumeText).toContain('Pending unreviewed global backprop proposals: 0.')
+    expect(resumeText).not.toContain('/ve review')
+
+    // 4. /ve revise <id> <target>
+    const reviseCall = makeInvocation(`revise ${draftId} clarify non-goals`, { attachments: sampleAttachments })
+    const reviseRes = await executeVeCommand(zeroCtx, reviseCall.invocation, env)
+    expect(reviseRes.kind).toBe('success')
+    const reviseText = extractFollowupText(reviseCall.followup, attachmentBlock)
+    assertBoundaryPrompt(reviseText, zeroRepo, globalVeDir)
+    expect(reviseText).toContain('Draft planning only:')
+    expect(reviseText).toContain('Pending unreviewed global backprop proposals: 0.')
+    expect(reviseText).not.toContain('/ve review')
+
+    // Branch B: pendingProposalCount > 0 across all 4 followup entries
+    const pendingRepo = join(ceiling, 'repo-pending')
+    const queueDir = join(pendingRepo, '.memory', 've')
+    await mkdir(queueDir, { recursive: true })
+    await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
+      prop_id: 'PROP-BOUNDARY-1',
+      run_id: 'run-boundary-1',
+      target_file: '03-lessons.md',
+      summary: 'Pending boundary proposal',
+      patch: '- boundary lesson',
+      status: 'unreviewed',
+    })}\n`)
+    const pendingCtx = makeCtx(pendingRepo)
+
+    const pBareCall = makeInvocation('task', { attachments: sampleAttachments })
+    expect((await executeVeCommand(pendingCtx, pBareCall.invocation, env)).kind).toBe('success')
+    const pBareText = extractFollowupText(pBareCall.followup, attachmentBlock)
+    assertBoundaryPrompt(pBareText, pendingRepo, globalVeDir)
+    expect(pBareText).toContain('Pending unreviewed global backprop proposals: 1')
+    expect(pBareText).toContain('/ve review')
+
+    const pReqCall = makeInvocation('task scoped with pending proposal', { attachments: sampleAttachments })
+    const pReqRes = await executeVeCommand(pendingCtx, pReqCall.invocation, env)
+    expect(pReqRes.kind).toBe('success')
+    const pDraftId = /Created draft (\S+)/u.exec(pReqRes.text ?? '')![1]!
+    const pReqText = extractFollowupText(pReqCall.followup, attachmentBlock)
+    assertBoundaryPrompt(pReqText, pendingRepo, globalVeDir)
+    expect(pReqText).toContain('Pending unreviewed global backprop proposals: 1')
+    expect(pReqText).toContain('/ve review')
+
+    const pResumeCall = makeInvocation(`resume ${pDraftId}`, { attachments: sampleAttachments })
+    expect((await executeVeCommand(pendingCtx, pResumeCall.invocation, env)).kind).toBe('success')
+    const pResumeText = extractFollowupText(pResumeCall.followup, attachmentBlock)
+    assertBoundaryPrompt(pResumeText, pendingRepo, globalVeDir)
+    expect(pResumeText).toContain('Pending unreviewed global backprop proposals: 1')
+    expect(pResumeText).toContain('/ve review')
+
+    const pReviseCall = makeInvocation(`revise ${pDraftId} add oracle`, { attachments: sampleAttachments })
+    expect((await executeVeCommand(pendingCtx, pReviseCall.invocation, env)).kind).toBe('success')
+    const pReviseText = extractFollowupText(pReviseCall.followup, attachmentBlock)
+    assertBoundaryPrompt(pReviseText, pendingRepo, globalVeDir)
+    expect(pReviseText).toContain('Pending unreviewed global backprop proposals: 1')
+    expect(pReviseText).toContain('/ve review')
+
+    // Oracle-1: active draft followup prompts enforce immutable version creation while standby omits draft-only rule
+    expect(bareTaskText).not.toContain('Immutable draft versions (STRICT)')
+    for (const draftFollowup of [reqTaskText, resumeText, reviseText, pReqText, pResumeText, pReviseText]) {
+      expect(draftFollowup).toContain('Immutable draft versions (STRICT)')
+      expect(draftFollowup).toContain('NEVER edit or overwrite any existing `versions/vNNN.md` in place')
+      expect(draftFollowup).toContain('versions/v(NNN+1).md')
+      expect(draftFollowup).toContain('state.json')
+    }
+  })
+
+  it('reports capturedManualEdit in /ve audit output when disk hash drift is ingested and omits it when clean (Oracle-2)', async () => {
+    const ceiling = await makeTempDir('ve-handler-audit-drift-')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    const taskRes = await executeVeCommand(ctx, makeInvocation('task audit drift handler check').invocation, env)
+    expect(taskRes.kind).toBe('success')
+    const draftId = /Created draft (\S+)/u.exec(taskRes.text ?? '')![1]!
+    const draftDir = getDraftDir(repo, draftId)
+
+    // Clean draft -> capturedManualEdit === false -> no manual edit suffix
+    const cleanAudit = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
+    expect(cleanAudit.kind).toBe('success')
+    expect(cleanAudit.text).not.toContain('manual edit captured into new version')
+
+    // Mutate v001.md on disk -> single-round /ve audit captures into v002.md and reports it
+    const editedV1 = '# Manually edited v001 on disk\n'
+    await writeFile(join(draftDir, 'versions/v001.md'), editedV1, 'utf8')
+    const driftSingle = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
+    expect(driftSingle.kind).toBe('success')
+    expect(driftSingle.text).toContain('audit_prompt_v002.md')
+    expect(driftSingle.text).toContain(sha256Hex(editedV1))
+    expect(driftSingle.text).toContain('(manual edit captured into new version)')
+
+    // Mutate v002.md on disk -> --loop /ve audit captures into v003.md and reports it
+    const editedV2 = '# Manually edited v002 on disk\n'
+    await writeFile(join(draftDir, 'versions/v002.md'), editedV2, 'utf8')
+    const driftLoop = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --loop --max-rounds 2`).invocation, env)
+    expect(driftLoop.kind).toBe('success')
+    expect(driftLoop.text).toContain('audit_loop_prompt_v003.md')
+    expect(driftLoop.text).toContain(sha256Hex(editedV2))
+    expect(driftLoop.text).toContain('(manual edit captured into new version)')
+  })
+
+  it('BUG_REPRO & PRESERVATION (Oracle-1 & Oracle-5): surfaces /ve review validation warnings without undefined and enforces Foreman root-cause boundary', async () => {
+    const ceiling = await makeTempDir('ve-handler-oracle15-')
+    const repo = join(ceiling, 'repo')
+    await mkdir(join(repo, '.memory', 've'), { recursive: true })
+    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_bad_manifest'), { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    // Corrupted manifest missing applied_lessons + proposal missing summary (and using source_run_id)
+    await writeFile(
+      join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_bad_manifest', 'manifest.json'),
+      JSON.stringify({ schema_version: 2, run_id: 'run-bad-manifest', lifecycle_state: 'finalized' }),
+      'utf8',
+    )
+    await writeFile(
+      join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
+      `${JSON.stringify({
+        prop_id: 'PROP-BAD-1',
+        source_run_id: 'run-bad',
+        target_file: '03-lessons.md',
+        patch: '- missing summary',
+        status: 'unreviewed',
+      })}\n`,
+      'utf8',
+    )
+
+    // Case 1: 0 valid proposals + warnings -> clean message with Validation warnings and zero "undefined"
+    const emptyWithWarnings = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
+    expect(emptyWithWarnings.kind).toBe('success')
+    expect(emptyWithWarnings.text).toContain('No proposals to review')
+    expect(emptyWithWarnings.text).toContain('Validation warnings')
+    expect(emptyWithWarnings.text).not.toContain('undefined')
+
+    // Case 2: Valid proposal alongside malformed proposal -> lists valid proposal + Validation warnings, zero "undefined"
+    await writeFile(
+      join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
+      [
+        JSON.stringify({
+          prop_id: 'PROP-BAD-1',
+          source_run_id: 'run-bad',
+          target_file: '03-lessons.md',
+          patch: '- missing summary',
+          status: 'unreviewed',
+        }),
+        JSON.stringify({
+          prop_id: 'PROP-GOOD-1',
+          run_id: 'run-good',
+          target_file: '03-lessons.md',
+          summary: 'Valid summary text',
+          patch: '- valid lesson',
+          status: 'unreviewed',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const validWithWarnings = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
+    expect(validWithWarnings.kind).toBe('success')
+    expect(validWithWarnings.text).toContain('PROP-GOOD-1 [03-lessons.md]: Valid summary text')
+    expect(validWithWarnings.text).toContain('Validation warnings')
+    expect(validWithWarnings.text).not.toContain('undefined')
+
+    // Oracle-5 (BUG_REPRO & PRESERVATION): Foreman root-cause boundary, 100% question passthrough & 7 Hard Redlines
+    const standbyPrompt = buildForemanFollowupPrompt({
+      headline: 'Standby',
+      repoRoot: repo,
+      globalVeDir: join(ceiling, 'veh', 've'),
+      pendingProposalCount: 0,
+    })
+    expect(standbyPrompt).toContain('Root-cause & user-question boundary (STRICT)')
+    expect(standbyPrompt).toContain('NEVER overstep to diagnose root causes or prescribe fix plans on behalf of the Team Lead')
+    expect(standbyPrompt).toContain("pass 100% of the user's questions, doubts, and original requirements verbatim to the downstream Team Lead")
+    expect(standbyPrompt).toContain('  1. NEVER modify production source or test code.')
+    expect(standbyPrompt).toContain('  7. NEVER modify `CONSTITUTION.md`.')
+  })
+})

@@ -4851,6 +4851,145 @@ describe('ChatView', () => {
     expect(failedView.container.querySelector('[data-state="error"]')).not.toBeNull()
   })
 
+  it('[BUG_REPRO] renders /ve commands with full invoked input across no-args, subcommands, and running/success/error states', () => {
+    const bare = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-ve-bare' as CommandNode['commandId'],
+        name: 've',
+        args: '',
+        outcome: { kind: 'success', text: 'VE status ready' },
+      })],
+    })
+    const bareView = render(<bare.ChatView {...bare.props} />)
+    expect(bareView.getByText('/ve')).toBeTruthy()
+    expect(bareView.getByText('VE status ready')).toBeTruthy()
+    expect(bareView.queryByRole('button')).toBeNull()
+    bareView.unmount()
+
+    const cases: Array<{
+      readonly id: string
+      readonly args: string
+      readonly expectedTitle: string
+      readonly outcome: CommandNode['outcome']
+      readonly state: 'running' | 'ok' | 'error'
+    }> = [
+      {
+        id: 'cmd-ve-review-running',
+        args: 'review',
+        expectedTitle: '/ve review',
+        outcome: null,
+        state: 'running',
+      },
+      {
+        id: 'cmd-ve-task-ok',
+        args: 'task fix bug',
+        expectedTitle: '/ve task fix bug',
+        outcome: { kind: 'success', text: 'Draft created' },
+        state: 'ok',
+      },
+      {
+        id: 'cmd-ve-freeze-ok',
+        args: 'freeze draft-1',
+        expectedTitle: '/ve freeze draft-1',
+        outcome: { kind: 'success', text: 'Frozen draft-1' },
+        state: 'ok',
+      },
+      {
+        id: 'cmd-ve-decide-err',
+        args: 'decide PROP-1 approve',
+        expectedTitle: '/ve decide PROP-1 approve',
+        outcome: { kind: 'error', text: 'Proposal not found' },
+        state: 'error',
+      },
+    ]
+
+    for (const item of cases) {
+      const h = makeHarness({
+        nodes: [command({
+          commandId: item.id as CommandNode['commandId'],
+          name: 've',
+          args: item.args,
+          outcome: item.outcome,
+        })],
+      })
+      const view = render(<h.ChatView {...h.props} />)
+      expect(view.getByText(item.expectedTitle)).toBeTruthy()
+      expect(view.container.querySelector(`[data-state="${item.state}"]`)).not.toBeNull()
+      view.unmount()
+    }
+  })
+
+  it('[BUG_REPRO] expands long single-line and multiline /ve task commands to show untruncated input and output', () => {
+    const longArgs = 'task ' + 'refactor-command-ve-schema-validation-'.repeat(6) + 'end'
+    const runningLong = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-ve-long-running' as CommandNode['commandId'],
+        name: 've',
+        args: longArgs,
+        outcome: null,
+      })],
+    })
+    const longView = render(<runningLong.ChatView {...runningLong.props} />)
+    expect(longView.getByText(`/ve ${longArgs}`)).toBeTruthy()
+    const longToggle = longView.getByRole('button')
+    expect(longToggle.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(longToggle)
+    expect(longToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(longView.container.querySelector('pre')?.textContent).toBe(`/ve ${longArgs}`)
+    longView.unmount()
+
+    const multilineArgs = 'task fix bug\nline two details\n\nline three'
+    const settledMultiline = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-ve-multiline-ok' as CommandNode['commandId'],
+        name: 've',
+        args: `  ${multilineArgs}  `,
+        outcome: { kind: 'success', text: 'Draft saved cleanly' },
+      })],
+    })
+    const multiView = render(<settledMultiline.ChatView {...settledMultiline.props} />)
+    expect(multiView.getByText('/ve task fix bug line two details line three')).toBeTruthy()
+    const multiToggle = multiView.getByRole('button')
+    expect(multiToggle.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(multiToggle)
+    expect(multiToggle.getAttribute('aria-expanded')).toBe('true')
+    expect(multiView.container.querySelector('pre')?.textContent).toBe(
+      `/ve ${multilineArgs}\n\nDraft saved cleanly`,
+    )
+    multiView.unmount()
+  })
+
+  it('[PRESERVATION] keeps /plan now and /compact rendering unchanged alongside /ve enhancements', () => {
+    const plan = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-plan-preserve' as CommandNode['commandId'],
+        name: 'plan',
+        args: ' now',
+        outcome: { kind: 'success', text: '已进入 plan mode' },
+      })],
+    })
+    const planView = render(<plan.ChatView {...plan.props} />)
+    expect(planView.getByText('plan')).toBeTruthy()
+    expect(planView.queryByText('/plan now')).toBeNull()
+    expect(planView.queryByRole('button')).toBeNull()
+    planView.unmount()
+
+    const compact = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-compact-preserve' as CommandNode['commandId'],
+        name: 'compact',
+        args: 'focus',
+        outcome: { kind: 'success', text: 'No compactable history yet.' },
+      })],
+    })
+    const compactView = render(<compact.ChatView {...compact.props} />)
+    expect(compactView.getByText('compact')).toBeTruthy()
+    expect(compactView.queryByText('/compact focus')).toBeNull()
+    expect(compactView.getByText('No compactable history yet.')).toBeTruthy()
+    expect(compactView.queryByRole('button')).toBeNull()
+    compactView.unmount()
+  })
+
   it('appends the running status at the transcript bottom only while the Session runs', () => {
     const h = makeHarness({ nodes: [user(1, 'do the thing'), assistant(2, 'working')] }, { running: true })
     const view = render(<h.ChatView {...h.props} />)
