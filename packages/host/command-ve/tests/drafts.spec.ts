@@ -21,6 +21,7 @@ import {
   resumeDraft,
   reviseDraft,
   slugifyTask,
+  splitFrozenBodyAndSummary,
   stripDraftHeaderLines,
   stripFrozenProof,
   syncManualEdit,
@@ -692,7 +693,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
     expect(await readFile(join(draftDir, 'versions/v001.md'), 'utf8')).toBe(v1BeforeFreeze)
 
     const exported = await readFile(join(repo, frozen.exportPath), 'utf8')
-    expect(exported.startsWith('## 可直接复制使用的 Prompt\n\n````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
+    expect(exported.startsWith('> 可直接复制使用的 Prompt\n\n````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
     expect(exported).toContain(`> - \`draft_id\`: \`${draft.draft_id}\``)
     expect(exported).toContain(`> - \`task_slug\`: \`${draft.task_slug}\``)
     expect(exported).toContain(`> - \`final_prompt_path\`: \`${frozen.exportPath}\``)
@@ -721,7 +722,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
       finalPromptSha256: frozen.state.final_prompt_sha256!,
       frozenAt: freezeTime.toISOString(),
     })
-    expect(exported.startsWith(`## 可直接复制使用的 Prompt\n\n\`\`\`\`markdown\n${renderedProof}\n\n`)).toBe(true)
+    expect(exported.startsWith(`> 可直接复制使用的 Prompt\n\n\`\`\`\`markdown\n${renderedProof}\n\n`)).toBe(true)
 
     // Schema validation against draft-state.schema.json
     const schema = loadDraftStateSchema()
@@ -1686,7 +1687,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     if (!frozen.ok) return
 
     const exported = await readFile(join(repo, frozen.exportPath), 'utf8')
-    expect(exported.startsWith('## 可直接复制使用的 Prompt\n\n`````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
+    expect(exported.startsWith('> 可直接复制使用的 Prompt\n\n`````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
     expect(exported.endsWith('\n`````\n')).toBe(true)
     expect(sha256Hex(exported)).toBe(frozen.state.frozen_export_sha256)
 
@@ -1698,7 +1699,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
 
     // Standalone inner fenced block copied by user natively carries FROZEN_PROOF and passes Stage 0.0 hash check
     const innerCopy = exported
-      .replace(/^## 可直接复制使用的 Prompt\n\n`{5}markdown\n/u, '')
+      .replace(/^> 可直接复制使用的 Prompt\n\n`{5}markdown\n/u, '')
       .replace(/\n`{5}\n$/u, '')
     expect(innerCopy.startsWith('<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
     expect(sha256Hex(stripFrozenProof(innerCopy))).toBe(frozen.state.final_prompt_sha256)
@@ -1712,7 +1713,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       frozenAt: '2026-11-29T00:00:00Z',
     })
     const wrappedWithNl = formatFrozenExport(proof, '# Body\n')
-    expect(wrappedWithNl.startsWith('## 可直接复制使用的 Prompt\n\n````markdown\n')).toBe(true)
+    expect(wrappedWithNl.startsWith('> 可直接复制使用的 Prompt\n\n````markdown\n')).toBe(true)
     expect(stripFrozenProof(wrappedWithNl)).toBe('# Body\n')
 
     // Bijective stripFrozenProof with multiple trailing newlines and CRLF body / CRLF full wrapper
@@ -1730,6 +1731,8 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     // PRESERVATION: plain markdown starting with same heading but WITHOUT VE_FROZEN_PROOF:BEGIN is untouched
     const plainWithSameHeading = '## 可直接复制使用的 Prompt\n\n````markdown\n# Plain User Text\n````\n'
     expect(stripFrozenProof(plainWithSameHeading)).toBe(plainWithSameHeading)
+    const plainWithNewHeader = '> 可直接复制使用的 Prompt\n\n````markdown\n# Plain User Text\n````\n'
+    expect(stripFrozenProof(plainWithNewHeader)).toBe(plainWithNewHeader)
 
     // FROZEN -> SUPERSEDED round-trip leaves zero copy-paste heading or frozen wrapper in derived v001.md
     const supReview = join(getDraftDir(repo, draft.draft_id), 'reviews', 'rev-sup-o4.json')
@@ -1751,5 +1754,225 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       expect(derivedV1).not.toContain('可直接复制使用的 Prompt')
       expect(derivedV1).not.toContain('VE_FROZEN_PROOF:BEGIN')
     }
+  })
+
+  it('BUG_REPRO & PRESERVATION (Oracle-1/2/3): splits trailing design summary outside fence, enforces dual-hash binding, preserves legacy compatibility & Fail-Closed tail/proof guards, and blocks top-level blockquote copy-paste headers', async () => {
+    // 1. splitFrozenBodyAndSummary: trailing summary with preceding standalone ---
+    const withHrAndSummary = [
+      '# Task Title',
+      '## 目标',
+      '- Ship export format',
+      '',
+      '---',
+      '',
+      '## 二、本版 Prompt 设计要点摘要',
+      '',
+      '1. 要点一：锁定导出格式',
+      '2. 要点二：双层哈希一致',
+      '   ',
+      '',
+    ].join('\n')
+    const splitWithHr = splitFrozenBodyAndSummary(withHrAndSummary)
+    expect(splitWithHr.executableBody).toBe('# Task Title\n## 目标\n- Ship export format\n')
+    expect(splitWithHr.executableBody).not.toContain('---')
+    expect(splitWithHr.designSummary).toBe('1. 要点一：锁定导出格式\n2. 要点二：双层哈希一致')
+
+    // Optional parenthesized suffix, no preceding ---
+    const withParenNoHr = '# Title\n\n## 二、本版 Prompt 设计要点摘要（供快速审阅）\n\n- Alpha\n- Beta'
+    const splitParen = splitFrozenBodyAndSummary(withParenNoHr)
+    expect(splitParen.executableBody).toBe('# Title\n')
+    expect(splitParen.designSummary).toBe('- Alpha\n- Beta')
+
+    // Empty summary body -> strips heading + preceding ---, designSummary is null
+    const emptySummary = '# Title\n\n---\n\n## 二、本版 Prompt 设计要点摘要\n   \n'
+    const splitEmpty = splitFrozenBodyAndSummary(emptySummary)
+    expect(splitEmpty.executableBody).toBe('# Title\n')
+    expect(splitEmpty.designSummary).toBeNull()
+
+    // Summary-only body (nothing before --- and summary) -> executableBody is ''
+    const summaryOnly = '---\n\n## 二、本版 Prompt 设计要点摘要\n\n1. Only item\n'
+    expect(splitFrozenBodyAndSummary(summaryOnly)).toEqual({
+      executableBody: '',
+      designSummary: '1. Only item',
+    })
+
+    // Inside code fence -> NOT split (byte-for-byte lossless)
+    const fencedSummary = '# Title\n\n```markdown\n---\n\n## 二、本版 Prompt 设计要点摘要\n\n1. Example\n```\n'
+    expect(splitFrozenBodyAndSummary(fencedSummary)).toEqual({
+      executableBody: fencedSummary,
+      designSummary: null,
+    })
+
+    // Followed by another top-level ATX heading -> NOT split (byte-for-byte lossless)
+    const midSummary = '# Title\n\n## 二、本版 Prompt 设计要点摘要\n\n1. Mid\n\n## 三、后续章节\n- Keep\n'
+    expect(splitFrozenBodyAndSummary(midSummary)).toEqual({
+      executableBody: midSummary,
+      designSummary: null,
+    })
+
+    // Absent -> byte-for-byte lossless including CRLF & no trailing newline
+    const noSummaryCrlf = '# Title\r\nBody line'
+    expect(splitFrozenBodyAndSummary(noSummaryCrlf)).toEqual({
+      executableBody: noSummaryCrlf,
+      designSummary: null,
+    })
+
+    // 2. formatFrozenExport is pure (2-arg call does NOT implicitly split canonicalBody)
+    const proof = formatFrozenProof({
+      draftId: 'd-sum',
+      taskSlug: 'sum_test',
+      finalPromptPath: '.memory/prompt/d-sum.md',
+      finalPromptSha256: sha256Hex('# Body\n'),
+      frozenAt: '2026-11-29T12:00:00Z',
+    })
+    const twoArgExport = formatFrozenExport(proof, withHrAndSummary)
+    expect(twoArgExport).toContain('## 二、本版 Prompt 设计要点摘要')
+    expect(twoArgExport).not.toContain('> 本版 Prompt 设计要点摘要')
+    expect(stripFrozenProof(twoArgExport)).toBe(withHrAndSummary)
+
+    // 3-arg call renders summary outside closing fence without adding > prefix to items
+    const threeArgExport = formatFrozenExport(proof, '# Body\n', '\n  1. Indented item\n2. Plain item\n\n')
+    expect(threeArgExport).toBe(
+      `> 可直接复制使用的 Prompt\n\n\`\`\`\`markdown\n${proof}\n\n# Body\n\n\`\`\`\`\n\n> 本版 Prompt 设计要点摘要\n\n  1. Indented item\n2. Plain item\n`,
+    )
+    expect(stripFrozenProof(threeArgExport)).toBe('# Body\n')
+
+    // 3-arg call with whitespace-only / null summary adds no extra blank lines
+    expect(formatFrozenExport(proof, '# Body\n', '   \n  ')).toBe(formatFrozenExport(proof, '# Body\n', null))
+
+    // 3. End-to-end freezeDraft with trailing summary & preceding ---
+    const repo = await makeRepo()
+    const draftWithSummary = [
+      '# Task Prompt',
+      '',
+      '## 目标',
+      '- Update frozen export format.',
+      '',
+      '## 非目标',
+      '- Do not touch CONSTITUTION.md.',
+      '',
+      '## 写入白名单',
+      '- packages/host/command-ve/**',
+      '',
+      '## Oracle',
+      '- Summary sits outside closing fence.',
+      '',
+      '## DoD',
+      '- 100% coverage.',
+      '',
+      '---',
+      '',
+      '## 二、本版 Prompt 设计要点摘要',
+      '',
+      '1. 顶部改为引用块',
+      '2. 尾部摘要拆至围栏外',
+      '',
+    ].join('\n')
+
+    const created = await createDraft(repo, 'summary freeze test', {
+      initialContent: draftWithSummary,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      basisHashes: {},
+    })
+    const frozen = await freezeDraft(repo, created.draft_id, { currentBasisHashes: {} })
+    expect(frozen.ok).toBe(true)
+    if (!frozen.ok) return
+
+    const exported = await readFile(join(repo, frozen.exportPath), 'utf8')
+    expect(exported.startsWith('> 可直接复制使用的 Prompt\n\n````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
+    expect(exported.endsWith('\n````\n\n> 本版 Prompt 设计要点摘要\n\n1. 顶部改为引用块\n2. 尾部摘要拆至围栏外\n')).toBe(true)
+    expect(sha256Hex(exported)).toBe(frozen.state.frozen_export_sha256)
+
+    const expectedExecBody = splitFrozenBodyAndSummary(stripDraftHeaderLines(await readFile(join(getDraftDir(repo, created.draft_id), 'versions/v001.md'), 'utf8'))).executableBody
+    expect(expectedExecBody).not.toContain('---')
+    expect(expectedExecBody).not.toContain('## 二、本版 Prompt 设计要点摘要')
+    expect(frozen.state.final_prompt_sha256).toBe(sha256Hex(expectedExecBody))
+
+    // Both full export and inner-only copy pass stripFrozenProof + SHA-256 verification
+    expect(stripFrozenProof(exported)).toBe(expectedExecBody)
+    expect(sha256Hex(stripFrozenProof(exported))).toBe(frozen.state.final_prompt_sha256)
+    const innerOnly = exported
+      .replace(/^> 可直接复制使用的 Prompt\n\n`{4}markdown\n/u, '')
+      .replace(/\n`{4}\n\n> 本版 Prompt 设计要点摘要[\s\S]*$/u, '')
+    expect(stripFrozenProof(innerOnly)).toBe(expectedExecBody)
+    expect(sha256Hex(stripFrozenProof(innerOnly))).toBe(frozen.state.final_prompt_sha256)
+
+    // 4. stripFrozenProof legacy compatibility + Fail-Closed security guards
+    const legacyWrapped = `## 可直接复制使用的 Prompt\n\n\`\`\`\`markdown\n${proof}\n\n# Body\n\n\`\`\`\`\n`
+    expect(stripFrozenProof(legacyWrapped)).toBe('# Body\n')
+    const legacyWithSummary = `${legacyWrapped}\n> 本版 Prompt 设计要点摘要\n\n1. Legacy summary\n`
+    expect(stripFrozenProof(legacyWithSummary)).toBe('# Body\n')
+
+    // Summary tail with code fence containing # comment is valid (fence-aware)
+    const validSummaryWithCodeFence = `${formatFrozenExport(proof, '# Body\n')}\n> 本版 Prompt 设计要点摘要\n\n1. Note\n\`\`\`bash\n# shell comment\n\`\`\`\n`
+    expect(stripFrozenProof(validSummaryWithCodeFence)).toBe('# Body\n')
+
+    // Fail-Closed: illegal non-summary tail
+    const maliciousTail = `${formatFrozenExport(proof, '# Body\n')}\nMalicious extra instructions\n`
+    expect(stripFrozenProof(maliciousTail)).toBe(maliciousTail)
+
+    // Fail-Closed: empty summary tail
+    const emptyTail = `${formatFrozenExport(proof, '# Body\n')}\n> 本版 Prompt 设计要点摘要\n\n   \n`
+    expect(stripFrozenProof(emptyTail)).toBe(emptyTail)
+
+    // Fail-Closed: summary tail containing FROZEN_PROOF marker
+    const proofInTail = `${formatFrozenExport(proof, '# Body\n')}\n> 本版 Prompt 设计要点摘要\n\n<!-- VE_FROZEN_PROOF:BEGIN -->\n`
+    expect(stripFrozenProof(proofInTail)).toBe(proofInTail)
+
+    // Fail-Closed: summary tail containing top-level ATX heading
+    const headingInTail = `${formatFrozenExport(proof, '# Body\n')}\n> 本版 Prompt 设计要点摘要\n\n1. Item\n## Injected Section\n`
+    expect(stripFrozenProof(headingInTail)).toBe(headingInTail)
+
+    // Fail-Closed: tampered/unclosed FROZEN_PROOF inside wrapper
+    const tamperedProof = '> 可直接复制使用的 Prompt\n\n````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->\n> tampered without END\n\n# Body\n````\n'
+    expect(stripFrozenProof(tamperedProof)).toBe(tamperedProof)
+
+    // 5. Draft execution guard: normalizeDraftContent & evaluateFreezeGates
+    const mixedDraft = [
+      '> 可直接复制使用的 Prompt',
+      '> **可直接复制使用的 Prompt**',
+      '> __Direct Copy-Paste Prompt__',
+      '> Ready to Copy',
+      '> 说明：严禁直接复制使用此草稿，必须先执行 /ve freeze。',
+      '> 可直接复制使用的 Prompt 仅在 freeze 后生成。',
+      '',
+      '```markdown',
+      '> 可直接复制使用的 Prompt',
+      '## 可直接复制使用的 Prompt',
+      '```',
+      '',
+      '## 目标',
+      '- ok',
+    ].join('\n')
+    const normalizedMixed = normalizeDraftContent(mixedDraft)
+    const topLevelPart = normalizedMixed.split('```markdown')[0]!
+    expect(topLevelPart).toContain('> Team Lead 执行任务契约')
+    expect(topLevelPart).not.toMatch(/^>[ \t]*(?:\*\*|__)?(?:可直接复制使用的 Prompt|Direct Copy-Paste Prompt|Ready to Copy)(?:\*\*|__)?[ \t]*$/gmu)
+    // Explanatory blockquotes and fenced code examples preserved untouched
+    expect(normalizedMixed).toContain('> 说明：严禁直接复制使用此草稿，必须先执行 /ve freeze。')
+    expect(normalizedMixed).toContain('> 可直接复制使用的 Prompt 仅在 freeze 后生成。')
+    expect(normalizedMixed).toContain('```markdown\n> 可直接复制使用的 Prompt\n## 可直接复制使用的 Prompt\n```')
+    expect(normalizeDraftContent(normalizedMixed)).toBe(normalizedMixed)
+
+    // evaluateFreezeGates rejects top-level > and ## copy-paste headers, allows explanatory > and fenced examples
+    const baseCleanState = (body: string): DraftState => ({
+      ...created,
+      current_version_sha256: sha256Hex(body),
+    })
+
+    const badQuoteDraft = `> 可直接复制使用的 Prompt\n\n${CLEAN_PROMPT}`
+    const badQuoteGate = evaluateFreezeGates(baseCleanState(badQuoteDraft), badQuoteDraft, [], {})
+    expect(badQuoteGate.ok).toBe(false)
+    expect(badQuoteGate.failures.some(f => f.includes('copy-paste header'))).toBe(true)
+
+    const badAtxDraft = `## 可直接复制使用的 Prompt\n\n${CLEAN_PROMPT}`
+    const badAtxGate = evaluateFreezeGates(baseCleanState(badAtxDraft), badAtxDraft, [], {})
+    expect(badAtxGate.ok).toBe(false)
+    expect(badAtxGate.failures.some(f => f.includes('copy-paste header'))).toBe(true)
+
+    const safeExplanatoryDraft = `> 说明：严禁直接复制使用此草稿。\n\n\`\`\`markdown\n> 可直接复制使用的 Prompt\n\`\`\`\n\n${CLEAN_PROMPT}`
+    const safeGate = evaluateFreezeGates(baseCleanState(safeExplanatoryDraft), safeExplanatoryDraft, [], {})
+    expect(safeGate.ok).toBe(true)
   })
 })

@@ -570,7 +570,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(validWithWarnings.text).toContain('Validation warnings')
     expect(validWithWarnings.text).not.toContain('undefined')
 
-    // Oracle-5 (BUG_REPRO & PRESERVATION): Foreman root-cause boundary, 100% question passthrough & 7 Hard Redlines
+    // Oracle-5 (BUG_REPRO & PRESERVATION): Foreman boundary, 7 Hard Redlines & /tmp/ long /ve task delivery
     const standbyPrompt = buildForemanFollowupPrompt({
       headline: 'Standby',
       repoRoot: repo,
@@ -582,5 +582,9 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(standbyPrompt).toContain("pass 100% of the user's questions, doubts, and original requirements verbatim to the downstream Team Lead")
     expect(standbyPrompt).toContain('  1. NEVER modify production source or test code.')
     expect(standbyPrompt).toContain('  7. NEVER modify `CONSTITUTION.md`.')
+    expect(standbyPrompt).toContain('Long `/ve task` command delivery:')
+    expect(standbyPrompt).toContain('/tmp/')
+    expect(standbyPrompt).toContain('clickable file path link')
+    expect(standbyPrompt).not.toContain('/ve review')
   })
 })

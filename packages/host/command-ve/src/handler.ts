@@ -140,6 +140,7 @@ export function buildForemanFollowupPrompt(params: {
     '  5. NEVER write directly to `.memory/prompt/` (only `/ve freeze` exports).',
     '  6. NEVER modify global `~/.veh/ve/` weights.',
     '  7. NEVER modify `CONSTITUTION.md`.',
+    '- Long `/ve task` command delivery: whenever providing a long `/ve task <refined_requirement>` command to the user, in addition to providing the full command text in your reply, also write the full command to a local temporary file under `/tmp/` and include a clickable file path link in your reply.',
     ...draftLines,
   ].join('\n')
 }

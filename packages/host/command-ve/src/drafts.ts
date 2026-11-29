@@ -48,16 +48,21 @@ export const DRAFT_ONLY_HEADER = '⛔ [DRAFT_ONLY / NOT_FROZEN] 此文件为包�
 const DRAFT_ONLY_LINE_PATTERN = /^[ \t]*⛔\s*\[DRAFT_ONLY\s*\/\s*NOT_FROZEN\].*$/u
 const DRAFT_ONLY_TOP_PATTERN = /^[ \t]*⛔\s*\[DRAFT_ONLY\s*\/\s*NOT_FROZEN\]/u
 const DRAFT_TITLE_LINE_PATTERN = /^[ \t]*#\s+Draft:.*$/u
-const ATX_HEADING_LINE_PATTERN = /^(#{1,6}[ \t]+)(.*)$/gmu
-const COPY_PASTE_HEADING_PATTERN = new RegExp(
-  [
-    '(?:可)?直接复制使用(?:的)?(?:[ \\t]*Prompt)?',
-    '可复制使用(?:的)?(?:[ \\t]*Prompt)?',
-    'Direct\\s+Copy-?Paste(?:\\s+Prompt)?',
-    'Ready\\s+to\\s+Copy(?:\\s+Prompt)?',
-  ].join('|'),
-  'giu',
-)
+const COPY_PASTE_CORE_PATTERNS = [
+  '(?:可)?直接复制使用(?:的)?(?:[ \\t]*Prompt)?',
+  '可复制使用(?:的)?(?:[ \\t]*Prompt)?',
+  'Direct\\s+Copy-?Paste(?:\\s+Prompt)?',
+  'Ready\\s+to\\s+Copy(?:\\s+Prompt)?',
+].join('|')
+const COPY_PASTE_HEADING_PATTERN = new RegExp(COPY_PASTE_CORE_PATTERNS, 'giu')
+const COPY_PASTE_HEADING_TEST_PATTERN = new RegExp(COPY_PASTE_CORE_PATTERNS, 'iu')
+const COPY_PASTE_STANDALONE_PATTERN = new RegExp(`^(?:${COPY_PASTE_CORE_PATTERNS})$`, 'iu')
+const SINGLE_LINE_ATX_HEADING_PATTERN = /^(#{1,6}[ \t]+)(.*)$/u
+const BLOCKQUOTE_LINE_PATTERN = /^([ \t]*>(?:[ \t]*>)*[ \t]*)(.*)$/u
+const BLANK_LINE_PATTERN = /^[ \t]*$/u
+const STANDALONE_HR_PATTERN = /^[ \t]*---[ \t]*$/u
+const SUMMARY_SECTION_HEADING_PATTERN = /^##[ \t]+二、本版 Prompt 设计要点摘要(?:[（(][^\r\n]*[）)])?[ \t]*$/u
+const TOP_LEVEL_ATX_HEADING_PATTERN = /^#{1,6}[ \t]+/u
 const FROZEN_PROOF_TOP_PATTERN = new RegExp(
   [
     '^\\uFEFF?(?:[ \\t]*\\r?\\n)*<!-- VE_FROZEN_PROOF:BEGIN -->\\r?\\n',
@@ -115,9 +120,102 @@ export interface FrozenProofFields {
   readonly frozenAt: string
 }
 
+interface IndexedLine {
+  readonly start: number
+  readonly end: number
+  readonly nextStart: number
+  readonly text: string
+  readonly eol: string
+}
+
+function splitLinesWithOffsets(content: string): IndexedLine[] {
+  const lines: IndexedLine[] = []
+  let offset = 0
+  while (offset < content.length) {
+    const lfIdx = content.indexOf('\n', offset)
+    const hasLf = lfIdx !== -1
+    const rawEnd = hasLf ? lfIdx : content.length
+    const hasCr = rawEnd > offset && content.charCodeAt(rawEnd - 1) === 13
+    const end = hasCr ? rawEnd - 1 : rawEnd
+    const nextStart = hasLf ? lfIdx + 1 : content.length
+    lines.push({
+      start: offset,
+      end,
+      nextStart,
+      text: content.slice(offset, end),
+      eol: content.slice(end, nextStart),
+    })
+    offset = nextStart
+  }
+  return lines
+}
+
+function scanOutermostLines(
+  lines: readonly IndexedLine[],
+  visitor: (line: IndexedLine, index: number) => boolean | void,
+): void {
+  let activeFenceLen: number | null = null
+  for (const [i, line] of lines.entries()) {
+    if (activeFenceLen !== null) {
+      const closeTicks = CLOSE_FENCE_PATTERN.exec(line.text)?.[1]
+      if (closeTicks !== undefined && closeTicks.length >= activeFenceLen) {
+        activeFenceLen = null
+      }
+      continue
+    }
+    const openTicks = OPEN_FENCE_PATTERN.exec(line.text)?.[1]
+    if (openTicks !== undefined) {
+      activeFenceLen = openTicks.length
+      continue
+    }
+    if (visitor(line, i) === true) {
+      return
+    }
+  }
+}
+
+function matchStandaloneBlockquoteCopyPasteHeader(line: string): string | null {
+  const quoteMatch = BLOCKQUOTE_LINE_PATTERN.exec(line)
+  if (quoteMatch === null) return null
+  const prefix = String(quoteMatch[1])
+  const body = String(quoteMatch[2]).trim()
+  const unwrapped = body.replace(/^(?:\*\*|__)(.*)(?:\*\*|__)$/u, '$1').trim()
+  return COPY_PASTE_STANDALONE_PATTERN.test(unwrapped) ? prefix : null
+}
+
+function hasTopLevelCopyPasteHeader(content: string): boolean {
+  const lines = splitLinesWithOffsets(content)
+  let found = false
+  scanOutermostLines(lines, (line) => {
+    const atxMatch = SINGLE_LINE_ATX_HEADING_PATTERN.exec(line.text)
+    if (atxMatch !== null && COPY_PASTE_HEADING_TEST_PATTERN.test(String(atxMatch[2]))) {
+      found = true
+      return true
+    }
+    if (matchStandaloneBlockquoteCopyPasteHeader(line.text) !== null) {
+      found = true
+      return true
+    }
+  })
+  return found
+}
+
+function hasTopLevelAtxHeading(content: string): boolean {
+  const lines = splitLinesWithOffsets(content)
+  let found = false
+  scanOutermostLines(lines, (line) => {
+    if (TOP_LEVEL_ATX_HEADING_PATTERN.test(line.text)) {
+      found = true
+      return true
+    }
+  })
+  return found
+}
+
 /**
  * Normalize raw draft content by idempotently ensuring a top `DRAFT_ONLY` warning banner
- * and deterministically rewriting copy-paste ATX headings.
+ * and deterministically rewriting top-level copy-paste ATX headings and standalone blockquote
+ * copy-paste headers outside fenced code blocks.
  *
  * @param rawContent - Raw draft markdown content.
  * @returns Normalized draft markdown content.
@@ -127,11 +225,23 @@ export function normalizeDraftContent(rawContent: string): string {
   const withHeader = DRAFT_ONLY_TOP_PATTERN.test(trimmedTop)
     ? trimmedTop.replace(/^[ \t]+/u, '')
     : `${DRAFT_ONLY_HEADER}\n\n${trimmedTop}`
-  return withHeader.replace(
-    ATX_HEADING_LINE_PATTERN,
-    (_match, prefix: string, headingText: string) =>
-      `${prefix}${headingText.replace(COPY_PASTE_HEADING_PATTERN, 'Team Lead 执行任务契约')}`,
-  )
+  const lines = splitLinesWithOffsets(withHeader)
+  const rewrites = new Map<number, string>()
+  scanOutermostLines(lines, (line, idx) => {
+    const atxMatch = SINGLE_LINE_ATX_HEADING_PATTERN.exec(line.text)
+    if (atxMatch !== null) {
+      const rewritten = `${String(atxMatch[1])}${String(atxMatch[2]).replace(COPY_PASTE_HEADING_PATTERN, 'Team Lead 执行任务契约')}`
+      if (rewritten !== line.text) {
+        rewrites.set(idx, rewritten)
+      }
+      return
+    }
+    const quotePrefix = matchStandaloneBlockquoteCopyPasteHeader(line.text)
+    if (quotePrefix !== null) {
+      rewrites.set(idx, `${quotePrefix}Team Lead 执行任务契约`)
+    }
+  })
+  return lines.map((line, idx) => `${rewrites.get(idx) ?? line.text}${line.eol}`).join('')
 }
 
 /**
@@ -182,52 +292,147 @@ export function formatFrozenProof(proof: FrozenProofFields): string {
   ].join('\n')
 }
 
-const BACKTICK_RUN_PATTERN = /`+/gu
-const FROZEN_EXPORT_WRAPPER_PATTERN = new RegExp(
-  [
-    '^\\uFEFF?(?:[ \\t]*\\r?\\n)*## 可直接复制使用的 Prompt\\r?\\n\\r?\\n',
-    '(`{4,})markdown\\r?\\n',
-    '([\\s\\S]*?)(?:\\r\\n|\\n)\\1(?:\\r?\\n)?$',
-  ].join(''),
-  'u',
-)
-
-/**
- * Wrap a `FROZEN_PROOF` metadata block and canonical prompt body in a dynamically
- * fenced copy-pasteable Markdown block (`## 可直接复制使用的 Prompt`) so copying
- * the fenced block alone preserves `FROZEN_PROOF` and passes Stage 0.0 Preflight.
- *
- * Unconditionally inserts exactly one `\n` between `canonicalBody` and the closing
- * fence so {@link stripFrozenProof} is strictly bijective regardless of trailing newlines.
- *
- * @param proofBlock - Rendered `FROZEN_PROOF` block.
- * @param canonicalBody - Canonical prompt body (without draft headers or proof block).
- * @returns Full exported frozen prompt markdown content.
- */
-export function formatFrozenExport(proofBlock: string, canonicalBody: string): string {
-  let maxTicks = 0
-  for (const match of canonicalBody.matchAll(BACKTICK_RUN_PATTERN)) {
-    if (match[0].length > maxTicks) {
-      maxTicks = match[0].length
-    }
-  }
-  const fence = '`'.repeat(Math.max(4, maxTicks + 1))
-  return `## 可直接复制使用的 Prompt\n\n${fence}markdown\n${proofBlock}\n\n${canonicalBody}\n${fence}\n`
+/** Result of splitting an optional trailing design summary section from a canonical draft body. */
+export interface SplitFrozenBodyResult {
+  /** Executable prompt body with any trailing design summary section (and preceding `---`) removed. */
+  readonly executableBody: string
+  /** Verbatim trailing design summary items (leading/trailing blank lines trimmed), or `null` when absent/empty. */
+  readonly designSummary: string | null
 }
 
 /**
- * Strip an optional outer copy-pasteable frozen export wrapper and leading `FROZEN_PROOF`
- * metadata block from a frozen export, leaving the canonical body byte-for-byte intact.
+ * Split an optional outermost trailing `## 二、本版 Prompt 设计要点摘要` section (and any
+ * immediately preceding standalone `---` separator) from a canonical prompt body.
+ *
+ * When the section is absent, inside a code fence, or followed by another top-level ATX heading,
+ * returns `{ executableBody: canonicalBody, designSummary: null }` byte-for-byte unchanged.
+ *
+ * @param canonicalBody - Canonical prompt body after stripping top draft headers.
+ * @returns Separated executable body and optional verbatim design summary.
+ */
+export function splitFrozenBodyAndSummary(canonicalBody: string): SplitFrozenBodyResult {
+  const lines = splitLinesWithOffsets(canonicalBody)
+  let summaryHeadingIndex = -1
+
+  scanOutermostLines(lines, (line, idx) => {
+    if (SUMMARY_SECTION_HEADING_PATTERN.test(line.text)) {
+      summaryHeadingIndex = idx
+    } else if (summaryHeadingIndex !== -1 && TOP_LEVEL_ATX_HEADING_PATTERN.test(line.text)) {
+      summaryHeadingIndex = -1
+    }
+  })
+
+  if (summaryHeadingIndex === -1) {
+    return { executableBody: canonicalBody, designSummary: null }
+  }
+
+  const rawSummary = lines.slice(summaryHeadingIndex + 1).map(l => l.text).join('\n')
+  const trimmedSummary = rawSummary.replace(/^(?:[ \t]*\n)+/u, '').replace(/(?:\n[ \t]*)+$/u, '')
+  const designSummary = trimmedSummary.trim().length > 0 ? trimmedSummary : null
+
+  const prefixLines = lines.slice(0, summaryHeadingIndex)
+  const popTrailingBlanks = (): void => {
+    let tail = prefixLines[prefixLines.length - 1]
+    while (tail !== undefined && BLANK_LINE_PATTERN.test(tail.text)) {
+      prefixLines.pop()
+      tail = prefixLines[prefixLines.length - 1]
+    }
+  }
+  popTrailingBlanks()
+  const hrCandidate = prefixLines[prefixLines.length - 1]
+  if (hrCandidate !== undefined && STANDALONE_HR_PATTERN.test(hrCandidate.text)) {
+    prefixLines.pop()
+    popTrailingBlanks()
+  }
+
+  const lastPrefixLine = prefixLines[prefixLines.length - 1]
+  const executableBody = lastPrefixLine === undefined ? '' : canonicalBody.slice(0, lastPrefixLine.nextStart)
+  return { executableBody, designSummary }
+}
+
+const BACKTICK_RUN_PATTERN = /`+/gu
+const FROZEN_EXPORT_WRAPPER_PATTERN = new RegExp(
+  [
+    '^\\uFEFF?(?:[ \\t]*\\r?\\n)*(?:> 可直接复制使用的 Prompt|## 可直接复制使用的 Prompt)\\r?\\n\\r?\\n',
+    '(`{4,})markdown\\r?\\n',
+    '([\\s\\S]*?)(?:\\r\\n|\\n)\\1(?=\\r?\\n|$)([\\s\\S]*)$',
+  ].join(''),
+  'u',
+)
+const FROZEN_EXPORT_SUMMARY_TAIL_PATTERN = /^(?:\r?\n){2}> 本版 Prompt 设计要点摘要(?:\r?\n){2}([\s\S]+)$/u
+
+/**
+ * Wrap a `FROZEN_PROOF` metadata block and canonical prompt body in a dynamically
+ * fenced copy-pasteable Markdown block (`> 可直接复制使用的 Prompt`) so copying
+ * the fenced block alone preserves `FROZEN_PROOF` and passes Stage 0.0 Preflight.
+ *
+ * Pure formatter: never implicitly splits `canonicalBody`. When `designSummary` is non-empty,
+ * renders `> 本版 Prompt 设计要点摘要` and the verbatim summary items after the closing fence.
+ *
+ * @param proofBlock - Rendered `FROZEN_PROOF` block.
+ * @param canonicalBody - Canonical executable prompt body (without draft headers or proof block).
+ * @param designSummary - Optional verbatim design summary items rendered outside the closing fence.
+ * @returns Full exported frozen prompt markdown content.
+ */
+export function formatFrozenExport(
+  proofBlock: string,
+  canonicalBody: string,
+  designSummary?: string | null,
+): string {
+  let maxTicks = 0
+  for (const segment of [proofBlock, canonicalBody]) {
+    for (const match of segment.matchAll(BACKTICK_RUN_PATTERN)) {
+      if (match[0].length > maxTicks) {
+        maxTicks = match[0].length
+      }
+    }
+  }
+  const fence = '`'.repeat(Math.max(4, maxTicks + 1))
+  const trimmedSummary = typeof designSummary === 'string'
+    ? designSummary.replace(/^(?:[ \t]*\r?\n)+/u, '').replace(/(?:\r?\n[ \t]*)+$/u, '')
+    : ''
+  const summarySuffix = trimmedSummary.trim().length > 0
+    ? `\n> 本版 Prompt 设计要点摘要\n\n${trimmedSummary}\n`
+    : ''
+  return `> 可直接复制使用的 Prompt\n\n${fence}markdown\n${proofBlock}\n\n${canonicalBody}\n${fence}\n${summarySuffix}`
+}
+
+/**
+ * Strip an optional outer copy-pasteable frozen export wrapper (new `>` blockquote or legacy `##` heading,
+ * with optional verified trailing design summary) and leading `FROZEN_PROOF` metadata block,
+ * leaving the canonical executable body byte-for-byte intact.
+ *
+ * Fail-Closed: any malformed/non-summary trailing content or missing/tampered `FROZEN_PROOF`
+ * returns the original `content` untouched.
  *
  * @param content - Frozen prompt content (wrapped or legacy unwrapped) or plain markdown.
  * @returns Content with any verified frozen export wrapper and top-anchored `FROZEN_PROOF` block removed.
  */
 export function stripFrozenProof(content: string): string {
-  const inner = FROZEN_EXPORT_WRAPPER_PATTERN.exec(content)?.[2]
-  const unwrapped = inner !== undefined && inner.startsWith('<!-- VE_FROZEN_PROOF:BEGIN -->')
-    ? inner
-    : content
-  return unwrapped.replace(FROZEN_PROOF_TOP_PATTERN, '')
+  const wrapperMatch = FROZEN_EXPORT_WRAPPER_PATTERN.exec(content)
+  if (wrapperMatch !== null) {
+    const inner = String(wrapperMatch[2])
+    const tail = String(wrapperMatch[3])
+    if (!FROZEN_PROOF_TOP_PATTERN.test(inner)) {
+      return content
+    }
+    if (!/^(?:\r?\n)?$/u.test(tail)) {
+      const summaryMatch = FROZEN_EXPORT_SUMMARY_TAIL_PATTERN.exec(tail)
+      if (summaryMatch === null) {
+        return content
+      }
+      const summaryBody = String(summaryMatch[1])
+      if (
+        summaryBody.trim().length === 0
+        || summaryBody.includes('<!-- VE_FROZEN_PROOF:BEGIN -->')
+        || hasTopLevelAtxHeading(summaryBody)
+      ) {
+        return content
+      }
+    }
+    return inner.replace(FROZEN_PROOF_TOP_PATTERN, '')
+  }
+  return content.replace(FROZEN_PROOF_TOP_PATTERN, '')
 }
 
 /**
@@ -1389,6 +1594,11 @@ function evaluateFreezeGatesFromEntries(
 ): FreezeGateResult {
   const failures: string[] = []
 
+  // Draft execution guard: forbid top-level copy-paste headers in unfrozen drafts
+  if (hasTopLevelCopyPasteHeader(content)) {
+    failures.push('Draft execution guard failed: copy-paste header is forbidden in unfrozen drafts.')
+  }
+
   // Gate 1: Zero <...> placeholders
   if (PLACEHOLDER_PATTERN.test(content)) {
     failures.push('Gate 1 failed: unresolved <...> placeholder remains in draft.')
@@ -1526,8 +1736,9 @@ export async function freezeDraft(
 
     const exportRel = `.memory/prompt/${state.draft_id}.md`
     const iso = (options?.now ?? new Date()).toISOString()
-    const canonicalBody = stripDraftHeaderLines(content)
-    const finalPromptSha256 = sha256Hex(canonicalBody)
+    const rawCanonical = stripDraftHeaderLines(content)
+    const { executableBody, designSummary } = splitFrozenBodyAndSummary(rawCanonical)
+    const finalPromptSha256 = sha256Hex(executableBody)
     const proofBlock = formatFrozenProof({
       draftId: state.draft_id,
       taskSlug: state.task_slug,
@@ -1535,7 +1746,7 @@ export async function freezeDraft(
       finalPromptSha256,
       frozenAt: iso,
     })
-    const exportedContent = formatFrozenExport(proofBlock, canonicalBody)
+    const exportedContent = formatFrozenExport(proofBlock, executableBody, designSummary)
     const frozenExportSha256 = sha256Hex(exportedContent)
     await writeFileAtomic(join(repoRoot, exportRel), exportedContent, { mode: 0o600 })
 

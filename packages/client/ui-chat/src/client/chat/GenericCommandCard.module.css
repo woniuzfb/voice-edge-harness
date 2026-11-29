@@ -55,3 +55,29 @@
   font: var(--dsw-font-markdown-code-block-small);
   white-space: pre-wrap;
 }
+
+.artifactLink {
+  display: inline;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--dsw-alias-state-business-primary);
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .artifactLink:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+
+.artifactLink:focus-visible {
+  outline: 1.5px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 2px;
+}

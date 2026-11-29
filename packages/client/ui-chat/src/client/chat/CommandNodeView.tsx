@@ -10,14 +10,14 @@ import css from './ChatView.module.css'
 type CommandNodeViewProps = ChatNodeViewProps<'command'> & PropsRenderSlots<'conversation.chat.commandview'>
 
 /** Ordinary command lifecycle renderer with command-name keyed specialization. */
-export const CommandNodeView = memo(function CommandNodeView({ node, renderSlot, t }: CommandNodeViewProps) {
+export const CommandNodeView = memo(function CommandNodeView({ node, openFile, renderSlot, t }: CommandNodeViewProps) {
   const command = node.data
   const owner = useMemo<CommandRowOwnerProps>(() => ({ node: command }), [command])
   return (
     <div className={css.callRow}>
       {renderSlot('conversation.chat.commandview', owner, {
         entryKey: command.name ?? '',
-        fallback: <GenericCommandCard {...owner} t={t} />,
+        fallback: <GenericCommandCard {...owner} openFile={openFile} t={t} />,
       })}
     </div>
   )

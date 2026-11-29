@@ -45,6 +45,7 @@ import { ChatFlow } from '../src/client/chat/ChatFlow.tsx'
 import { en, zh, pt } from '../src/client/locale.ts'
 import { AssistantNodeView } from '../src/client/chat/AssistantNodeView.tsx'
 import { CommandNodeView, ManualCompactionNodeView } from '../src/client/chat/CommandNodeView.tsx'
+import { GenericCommandCard } from '../src/client/chat/GenericCommandCard.tsx'
 import {
   CompactionNodeView, ContextMessageNodeView, RetryNodeView, TurnErrorNodeView,
   TurnMaxTokensNodeView, UnknownNodeView, UserMessageNodeView,
@@ -4957,6 +4958,209 @@ describe('ChatView', () => {
       `/ve ${multilineArgs}\n\nDraft saved cleanly`,
     )
     multiView.unmount()
+  })
+
+  it('[BUG_REPRO] renders clickable prompt artifact links for /ve freeze and /ve audit in collapsed and expanded views without toggling disclosure', () => {
+    const freezePath = '.memory/prompt/draft_2026-11-30.md'
+    const freezeHarness = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-ve-freeze-link' as CommandNode['commandId'],
+        name: 've',
+        args: 'freeze draft_2026-11-30',
+        outcome: { kind: 'success', text: `Frozen draft draft_2026-11-30 -> ${freezePath}.` },
+      })],
+    })
+    const freezeView = render(<freezeHarness.ChatView {...freezeHarness.props} />)
+    const freezeRow = freezeView.container.querySelector<HTMLElement>('[data-disclosure-row]')!
+    expect(freezeRow.getAttribute('aria-expanded')).toBe('false')
+    const collapsedFreezeLink = freezeView.getByRole('button', { name: freezePath })
+    expect(collapsedFreezeLink.textContent).toBe(freezePath)
+    fireEvent.click(collapsedFreezeLink)
+    expect(freezeHarness.props.openFile).toHaveBeenCalledTimes(1)
+    expect(freezeHarness.props.openFile).toHaveBeenLastCalledWith(freezePath)
+    expect(freezeRow.getAttribute('aria-expanded')).toBe('false')
+
+    // Expand disclosure row and verify the expanded <pre> also renders a clickable artifact button.
+    fireEvent.click(freezeRow)
+    expect(freezeRow.getAttribute('aria-expanded')).toBe('true')
+    const pre = freezeView.container.querySelector('pre')!
+    const expandedFreezeLink = within(pre).getByRole('button', { name: freezePath })
+    expect(expandedFreezeLink.textContent).toBe(freezePath)
+    fireEvent.click(expandedFreezeLink)
+    expect(freezeHarness.props.openFile).toHaveBeenCalledTimes(2)
+    expect(freezeHarness.props.openFile).toHaveBeenLastCalledWith(freezePath)
+    expect(freezeRow.getAttribute('aria-expanded')).toBe('true')
+    freezeView.unmount()
+
+    const auditCases = [
+      {
+        id: 'cmd-ve-audit-single',
+        args: 'audit draft-a',
+        path: '.memory/foreman/drafts/draft-a/reviews/audit_prompt_v001.md',
+        text: 'Generated single-round audit prompt at .memory/foreman/drafts/draft-a/reviews/audit_prompt_v001.md (sha256: deadbeef0123).',
+      },
+      {
+        id: 'cmd-ve-audit-single-manual-edit',
+        args: 'audit draft-b',
+        path: '.memory/foreman/drafts/draft-b/reviews/audit_prompt_v002.md',
+        text: 'Generated single-round audit prompt at .memory/foreman/drafts/draft-b/reviews/audit_prompt_v002.md (sha256: 0123456789abcdef) (manual edit captured into new version).',
+      },
+      {
+        id: 'cmd-ve-audit-loop',
+        args: 'audit draft-c --loop --max-rounds 3',
+        path: '.memory/foreman/drafts/draft-c/reviews/audit_loop_prompt_v010.md',
+        text: 'Generated loop (max_rounds=3) audit prompt at .memory/foreman/drafts/draft-c/reviews/audit_loop_prompt_v010.md (sha256: abcdef0123456789).',
+      },
+    ]
+    for (const item of auditCases) {
+      const h = makeHarness({
+        nodes: [command({
+          commandId: item.id as CommandNode['commandId'],
+          name: 've',
+          args: item.args,
+          outcome: { kind: 'success', text: item.text },
+        })],
+      })
+      const view = render(<h.ChatView {...h.props} />)
+      const row = view.container.querySelector<HTMLElement>('[data-disclosure-row]')!
+      expect(row.getAttribute('aria-expanded')).toBe('false')
+      const collapsedLink = view.getByRole('button', { name: item.path })
+      fireEvent.click(collapsedLink)
+      expect(h.props.openFile).toHaveBeenCalledTimes(1)
+      expect(h.props.openFile).toHaveBeenLastCalledWith(item.path)
+      expect(row.getAttribute('aria-expanded')).toBe('false')
+
+      fireEvent.click(row)
+      expect(row.getAttribute('aria-expanded')).toBe('true')
+      const expandedLink = within(view.container.querySelector('pre')!).getByRole('button', { name: item.path })
+      fireEvent.click(expandedLink)
+      expect(h.props.openFile).toHaveBeenCalledTimes(2)
+      expect(h.props.openFile).toHaveBeenLastCalledWith(item.path)
+      expect(row.getAttribute('aria-expanded')).toBe('true')
+      view.unmount()
+    }
+  })
+
+  it('[BUG_REPRO] activates /ve prompt artifact links once on Enter and Space without repeat firing or toggling disclosure', () => {
+    const artifactPath = '.memory/prompt/draft-kbd.md'
+    const h = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-ve-freeze-kbd' as CommandNode['commandId'],
+        name: 've',
+        args: 'freeze draft-kbd',
+        outcome: { kind: 'success', text: `Frozen draft draft-kbd -> ${artifactPath}.` },
+      })],
+    })
+    const view = render(<h.ChatView {...h.props} />)
+    const row = view.container.querySelector<HTMLElement>('[data-disclosure-row]')!
+    const link = view.getByRole('button', { name: artifactPath })
+
+    fireEvent.keyDown(link, { key: 'Enter' })
+    expect(h.props.openFile).toHaveBeenCalledTimes(1)
+    expect(h.props.openFile).toHaveBeenLastCalledWith(artifactPath)
+    expect(row.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.keyDown(link, { key: 'Enter', repeat: true })
+    expect(h.props.openFile).toHaveBeenCalledTimes(1)
+    expect(row.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.keyDown(link, { key: ' ' })
+    expect(h.props.openFile).toHaveBeenCalledTimes(2)
+    expect(h.props.openFile).toHaveBeenLastCalledWith(artifactPath)
+    expect(row.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.keyDown(link, { key: ' ', repeat: true })
+    expect(h.props.openFile).toHaveBeenCalledTimes(2)
+    expect(row.getAttribute('aria-expanded')).toBe('false')
+    view.unmount()
+  })
+
+  it('[PRESERVATION] skips prompt artifact link buttons for errors, running states, other /ve subcommands, traversal paths, non-/ve commands, and omitted openFile', () => {
+    const nonLinkCases: Array<{ readonly id: string; readonly name: string; readonly args: string; readonly outcome: CommandNode['outcome'] }> = [
+      {
+        id: 'cmd-ve-freeze-error',
+        name: 've',
+        args: 'freeze draft-err',
+        outcome: { kind: 'error', text: 'Frozen draft draft-err -> .memory/prompt/draft-err.md.' },
+      },
+      {
+        id: 'cmd-ve-freeze-running',
+        name: 've',
+        args: 'freeze draft-run',
+        outcome: null,
+      },
+      {
+        id: 'cmd-ve-task-preserve',
+        name: 've',
+        args: 'task fix issue',
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+      },
+      {
+        id: 'cmd-ve-status-preserve',
+        name: 've',
+        args: 'status',
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+      },
+      {
+        id: 'cmd-ve-review-preserve',
+        name: 've',
+        args: 'review draft-1',
+        outcome: { kind: 'success', text: 'Generated single-round audit prompt at .memory/foreman/drafts/draft-1/reviews/audit_prompt_v001.md (sha256: deadbeef).' },
+      },
+      {
+        id: 'cmd-ve-revise-preserve',
+        name: 've',
+        args: 'revise draft-1',
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+      },
+      {
+        id: 'cmd-ve-freeze-traversal',
+        name: 've',
+        args: 'freeze draft-evil',
+        outcome: { kind: 'success', text: 'Frozen draft draft-evil -> .memory/prompt/a..b.md.' },
+      },
+      {
+        id: 'cmd-ve-audit-traversal',
+        name: 've',
+        args: 'audit draft-evil',
+        outcome: { kind: 'success', text: 'Generated single-round audit prompt at .memory/foreman/drafts/a..b/reviews/audit_prompt_v001.md (sha256: deadbeef).' },
+      },
+      {
+        id: 'cmd-plan-spoof-preserve',
+        name: 'plan',
+        args: 'freeze draft-1',
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+      },
+    ]
+    for (const item of nonLinkCases) {
+      const h = makeHarness({
+        nodes: [command({
+          commandId: item.id as CommandNode['commandId'],
+          name: item.name,
+          args: item.args,
+          outcome: item.outcome,
+        })],
+      })
+      const view = render(<h.ChatView {...h.props} />)
+      expect(view.container.querySelectorAll('button')).toHaveLength(0)
+      view.unmount()
+    }
+
+    // Direct GenericCommandCard without openFile renders no dead button even for a matching /ve freeze outcome.
+    const t = makeTranslate(zh)
+    const noOpenerView = render(
+      <GenericCommandCard
+        node={command({
+          commandId: 'cmd-ve-no-opener' as CommandNode['commandId'],
+          name: 've',
+          args: 'freeze draft-no-opener',
+          outcome: { kind: 'success', text: 'Frozen draft draft-no-opener -> .memory/prompt/draft-no-opener.md.' },
+        })}
+        t={t}
+      />,
+    )
+    expect(noOpenerView.container.querySelectorAll('button')).toHaveLength(0)
+    noOpenerView.unmount()
   })
 
   it('[PRESERVATION] keeps /plan now and /compact rendering unchanged alongside /ve enhancements', () => {
