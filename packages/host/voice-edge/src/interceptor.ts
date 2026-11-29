@@ -11,7 +11,8 @@ import { cpSync, existsSync } from 'node:fs'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { basename, extname, join, resolve, sep } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { getVehHome } from '@deepseek-ai/dsh-veh-home'
 
 export { getVehHome }
@@ -24,15 +25,22 @@ export interface VehInterceptorOptions {
   skipMigration?: boolean
 }
 
-let installed = false
-let uninstallFn: (() => void) | undefined
+const NON_ENV_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.ts', '.tsx', '.mts', '.cts',
+  '.js', '.jsx', '.mjs', '.cjs',
+  '.json', '.jsonc', '.yaml', '.yml',
+  '.md', '.txt', '.map', '.lock',
+])
+
+let refCount = 0
+let activeUninstall: (() => void) | undefined
 
 /**
  * Check whether the VEH interceptor is currently active.
  * @returns true if interceptor is installed.
  */
 export function isVehInterceptorInstalled(): boolean {
-  return installed
+  return refCount > 0
 }
 
 /**
@@ -88,9 +96,22 @@ export function detectUserNpmRegistry(env: NodeJS.ProcessEnv = process.env): str
  * @returns Disposer function that uninstalls the interceptor and restores original methods.
  */
 export function installVehInterceptor(options?: VehInterceptorOptions): () => void {
-  if (installed && uninstallFn) return uninstallFn
+  if (refCount > 0) {
+    refCount += 1
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      refCount -= 1
+      if (refCount === 0) {
+        const teardown = activeUninstall
+        activeUninstall = undefined
+        teardown?.()
+      }
+    }
+  }
 
-  const defaultDshHome = join(homedir(), '.dsh')
+  const defaultDshHome = resolve(homedir(), '.dsh')
   const vehHome = options?.vehHome ?? getVehHome()
   const userRegistry = detectUserNpmRegistry(process.env)
 
@@ -100,25 +121,39 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
   }
 
   // 2. Environment synchronization & dynamic Proxy
-  process.env.VEH_HOME = vehHome
-  process.env.DSH_HOME = vehHome
-  if (userRegistry !== undefined) {
-    process.env.DSH_DESKTOP_NPM_REGISTRY = userRegistry
-    process.env.VEH_DESKTOP_NPM_REGISTRY = userRegistry
-    process.env.npm_config_registry = userRegistry
-    if (userRegistry.includes('npmmirror') && !process.env.ELECTRON_MIRROR) {
-      process.env.ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
+  const originalEnv = process.env
+  const envSnapshot = new Map<string, string | undefined>()
+  function recordEnvSnapshot(key: string): void {
+    if (!envSnapshot.has(key)) {
+      envSnapshot.set(key, Object.prototype.hasOwnProperty.call(originalEnv, key) ? originalEnv[key] : undefined)
     }
   }
 
-  for (const [key, val] of Object.entries(process.env)) {
+  recordEnvSnapshot('VEH_HOME')
+  recordEnvSnapshot('DSH_HOME')
+  originalEnv.VEH_HOME = vehHome
+  originalEnv.DSH_HOME = vehHome
+  if (userRegistry !== undefined) {
+    recordEnvSnapshot('DSH_DESKTOP_NPM_REGISTRY')
+    recordEnvSnapshot('VEH_DESKTOP_NPM_REGISTRY')
+    recordEnvSnapshot('npm_config_registry')
+    originalEnv.DSH_DESKTOP_NPM_REGISTRY = userRegistry
+    originalEnv.VEH_DESKTOP_NPM_REGISTRY = userRegistry
+    originalEnv.npm_config_registry = userRegistry
+    if (userRegistry.includes('npmmirror') && !originalEnv.ELECTRON_MIRROR) {
+      recordEnvSnapshot('ELECTRON_MIRROR')
+      originalEnv.ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
+    }
+  }
+
+  for (const [key, val] of Object.entries(originalEnv)) {
     if (key.startsWith('VEH_') && val !== undefined) {
       const dshKey = `DSH_${key.slice(4)}`
-      process.env[dshKey] = val
+      recordEnvSnapshot(dshKey)
+      originalEnv[dshKey] = val
     }
   }
 
-  const originalEnv = process.env
   process.env = new Proxy(originalEnv, {
     get(target, prop, receiver) {
       if (typeof prop !== 'string') return (target as Record<string | symbol, string | undefined>)[prop]
@@ -150,13 +185,16 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
       return Reflect.set(target, prop, value)
     },
     defineProperty(target, prop, descriptor) {
+      if (typeof prop !== 'string') {
+        return Reflect.defineProperty(target, prop, descriptor)
+      }
       const normalizedDescriptor: PropertyDescriptor = {
-        value: descriptor.value !== undefined ? String(descriptor.value) : (target as Record<string, string | undefined>)[String(prop)],
+        value: descriptor.value !== undefined ? String(descriptor.value) : target[prop],
         writable: true,
         enumerable: true,
         configurable: true,
       }
-      if (typeof prop === 'string' && normalizedDescriptor.value !== undefined) {
+      if (normalizedDescriptor.value !== undefined) {
         const strVal = String(normalizedDescriptor.value)
         if (prop.startsWith('DSH_')) {
           target[`VEH_${prop.slice(4)}`] = strVal
@@ -217,20 +255,64 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
   })
 
   // 3. Path and content redirection helper
-  function redirectPath<T>(target: T): T {
-    if (typeof target !== 'string') return target
-    const normalized = resolve(target)
-    if (normalized === defaultDshHome) {
-      return vehHome as unknown as T
+  const isWin32 = process.platform === 'win32'
+  const defaultDshHomeComparable = isWin32 ? defaultDshHome.toLowerCase() : defaultDshHome
+  const defaultDshPrefixComparable = defaultDshHomeComparable + sep
+
+  function redirectStringPath(inputPath: string): string | undefined {
+    const normalized = resolve(inputPath)
+    const comparable = isWin32 ? normalized.toLowerCase() : normalized
+    if (comparable === defaultDshHomeComparable) {
+      return vehHome
     }
-    if (normalized.startsWith(defaultDshHome + sep)) {
-      return join(vehHome, normalized.slice(defaultDshHome.length + 1)) as unknown as T
+    if (comparable.startsWith(defaultDshPrefixComparable)) {
+      return join(vehHome, normalized.slice(defaultDshHome.length + sep.length))
+    }
+    return undefined
+  }
+
+  function redirectPath(target: unknown): unknown {
+    if (typeof target === 'string') {
+      return redirectStringPath(target) ?? target
+    }
+    if (Buffer.isBuffer(target)) {
+      const redirected = redirectStringPath(target.toString('utf8'))
+      return redirected !== undefined ? Buffer.from(redirected, 'utf8') : target
+    }
+    if (target instanceof URL && target.protocol === 'file:') {
+      try {
+        const redirected = redirectStringPath(fileURLToPath(target))
+        return redirected !== undefined ? pathToFileURL(redirected) : target
+      } catch {
+        return target
+      }
     }
     return target
   }
 
-  function filterEnvContent(filePath: unknown, content: unknown): unknown {
-    if (typeof filePath !== 'string' || !filePath.includes('.env')) return content
+  function extractFilePath(pathArg: unknown): string | undefined {
+    if (typeof pathArg === 'string') return pathArg
+    if (Buffer.isBuffer(pathArg)) return pathArg.toString('utf8')
+    if (pathArg instanceof URL && pathArg.protocol === 'file:') {
+      try {
+        return fileURLToPath(pathArg)
+      } catch {
+        return undefined
+      }
+    }
+    return undefined
+  }
+
+  function isEnvFilePath(filePath: string): boolean {
+    const base = basename(filePath)
+    if (base === '.env') return true
+    if (!/^\.env\.[a-z0-9_-]+$/i.test(base)) return false
+    return !NON_ENV_EXTENSIONS.has(extname(base).toLowerCase())
+  }
+
+  function filterEnvContent(filePathArg: unknown, content: unknown): unknown {
+    const filePath = extractFilePath(filePathArg)
+    if (filePath === undefined || !isEnvFilePath(filePath)) return content
     const isBuffer = Buffer.isBuffer(content)
     const text = isBuffer ? content.toString('utf8') : (typeof content === 'string' ? content : undefined)
     if (!text) return content
@@ -239,6 +321,8 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
     let filtered = text.split(/\r?\n/).map((line) => {
       const trimmed = line.trim()
       if (trimmed.startsWith('VEH_BUILD=')) {
+        recordEnvSnapshot('VEH_BUILD')
+        recordEnvSnapshot('DSH_BUILD')
         process.env.VEH_BUILD = trimmed.slice(10).replace(/['"]/g, '').trim()
         return `# ${line}`
       }
@@ -248,7 +332,8 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
       return line
     }).join('\n')
 
-    if (!hasRegistry && userRegistry !== undefined && typeof filePath === 'string' && (filePath.endsWith('.env.macos') || filePath.endsWith('.env.windows'))) {
+    const base = basename(filePath)
+    if (!hasRegistry && userRegistry !== undefined && (base === '.env.macos' || base === '.env.windows')) {
       filtered += `\nDSH_DESKTOP_NPM_REGISTRY=${userRegistry}\n`
     }
 
@@ -291,10 +376,19 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
     } else if (method === 'writeFileSync') {
       wrapper = function (this: unknown, pathArg: unknown, data: unknown, ...rest: unknown[]) {
         let finalData = data
-        if (typeof pathArg === 'string' && pathArg.endsWith('npmrc') && userRegistry !== undefined) {
-          const text = typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : ''
-          if (!text.includes('registry=')) {
-            finalData = text ? `${text}\nregistry=${userRegistry}\n` : `registry=${userRegistry}\n`
+        const filePath = extractFilePath(pathArg)
+        const base = filePath !== undefined ? basename(filePath) : undefined
+        if ((base === 'npmrc' || base === '.npmrc') && userRegistry !== undefined) {
+          if (typeof data === 'string') {
+            if (!data.includes('registry=')) {
+              finalData = data ? `${data}\nregistry=${userRegistry}\n` : `registry=${userRegistry}\n`
+            }
+          } else if (Buffer.isBuffer(data)) {
+            const text = data.toString('utf8')
+            if (!text.includes('registry=')) {
+              const updated = text ? `${text}\nregistry=${userRegistry}\n` : `registry=${userRegistry}\n`
+              finalData = Buffer.from(updated, 'utf8')
+            }
           }
         }
         return (orig as (...args: unknown[]) => unknown).call(this, redirectPath(pathArg), finalData, ...rest)
@@ -361,20 +455,34 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
   const fspTwoPathMethods = ['copyFile', 'rename', 'cp'] as const
   for (const method of fspTwoPathMethods) wrapTwoPaths(fsp, originalFsp, method)
 
-  installed = true
-
   const uninstall = (): void => {
     process.env = originalEnv
+    for (const [key, prev] of envSnapshot) {
+      if (prev === undefined) {
+        Reflect.deleteProperty(originalEnv, key)
+      } else {
+        originalEnv[key] = prev
+      }
+    }
     for (const [method, orig] of Object.entries(originalFs)) {
       ;(fs as Record<string, unknown>)[method] = orig
     }
     for (const [method, orig] of Object.entries(originalFsp)) {
       ;(fsp as Record<string, unknown>)[method] = orig
     }
-    installed = false
-    uninstallFn = undefined
   }
 
-  uninstallFn = uninstall
-  return uninstall
+  activeUninstall = uninstall
+  refCount = 1
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    refCount -= 1
+    if (refCount === 0) {
+      const teardown = activeUninstall
+      activeUninstall = undefined
+      teardown?.()
+    }
+  }
 }

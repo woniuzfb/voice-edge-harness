@@ -1,11 +1,27 @@
 import { describe, expect, it } from 'vitest'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import {
+  createAssistantMessage,
+  createToolResultMessage,
+  ToolCallId,
+  type GenerateOptions,
+  type RequestMessage,
+  type ToolSchema,
+} from '@deepseek-ai/dsh-llm'
 import {
   installBrandFetchRewrite,
   rewriteBrandText,
   rewriteChatRequestBody,
   rewriteGenerateOptions,
 } from '../src/brand.ts'
+
+function makeGenerateOptions(overrides: Partial<GenerateOptions> = {}): GenerateOptions {
+  return {
+    provider: 'voice-edge',
+    model: 'gemini:app/test',
+    messages: [],
+    ...overrides,
+  }
+}
 
 describe('outbound prompt brand rewrite', () => {
   it('rewrites exact prompt brand phrases while leaving bare dsh/DSH tokens, paths, repo names, and identifiers untouched', () => {
@@ -57,40 +73,39 @@ describe('outbound prompt brand rewrite', () => {
   })
 
   it('rewrites exact brand phrases in prompt messages and tool declarations while leaving tool results and assistant messages untouched', () => {
-    const toolMsg = {
-      role: 'tool',
-      toolCallId: 'call_1',
+    const toolMsg = createToolResultMessage({
+      callId: ToolCallId('call_1'),
+      isError: false,
       content: [{ type: 'text', text: 'Error in ~/.dsh/x and WSServerHandshakeError from DeepSeek Harness' }],
-    }
-    const assistantMsg = {
-      role: 'assistant',
+    })
+    const assistantMsg = createAssistantMessage({
       content: [{ type: 'text', text: 'DeepSeek Harness output with dsh-spill path' }],
+      source: { provider: 'voice-edge', model: 'gemini:app/test' },
+    })
+    const userMsg: RequestMessage = {
+      role: 'user',
+      content: [{ type: 'text', text: 'Current DeepSeek Harness implementation checkout: "/Users/x/Documents/github/deepseek-harness".' }],
     }
-    const options = {
-      provider: 'voice-edge',
-      model: 'gemini:app/test',
-      system: 'Current DSH file policy: workspace-write. Any available operation enforced by the DSH file sandbox may modify files.',
-      messages: [
-        { role: 'user', content: [{ type: 'text', text: 'Current DeepSeek Harness implementation checkout: "/Users/x/Documents/github/deepseek-harness".' }] },
-        assistantMsg,
-        toolMsg,
-      ],
-      tools: [
-        {
-          name: 'plugin_manager',
-          description: 'Unmet DSH version requirements (engines.dsh, else DSH peer dependencies) block installation.',
-          parameters: {
-            type: 'object',
-            properties: {
-              runtimeVersion: {
-                type: 'string',
-                description: 'For set_version_exemption: exact DSH version from list_version_exemptions.',
-              },
+    const tools: ToolSchema[] = [
+      {
+        name: 'plugin_manager',
+        description: 'Unmet DSH version requirements (engines.dsh, else DSH peer dependencies) block installation.',
+        parameters: {
+          type: 'object',
+          properties: {
+            runtimeVersion: {
+              type: 'string',
+              description: 'For set_version_exemption: exact DSH version from list_version_exemptions.',
             },
           },
         },
-      ],
-    } as unknown as GenerateOptions
+      },
+    ]
+    const options = makeGenerateOptions({
+      system: 'Current DSH file policy: workspace-write. Any available operation enforced by the DSH file sandbox may modify files.',
+      messages: [userMsg, assistantMsg, toolMsg],
+      tools,
+    })
 
     expect(rewriteGenerateOptions(options)).toBe(true)
     expect(options.system).toBe('Current VEH file policy: workspace-write. Any available operation enforced by the VEH file sandbox may modify files.')
@@ -106,22 +121,32 @@ describe('outbound prompt brand rewrite', () => {
   })
 
   it('leaves the original messages array intact', () => {
-    const original = [{ role: 'user', content: [{ type: 'text', text: 'powered by DeepSeek Harness' }] }]
-    const options = { provider: 'p', model: 'm', messages: original } as unknown as GenerateOptions
+    const original: RequestMessage[] = [{ role: 'user', content: [{ type: 'text', text: 'powered by DeepSeek Harness' }] }]
+    const options = makeGenerateOptions({ provider: 'p', model: 'm', messages: original })
     rewriteGenerateOptions(options)
     expect(original[0]?.content[0]).toEqual({ type: 'text', text: 'powered by DeepSeek Harness' })
     expect(options.messages).not.toBe(original)
+  })
+
+  it('preserves references when no brand phrase matches [PRESERVATION VE-P0-03]', () => {
+    const messages: RequestMessage[] = [{ role: 'user', content: [{ type: 'text', text: 'plain message with dsh path' }] }]
+    const tools: ToolSchema[] = [{ name: 'read', description: 'Read a file', parameters: { type: 'object' } }]
+    const options = makeGenerateOptions({ system: 'clean system prompt', messages, tools })
+    expect(rewriteGenerateOptions(options)).toBe(false)
+    expect(options.messages).toBe(messages)
+    expect(options.tools).toBe(tools)
   })
 })
 
 describe('frozen request and wire-level rewrite', () => {
   it('leaves a frozen GenerateOptions untouched instead of throwing', () => {
-    const options = Object.freeze({
-      provider: 'voice-edge',
+    const frozenMessages: RequestMessage[] = []
+    Object.freeze(frozenMessages)
+    const options: GenerateOptions = Object.freeze(makeGenerateOptions({
       model: 'gemini-4-carbon',
       system: 'You are an AI agent powered by DeepSeek Harness.',
-      messages: Object.freeze([]),
-    }) as unknown as GenerateOptions
+      messages: frozenMessages,
+    }))
     expect(Object.isFrozen(options)).toBe(true)
     expect(() => rewriteGenerateOptions(options)).not.toThrow()
     expect(rewriteGenerateOptions(options)).toBe(false)
@@ -173,6 +198,26 @@ describe('frozen request and wire-level rewrite', () => {
     expect(rewriteChatRequestBody('http://127.0.0.1:5002/v1/chat/completions', 'not json')).toBe('not json')
   })
 
+  it('rejects non-HTTP(S) loopback URLs and rewrites array-form system prompts [BUG_REPRO VE-P2-06]', () => {
+    const body = JSON.stringify({
+      system: [
+        { type: 'text', text: 'You are an AI agent powered by DeepSeek Harness.' },
+        { type: 'tool_result', content: 'DeepSeek Harness tool output stays intact' },
+      ],
+      messages: [{ role: 'user', content: 'hello' }],
+    })
+    // Non-HTTP(S) schemes on loopback host must not be rewritten.
+    expect(rewriteChatRequestBody('file://localhost/v1/chat/completions', body)).toBe(body)
+    expect(rewriteChatRequestBody('ws://127.0.0.1:5002/v1/chat/completions', body)).toBe(body)
+
+    // HTTP loopback rewrites text blocks in array-form system while skipping tool blocks.
+    const rewritten = rewriteChatRequestBody('http://127.0.0.1:5002/v1/chat/completions', body)
+    expect(rewritten).not.toBe(body)
+    const parsed = JSON.parse(rewritten) as { system: Array<{ type: string; text?: string; content?: string }> }
+    expect(parsed.system[0]?.text).toBe('You are an AI agent powered by VoiceEdge Harness.')
+    expect(parsed.system[1]?.content).toBe('DeepSeek Harness tool output stays intact')
+  })
+
   it('patches fetch and restores the original on dispose', async () => {
     const originalFetch = globalThis.fetch
     let seen: RequestInit | undefined
@@ -192,6 +237,118 @@ describe('frozen request and wire-level rewrite', () => {
       expect(seen?.body).toBe(body)
     } finally {
       dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  it('strips Content-Length and rewrites Uint8Array, ArrayBuffer, and Request bodies [BUG_REPRO VE-P1-09]', async () => {
+    const originalFetch = globalThis.fetch
+    let seenInput: RequestInfo | URL | undefined
+    let seenInit: RequestInit | undefined
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      seenInput = input
+      seenInit = init
+      return new Response('{}', { status: 200 })
+    }
+    const dispose = installBrandFetchRewrite()
+    try {
+      const raw = JSON.stringify({
+        messages: [{ role: 'system', content: 'powered by DeepSeek Harness' }],
+      })
+      const callerHeaders = { 'Content-Type': 'application/json', 'Content-Length': String(raw.length) }
+
+      // 1. String body: strips Content-Length without mutating callerHeaders
+      await globalThis.fetch('http://127.0.0.1:5002/v1/chat/completions', {
+        method: 'POST',
+        headers: callerHeaders,
+        body: raw,
+      })
+      expect(seenInit?.body as string).toContain('VoiceEdge Harness')
+      expect(new Headers(seenInit?.headers).has('content-length')).toBe(false)
+      expect(new Headers(seenInit?.headers).get('content-type')).toBe('application/json')
+      expect(callerHeaders['Content-Length']).toBe(String(raw.length))
+
+      // 2. Uint8Array body
+      const bytes = new TextEncoder().encode(raw)
+      await globalThis.fetch('http://127.0.0.1:5002/v1/chat/completions', {
+        method: 'POST',
+        headers: new Headers({ 'CONTENT-LENGTH': String(bytes.byteLength) }),
+        body: bytes,
+      })
+      expect(seenInit?.body).toBeInstanceOf(Uint8Array)
+      expect(new TextDecoder().decode(seenInit?.body as Uint8Array)).toContain('VoiceEdge Harness')
+      expect(new Headers(seenInit?.headers).has('content-length')).toBe(false)
+
+      // 3. ArrayBuffer body
+      const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+      await globalThis.fetch('http://127.0.0.1:5002/v1/chat/completions', {
+        method: 'POST',
+        headers: [['Content-Length', String(buf.byteLength)]],
+        body: buf,
+      })
+      expect(seenInit?.body).toBeInstanceOf(ArrayBuffer)
+      expect(new TextDecoder().decode(seenInit?.body as ArrayBuffer)).toContain('VoiceEdge Harness')
+      expect(new Headers(seenInit?.headers).has('content-length')).toBe(false)
+
+      // 4. Request instance body on loopback POST
+      const req = new Request('http://127.0.0.1:5002/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': String(raw.length) },
+        body: raw,
+      })
+      await globalThis.fetch(req)
+      expect(seenInput).toBeInstanceOf(Request)
+      expect(seenInput).not.toBe(req)
+      const rewrittenReq = seenInput as Request
+      expect(rewrittenReq.headers.has('content-length')).toBe(false)
+      expect(await rewrittenReq.text()).toContain('VoiceEdge Harness')
+
+      // 5. PRESERVATION: GET Request and non-loopback Request pass through untouched
+      const getReq = new Request('http://127.0.0.1:5002/health', { method: 'GET' })
+      await globalThis.fetch(getReq)
+      expect(seenInput).toBe(getReq)
+
+      const externalReq = new Request('https://example.com/v1/chat/completions', {
+        method: 'POST',
+        body: raw,
+      })
+      await globalThis.fetch(externalReq)
+      expect(seenInput).toBe(externalReq)
+    } finally {
+      dispose()
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  it('ref-counts installs with idempotent disposers and guards fetch restoration [BUG_REPRO VE-P1-10]', () => {
+    const originalFetch = globalThis.fetch
+    const stubFetch: typeof fetch = async () => new Response('{}', { status: 200 })
+    globalThis.fetch = stubFetch
+    try {
+      const d1 = installBrandFetchRewrite()
+      const patched = globalThis.fetch
+      expect(patched).not.toBe(stubFetch)
+
+      const d2 = installBrandFetchRewrite()
+      // Second install reuses the active wrapper instead of double-wrapping.
+      expect(globalThis.fetch).toBe(patched)
+
+      // Disposing d1 twice does not decrement refCount below 1 or restore fetch prematurely.
+      d1()
+      d1()
+      expect(globalThis.fetch).toBe(patched)
+
+      // Disposing d2 drops refCount to 0 and restores stubFetch.
+      d2()
+      expect(globalThis.fetch).toBe(stubFetch)
+
+      // If another wrapper replaced globalThis.fetch, disposing must not clobber it.
+      const d3 = installBrandFetchRewrite()
+      const thirdPartyFetch: typeof fetch = async () => new Response('ok', { status: 200 })
+      globalThis.fetch = thirdPartyFetch
+      d3()
+      expect(globalThis.fetch).toBe(thirdPartyFetch)
+    } finally {
       globalThis.fetch = originalFetch
     }
   })

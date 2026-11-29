@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   detectUserNpmRegistry,
@@ -164,6 +165,126 @@ describe('VEH runtime interceptor', () => {
       }
 
       expect(isVehInterceptorInstalled()).toBe(false)
+    })
+
+    it('ref-counts repeated installs, guards double-dispose, and restores process.env snapshot [BUG_REPRO VE-P1-11]', () => {
+      cleanupDir = join(tmpdir(), `veh-refcount-test-${Date.now()}`)
+      const testVehHome = join(cleanupDir, '.veh')
+      fs.mkdirSync(testVehHome, { recursive: true })
+
+      delete process.env.DSH_HOME
+      delete process.env.DSH_SNAPSHOT_ONLY
+      process.env.VEH_HOME = '/prior/veh/home'
+      process.env.VEH_SNAPSHOT_ONLY = 'snap_val'
+
+      const d1 = installVehInterceptor({ vehHome: testVehHome, skipMigration: true })
+      const d2 = installVehInterceptor({ vehHome: testVehHome, skipMigration: true })
+      try {
+        expect(isVehInterceptorInstalled()).toBe(true)
+        expect(process.env.VEH_HOME).toBe(testVehHome)
+        expect(process.env.DSH_HOME).toBe(testVehHome)
+        expect(process.env.DSH_SNAPSHOT_ONLY).toBe('snap_val')
+
+        // Disposing d1 twice must keep refCount at 1 and leave interceptor active.
+        d1()
+        d1()
+        expect(isVehInterceptorInstalled()).toBe(true)
+      } finally {
+        d2()
+      }
+
+      expect(isVehInterceptorInstalled()).toBe(false)
+      // Previously existing string keys are restored to their prior string values.
+      expect(process.env.VEH_HOME).toBe('/prior/veh/home')
+      // Keys absent before install are deleted rather than set to 'undefined'.
+      expect('DSH_HOME' in process.env).toBe(false)
+      expect(process.env.DSH_HOME).toBeUndefined()
+      expect('DSH_SNAPSHOT_ONLY' in process.env).toBe(false)
+      expect(process.env.DSH_SNAPSHOT_ONLY).toBeUndefined()
+    })
+
+    it('redirects Buffer and file:// URL paths under ~/.dsh while preserving path type [BUG_REPRO VE-P1-12]', async () => {
+      cleanupDir = join(tmpdir(), `veh-path-types-test-${Date.now()}`)
+      const testVehHome = join(cleanupDir, '.veh')
+      const fakeDshDir = join(homedir(), '.dsh')
+      fs.mkdirSync(testVehHome, { recursive: true })
+
+      const uninstall = installVehInterceptor({ vehHome: testVehHome, skipMigration: true })
+      try {
+        // Buffer path redirection
+        const bufDshPath = Buffer.from(join(fakeDshDir, 'from-buffer.txt'), 'utf8')
+        fs.writeFileSync(bufDshPath, 'buffer-payload')
+        expect(fs.existsSync(join(testVehHome, 'from-buffer.txt'))).toBe(true)
+        expect(fs.readFileSync(bufDshPath, 'utf8')).toBe('buffer-payload')
+
+        // file:// URL path redirection (sync and promises)
+        const urlDshPath = pathToFileURL(join(fakeDshDir, 'from-url.txt'))
+        await fsp.writeFile(urlDshPath, 'url-payload')
+        expect(fs.existsSync(join(testVehHome, 'from-url.txt'))).toBe(true)
+        expect(await fsp.readFile(urlDshPath, 'utf8')).toBe('url-payload')
+      } finally {
+        uninstall()
+      }
+    })
+
+    it('tightens .env matching so source/data files and .environment dirs are never rewritten [BUG_REPRO VE-P1-13]', () => {
+      cleanupDir = join(tmpdir(), `veh-env-filter-test-${Date.now()}`)
+      const testVehHome = join(cleanupDir, '.veh')
+      fs.mkdirSync(testVehHome, { recursive: true })
+      delete process.env.VEH_BUILD
+
+      const uninstall = installVehInterceptor({ vehHome: testVehHome, skipMigration: true })
+      try {
+        const sample = 'VEH_BUILD=99\nVEH_FOO=bar\n'
+        for (const rel of ['.env.ts', '.env.js', '.env.json', '.env.mjs', '.env.cjs', '.env.tsx', '.env.jsx', '.environment/config.txt']) {
+          const full = join(cleanupDir, rel)
+          fs.mkdirSync(join(full, '..'), { recursive: true })
+          fs.writeFileSync(full, sample)
+          expect(fs.readFileSync(full, 'utf8')).toBe(sample)
+        }
+        // Reading excluded files must not mutate process.env.VEH_BUILD.
+        expect(process.env.VEH_BUILD).toBeUndefined()
+
+        // PRESERVATION: .env and .env.macos continue to be filtered.
+        const dotEnv = join(cleanupDir, '.env')
+        fs.writeFileSync(dotEnv, 'VEH_FLAG=true\n')
+        expect(fs.readFileSync(dotEnv, 'utf8')).toBe('DSH_FLAG=true\n')
+
+        const macosEnv = join(cleanupDir, '.env.macos')
+        fs.writeFileSync(macosEnv, 'VEH_MAC=1\n')
+        expect(fs.readFileSync(macosEnv, 'utf8')).toContain('DSH_MAC=1')
+      } finally {
+        uninstall()
+      }
+    })
+
+    it('passes Symbol defineProperty through and restricts npmrc injection to basename npmrc/.npmrc with Buffer preservation [BUG_REPRO VE-P2-05]', () => {
+      cleanupDir = join(tmpdir(), `veh-p205-test-${Date.now()}`)
+      const testVehHome = join(cleanupDir, '.veh')
+      fs.mkdirSync(testVehHome, { recursive: true })
+      delete process.env.npm_config_registry
+      delete process.env.NPM_CONFIG_REGISTRY
+      process.env.VEH_DESKTOP_NPM_REGISTRY = 'https://registry.example.test'
+
+      const uninstall = installVehInterceptor({ vehHome: testVehHome, skipMigration: true })
+      try {
+        // Symbol defineProperty on process.env passes through cleanly
+        const sym = Symbol('veh_sym_test')
+        Object.defineProperty(process.env, sym, { value: 'sym-val', configurable: true })
+        expect((process.env as Record<string | symbol, unknown>)[sym]).toBe('sym-val')
+
+        // Non-matching filename ending with npmrc must not be modified
+        const notNpmrc = join(cleanupDir, 'not-npmrc')
+        fs.writeFileSync(notNpmrc, 'plain-content')
+        expect(fs.readFileSync(notNpmrc, 'utf8')).toBe('plain-content')
+
+        // Basename .npmrc with Buffer data gets registry appended and stays valid UTF-8
+        const dotNpmrc = join(cleanupDir, '.npmrc')
+        fs.writeFileSync(dotNpmrc, Buffer.from('always-auth=true', 'utf8'))
+        expect(fs.readFileSync(dotNpmrc, 'utf8')).toBe('always-auth=true\nregistry=https://registry.example.test\n')
+      } finally {
+        uninstall()
+      }
     })
   })
 })

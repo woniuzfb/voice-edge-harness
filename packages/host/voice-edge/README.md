@@ -59,7 +59,7 @@ A mirror session never runs a harness turn, so the first `voice-edge/sync` is it
 
 Every mirrored session carries the placeholder title `voice-edge` from creation (adopted pre-title sessions gain it on resume): the client's untitled display otherwise falls back to the cwd basename, which names the Harness checkout rather than the conversation surface.
 
-Continue's generateTitle request rides the same conversation as an ordinary fresh user turn — the fixed instruction (`Given the following…` opening, `please reply with a title` inside) with the conversation content inline. While the placeholder stands, the bridge detects that instruction in the mirrored user text and folds the whole turn instead of mirroring it: the turn's `voice-edge/sync` and `voice-edge/model-event`s append nothing (the instruction and the title reply are not conversation content), and at `voice-edge/finish` the last non-empty step text — the model's title reply — is normalized and appended as a `session/title` event (provider `voice-edge`). Once a real title stands — an earlier generation, or an explicit user rename, which pins — detection is skipped entirely and a generateTitle turn mirrors as ordinary content.
+Continue's generateTitle request rides the same conversation as an ordinary fresh user turn — the fixed instruction (`Given the following…` opening, `please reply with a title` inside) with the conversation content inline. While the placeholder stands, the bridge detects that instruction in the mirrored user text and folds the whole turn instead of mirroring it: the turn's `voice-edge/sync` and `voice-edge/model-event`s append nothing (the instruction and the title reply are not conversation content), and at `voice-edge/finish` the last non-empty step text — the model's title reply — is normalized and appended as a `session/title` event (`source: { kind: 'user' }`). Once a real title stands — an earlier generation, or an explicit user rename, which pins — detection is skipped entirely and a generateTitle turn mirrors as ordinary content.
 
 ### Restart adoption
 
@@ -75,8 +75,8 @@ A durable delete (`workspace.deleteSession`) structurally disposes the conversat
 ## Configuration
 
 ```yaml
-- name: voice-edge
-  plugin: '@deepseek-ai/dsh-voice-edge'
+- id: voice-edge
+  name: '@deepseek-ai/dsh-voice-edge'
   config:
     path: /api/voice-edge        # default
     token: replace-with-a-local-secret   # required

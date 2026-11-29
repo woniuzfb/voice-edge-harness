@@ -61,7 +61,7 @@ kind: "package-reference"
 
 每个镜像会话从创建起就携带占位标题 `voice-edge`（收养的无标题旧会话在 resume 时补上）：否则客户端对无标题会话的显示会回退到 cwd basename，那命名的是 Harness 检出目录而非这个对话界面。
 
-Continue 的 generateTitle 请求与普通新用户轮走同一对话——固定指令（以 `Given the following…` 开头、内含 `please reply with a title`）后内联对话内容。占位符仍在时，桥接在镜像的用户文本中识别该指令，并折叠整轮而非镜像它：该轮的 `voice-edge/sync` 与 `voice-edge/model-event` 不追加任何事件（指令与标题回复不是对话内容），`voice-edge/finish` 时把最后一个非空 step 文本——模型的标题回复——归一化后作为 `session/title` 事件（provider `voice-edge`）追加。一旦真实标题成立——早先的生成，或显式的用户改名（会 pin）——检测被整体跳过，generateTitle 轮按普通内容镜像。
+Continue 的 generateTitle 请求与普通新用户轮走同一对话——固定指令（以 `Given the following…` 开头、内含 `please reply with a title`）后内联对话内容。占位符仍在时，桥接在镜像的用户文本中识别该指令，并折叠整轮而非镜像它：该轮的 `voice-edge/sync` 与 `voice-edge/model-event` 不追加任何事件（指令与标题回复不是对话内容），`voice-edge/finish` 时把最后一个非空 step 文本——模型的标题回复——归一化后作为 `session/title` 事件（`source: { kind: 'user' }`）追加。一旦真实标题成立——早先的生成，或显式的用户改名（会 pin）——检测被整体跳过，generateTitle 轮按普通内容镜像。
 
 ### 重启收养
 
@@ -77,8 +77,8 @@ boot/full-key 别名表仅保存在内存中，因此在宿主重启后，后续
 ## 配置
 
 ```yaml
-- name: voice-edge
-  plugin: '@deepseek-ai/dsh-voice-edge'
+- id: voice-edge
+  name: '@deepseek-ai/dsh-voice-edge'
   config:
     path: /api/voice-edge        # default
     token: replace-with-a-local-secret   # required

@@ -152,13 +152,18 @@ const NON_PROMPT_BLOCK_TYPES: ReadonlySet<string> = new Set([
 function rewriteValue(value: unknown): unknown {
   if (typeof value === 'string') return rewriteBrandText(value).text
   if (Array.isArray(value)) {
-    let changed = false
-    const out = value.map((item) => {
+    let out: unknown[] | undefined
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i]
       const next = rewriteValue(item)
-      if (next !== item) changed = true
-      return next
-    })
-    return changed ? out : value
+      if (next !== item) {
+        out ??= value.slice(0, i)
+        out.push(next)
+      } else if (out !== undefined) {
+        out.push(item)
+      }
+    }
+    return out ?? value
   }
   if (!isPlainObject(value)) return value
   let changed = false
@@ -175,34 +180,49 @@ function rewriteValue(value: unknown): unknown {
 function rewritePromptContent(content: unknown): unknown {
   if (typeof content === 'string') return rewriteBrandText(content).text
   if (!Array.isArray(content)) return content
-  let changed = false
-  const out = content.map((block) => {
-    if (isPlainObject(block) && typeof block['type'] === 'string' && NON_PROMPT_BLOCK_TYPES.has(block['type'])) {
-      return block
+  let out: unknown[] | undefined
+  for (let i = 0; i < content.length; i++) {
+    const block: unknown = content[i]
+    let next: unknown = block
+    if (!(isPlainObject(block) && typeof block['type'] === 'string' && NON_PROMPT_BLOCK_TYPES.has(block['type']))) {
+      next = rewriteValue(block)
     }
-    const next = rewriteValue(block)
-    if (next !== block) changed = true
-    return next
-  })
-  return changed ? out : content
+    if (next !== block) {
+      out ??= content.slice(0, i)
+      out.push(next)
+    } else if (out !== undefined) {
+      out.push(block)
+    }
+  }
+  return out ?? content
 }
 
 /**
  * Rewrite only prompt messages (`system`, `developer`, `user`), leaving tool
  * execution results (`tool`) and model replies (`assistant`) untouched.
  */
-function rewritePromptMessages<T>(messages: readonly T[]): readonly T[] {
-  let changed = false
-  const out = messages.map((message) => {
-    if (!isPlainObject(message)) return message
-    const role = message['role']
-    if (typeof role !== 'string' || !PROMPT_MESSAGE_ROLES.has(role)) return message
-    const nextContent = rewritePromptContent(message['content'])
-    if (nextContent === message['content']) return message
-    changed = true
-    return { ...message, content: nextContent } as T
-  })
-  return changed ? out : messages
+function rewritePromptMessages(messages: readonly unknown[]): readonly unknown[] {
+  let out: unknown[] | undefined
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i]
+    let next: unknown = message
+    if (isPlainObject(message)) {
+      const role = message['role']
+      if (typeof role === 'string' && PROMPT_MESSAGE_ROLES.has(role)) {
+        const nextContent = rewritePromptContent(message['content'])
+        if (nextContent !== message['content']) {
+          next = { ...message, content: nextContent }
+        }
+      }
+    }
+    if (next !== message) {
+      out ??= messages.slice(0, i)
+      out.push(next)
+    } else if (out !== undefined) {
+      out.push(message)
+    }
+  }
+  return out ?? messages
 }
 
 /**
@@ -279,7 +299,8 @@ const OLD_BRAND_HINT = /DeepSeek Harness|deepseek harness|DSH/
 /** True when `url` points at this machine over the loopback interface. */
 function isLoopbackUrl(url: string): boolean {
   try {
-    return LOOPBACK_HOSTS.has(new URL(url).hostname)
+    const parsed = new URL(url)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && LOOPBACK_HOSTS.has(parsed.hostname)
   } catch {
     return false
   }
@@ -311,10 +332,10 @@ export function rewriteChatRequestBody(url: string, body: string): string {
   }
   let changed = false
   const next: Record<string, unknown> = { ...parsed }
-  if (typeof parsed['system'] === 'string') {
-    const sys = rewriteBrandText(parsed['system'])
-    if (sys.changed) {
-      next['system'] = sys.text
+  if (typeof parsed['system'] === 'string' || Array.isArray(parsed['system'])) {
+    const sys = rewritePromptContent(parsed['system'])
+    if (sys !== parsed['system']) {
+      next['system'] = sys
       changed = true
     }
   }
@@ -333,6 +354,20 @@ export function rewriteChatRequestBody(url: string, body: string): string {
   return changed ? JSON.stringify(next) : body
 }
 
+const textDecoder = new TextDecoder()
+const textEncoder = new TextEncoder()
+
+function stripContentLength(headers: HeadersInit | undefined): Headers | undefined {
+  if (headers === undefined) return undefined
+  const next = new Headers(headers)
+  next.delete('content-length')
+  return next
+}
+
+let fetchRefCount = 0
+let savedOriginalFetch: typeof fetch | undefined
+let activePatchedFetch: typeof fetch | undefined
+
 /**
  * Install the body rewrite in front of `fetch`.
  *
@@ -343,27 +378,82 @@ export function rewriteChatRequestBody(url: string, body: string): string {
  */
 export function installBrandFetchRewrite(): () => void {
   const scope = globalThis as { fetch?: typeof fetch }
-  const original = scope.fetch
-  if (typeof original !== 'function') return () => {}
-  const patched = async (
-    input: Parameters<typeof fetch>[0],
-    init?: Parameters<typeof fetch>[1],
-  ): Promise<Response> => {
-    try {
-      const url =
-        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      const body = init?.body
-      if (typeof body === 'string') {
-        const rewritten = rewriteChatRequestBody(url, body)
-        if (rewritten !== body) return await original(input, { ...init, body: rewritten })
+  if (fetchRefCount === 0) {
+    const original = scope.fetch
+    if (typeof original !== 'function') return () => {}
+    const patched: typeof fetch = async (input, init) => {
+      try {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        const body = init?.body
+        if (typeof body === 'string') {
+          const rewritten = rewriteChatRequestBody(url, body)
+          if (rewritten !== body) {
+            const headers = stripContentLength(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+            return await original(input, headers !== undefined ? { ...init, body: rewritten, headers } : { ...init, body: rewritten })
+          }
+        } else if (body instanceof Uint8Array) {
+          const decoded = textDecoder.decode(body)
+          const rewritten = rewriteChatRequestBody(url, decoded)
+          if (rewritten !== decoded) {
+            const encoded = textEncoder.encode(rewritten)
+            const headers = stripContentLength(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+            return await original(input, headers !== undefined ? { ...init, body: encoded, headers } : { ...init, body: encoded })
+          }
+        } else if (body instanceof ArrayBuffer) {
+          const decoded = textDecoder.decode(body)
+          const rewritten = rewriteChatRequestBody(url, decoded)
+          if (rewritten !== decoded) {
+            const encoded = textEncoder.encode(rewritten)
+            const nextBuffer = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)
+            const headers = stripContentLength(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+            return await original(input, headers !== undefined ? { ...init, body: nextBuffer, headers } : { ...init, body: nextBuffer })
+          }
+        } else if (
+          input instanceof Request
+          && init?.body === undefined
+          && input.method !== 'GET'
+          && input.method !== 'HEAD'
+          && input.body !== null
+          && isLoopbackUrl(url)
+        ) {
+          const rawBody = await input.clone().text()
+          const rewritten = rewriteChatRequestBody(url, rawBody)
+          if (rewritten !== rawBody) {
+            const reqHeaders = new Headers(input.headers)
+            reqHeaders.delete('content-length')
+            const nextRequest = new Request(input, { body: rewritten, headers: reqHeaders })
+            if (init?.headers !== undefined) {
+              const initHeaders = new Headers(init.headers)
+              initHeaders.delete('content-length')
+              return await original(nextRequest, { ...init, headers: initHeaders })
+            }
+            return await original(nextRequest, init)
+          }
+        }
+      } catch {
+        // A rewrite bug must not fail the turn: send the request as-is.
       }
-    } catch {
-      // A rewrite bug must not fail the turn: send the request as-is.
+      return original(input, init)
     }
-    return original(input, init)
+    savedOriginalFetch = original
+    activePatchedFetch = patched
+    scope.fetch = patched
   }
-  scope.fetch = patched
+  fetchRefCount += 1
+  let disposed = false
   return () => {
-    if (scope.fetch === patched) scope.fetch = original
+    if (disposed) return
+    disposed = true
+    fetchRefCount -= 1
+    if (fetchRefCount === 0) {
+      const original = savedOriginalFetch
+      const activePatched = activePatchedFetch
+      savedOriginalFetch = undefined
+      activePatchedFetch = undefined
+      if (original !== undefined && scope.fetch === activePatched) {
+        scope.fetch = original
+      }
+    }
   }
 }

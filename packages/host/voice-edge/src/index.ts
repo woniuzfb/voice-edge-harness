@@ -30,6 +30,7 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
+import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 // Type-only edges: resolve the `webServer` and `agentPresets` Context service
 // merges and the `approval/request` Events merge this plugin consumes.
 import type {} from '@deepseek-ai/dsh-agent-preset'
@@ -40,11 +41,8 @@ import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {
   VoiceEdgeAck,
-  VoiceEdgeBindRequest,
   VoiceEdgeError,
-  VoiceEdgeEventRequest,
   VoiceEdgeMessageProjection,
-  VoiceEdgeToolExecuteRequest,
   VoiceEdgeToolResult,
 } from './types.ts'
 import { installVehInterceptor } from './interceptor.ts'
@@ -54,21 +52,7 @@ import {
 } from './brand.ts'
 
 export type * from './types.ts'
-export {
-  getVehHome,
-  installVehInterceptor,
-  isVehInterceptorInstalled,
-  migrateDshToVeh,
-} from './interceptor.ts'
 export type { VehInterceptorOptions } from './interceptor.ts'
-export {
-  BRAND_RULES,
-  installBrandFetchRewrite,
-  installBrandRewrite,
-  rewriteBrandText,
-  rewriteChatRequestBody,
-  rewriteGenerateOptions,
-} from './brand.ts'
 export type { BrandRewriteResult, BrandRule } from './brand.ts'
 
 export const name = 'voice-edge'
@@ -111,9 +95,9 @@ export const Config: z<Config> = z.object({
   autoApprove: z.boolean().default(true),
   cwd: z.string(),
   preset: z.string(),
-  maxBodyBytes: z.natural().default(8 * 1024 * 1024),
-  toolTimeoutMs: z.natural().default(120_000),
-  maxConversations: z.natural().default(256),
+  maxBodyBytes: z.natural().min(1).default(8 * 1024 * 1024),
+  toolTimeoutMs: z.natural().min(1).default(120_000),
+  maxConversations: z.natural().min(1).default(256),
 })
 
 /** One voice-edge conversation bound to its Harness agent/session. */
@@ -128,6 +112,12 @@ interface Conversation {
   sequence: number
   /** Serializes tool executions so log pairs never interleave. */
   chain: Promise<unknown>
+  /** Number of queued or in-flight tool executions protecting this conversation from eviction. */
+  activeTools: number
+  /** True once evicted, externally disposed, or torn down with the plugin. */
+  disposed: boolean
+  /** Aborted when the conversation is disposed, evicted, or torn down. */
+  abortController: AbortController
   /**
    * Active Continue generate-title turn: the instruction arrived but the turn
    * has not finished. Mirror events are withheld (the turn is not conversation
@@ -143,6 +133,7 @@ class HttpError extends Error {
     readonly status: number,
     message: string,
     readonly type = 'voice_edge_error',
+    readonly headers?: Record<string, string>,
   ) {
     super(message)
   }
@@ -195,6 +186,15 @@ function asString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
 }
 
+/** Validate an explicit non-negative safe-integer sequence or generate the next value. */
+function parseSequence(raw: JsonValue | undefined, fallback: () => number): number {
+  if (raw === undefined) return fallback()
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new HttpError(400, 'sequence must be a non-negative safe integer', 'invalid_sequence')
+  }
+  return raw
+}
+
 /** Stable session identity for a conversation key; the raw key never leaves the process. */
 function sessionIdFor(conversationKey: string): SessionId {
   const digest = createHash('sha256').update(conversationKey).digest('hex')
@@ -225,20 +225,42 @@ function projectMessages(messages: unknown): VoiceEdgeMessageProjection[] {
 
 /** Register the HTTP surface and conversation registry. */
 export function apply(ctx: Context, config: Config): void {
-  if (!config.token) throw new Error('voice-edge: config.token must be a non-empty shared secret')
+  if (!config.token || config.token.trim() === '' || config.token !== config.token.trim()) {
+    throw new Error('voice-edge: config.token must be a non-empty shared secret without leading or trailing whitespace')
+  }
+  if (!config.path.startsWith('/')) {
+    throw new Error('voice-edge: config.path must start with "/"')
+  }
+  const base = config.path.replace(/\/+$/, '')
+  if (!base) {
+    throw new Error('voice-edge: config.path must be a non-root path prefix')
+  }
+  if (!Number.isSafeInteger(config.maxBodyBytes) || config.maxBodyBytes < 1) {
+    throw new Error('voice-edge: config.maxBodyBytes must be a positive integer')
+  }
+  if (!Number.isSafeInteger(config.toolTimeoutMs) || config.toolTimeoutMs < 1) {
+    throw new Error('voice-edge: config.toolTimeoutMs must be a positive integer')
+  }
+  if (!Number.isSafeInteger(config.maxConversations) || config.maxConversations < 1) {
+    throw new Error('voice-edge: config.maxConversations must be a positive integer')
+  }
+
   const uninstallInterceptor = installVehInterceptor()
   ctx.effect(() => () => { uninstallInterceptor() })
   const uninstallBrandRewrite = installBrandRewrite(ctx)
   ctx.effect(() => () => { uninstallBrandRewrite() })
   const uninstallBrandFetchRewrite = installBrandFetchRewrite()
   ctx.effect(() => () => { uninstallBrandFetchRewrite() })
-  const base = config.path.replace(/\/+$/, '') || '/'
+
+  const pluginAbort = new AbortController()
   const conversations = new Map<string, Conversation>()
   /** boot/full/conversation key aliases -> canonical conversation key. */
   const aliases = new Map<string, string>()
   /** sessionId -> conversation, for the approval answerer. */
   const bySessionId = new Map<string, Conversation>()
-  const expectedAuth = Buffer.from(`Bearer ${config.token}`)
+  /** Single-flight bind promises indexed by every candidate sessionId. */
+  const pendingBinds = new Map<string, Promise<Conversation>>()
+  const expectedAuthDigest = createHash('sha256').update(`Bearer ${config.token}`).digest()
   const fallbackPipeline = new ToolExecutionPipeline(ctx)
 
   // A durable delete (workspace.deleteSession) structurally disposes the agent
@@ -247,6 +269,8 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('session/disposed', (session: Session) => {
     const convo = bySessionId.get(session.id)
     if (convo === undefined) return
+    convo.disposed = true
+    convo.abortController.abort()
     conversations.delete(convo.key)
     bySessionId.delete(session.id)
     for (const [alias, target] of aliases) {
@@ -254,24 +278,35 @@ export function apply(ctx: Context, config: Config): void {
     }
   })
 
-  /** Constant-time bearer check; the token is the whole trust boundary. */
+  /** Constant-time bearer check via fixed-length SHA-256 digests; the token is the whole trust boundary. */
   function authorized(req: IncomingMessage): boolean {
-    const presented = Buffer.from(req.headers['authorization'] ?? '')
-    return presented.length === expectedAuth.length && timingSafeEqual(presented, expectedAuth)
+    const header = req.headers['authorization']
+    if (typeof header !== 'string' || header === '') return false
+    const presentedDigest = createHash('sha256').update(header).digest()
+    return timingSafeEqual(presentedDigest, expectedAuthDigest)
   }
 
-  function send(res: ServerResponse, status: number, payload: VoiceEdgeAck | VoiceEdgeError | object): void {
-    const body = JSON.stringify(payload)
-    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
-    res.end(body)
+  function send(
+    res: ServerResponse,
+    status: number,
+    payload?: VoiceEdgeAck | VoiceEdgeError | object,
+    extraHeaders?: Record<string, string>,
+  ): void {
+    if (res.headersSent || res.writableEnded || res.destroyed) return
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...extraHeaders })
+    if (payload === undefined) {
+      res.end()
+    } else {
+      res.end(JSON.stringify(payload))
+    }
   }
 
   /** Read and parse a JSON request body under the configured cap. */
-  async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  async function readJson(req: IncomingMessage): Promise<Record<string, JsonValue>> {
     const chunks: Buffer[] = []
     let size = 0
     for await (const chunk of req) {
-      const buf = chunk as Buffer
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
       size += buf.length
       if (size > config.maxBodyBytes) throw new HttpError(413, 'request body too large', 'body_too_large')
       chunks.push(buf)
@@ -281,7 +316,7 @@ export function apply(ctx: Context, config: Config): void {
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
         throw new Error('not an object')
       }
-      return parsed as Record<string, unknown>
+      return parsed as Record<string, JsonValue>
     } catch {
       throw new HttpError(400, 'request body must be a JSON object', 'bad_json')
     }
@@ -298,11 +333,12 @@ export function apply(ctx: Context, config: Config): void {
     return undefined
   }
 
-  /** Evict least-recently-used conversations beyond the configured bound. */
-  async function evict(): Promise<void> {
+  /** Evict least-recently-used idle conversations beyond the configured bound. */
+  async function evict(protectedKey?: string): Promise<void> {
     while (conversations.size > config.maxConversations) {
       let oldest: Conversation | undefined
       for (const convo of conversations.values()) {
+        if (convo.key === protectedKey || convo.activeTools > 0) continue
         if (oldest === undefined || convo.touched < oldest.touched) oldest = convo
       }
       if (oldest === undefined) return
@@ -311,7 +347,13 @@ export function apply(ctx: Context, config: Config): void {
       for (const [alias, target] of aliases) {
         if (target === oldest.key) aliases.delete(alias)
       }
-      await oldest.handle?.dispose()
+      oldest.disposed = true
+      oldest.abortController.abort()
+      try {
+        await oldest.handle?.dispose()
+      } catch (error) {
+        ctx.logger.warn('voice-edge: failed to dispose evicted conversation', error)
+      }
     }
   }
 
@@ -329,16 +371,26 @@ export function apply(ctx: Context, config: Config): void {
    * backend rejects the mismatched materialization at the next flush — losing
    * the whole turn.
    */
-  async function createConversation(key: string, bootKey: string, cwd: string | undefined): Promise<Conversation> {
-    const sessionId = sessionIdFor(key)
-    // Same first-user-line boot collision semantics as the in-memory alias:
-    // the boot candidate may adopt another conversation's session exactly
-    // where the pre-restart alias lookup would have merged them too.
-    const candidates = [sessionId, ...bootKey !== '' && bootKey !== key ? [sessionIdFor(bootKey)] : []]
+  async function createConversation(
+    key: string,
+    candidates: readonly SessionId[],
+    cwd: string | undefined,
+  ): Promise<Conversation> {
+    const sessionId = candidates[0] ?? sessionIdFor(key)
     for (const candidate of candidates) {
       const existing = ctx.agents.get(candidate)
       if (existing !== undefined) {
-        return { key, sessionId: candidate, agent: existing, sequence: 0, chain: Promise.resolve(), touched: Date.now() }
+        return {
+          key,
+          sessionId: candidate,
+          agent: existing,
+          sequence: 0,
+          chain: Promise.resolve(),
+          activeTools: 0,
+          disposed: false,
+          abortController: new AbortController(),
+          touched: Date.now(),
+        }
       }
     }
     let resumeSessionId: SessionId | undefined
@@ -378,6 +430,15 @@ export function apply(ctx: Context, config: Config): void {
         'agent_unavailable',
       )
     }
+    const createdSessionId = resumeSessionId ?? sessionId
+    if (pluginAbort.signal.aborted) {
+      await handle.dispose().catch(() => {})
+      throw new HttpError(503, 'voice-edge: plugin is shutting down', 'agent_unavailable')
+    }
+    if (ctx.agents.get(createdSessionId) !== handle.agent) {
+      await handle.dispose().catch(() => {})
+      throw new HttpError(409, 'voice-edge: agent was disposed during bind', 'unknown_conversation')
+    }
     // Every voice-edge session carries the placeholder title from creation —
     // and adopted pre-title sessions gain it on resume — because the client's
     // untitled display falls back to the cwd basename, which names the
@@ -392,32 +453,87 @@ export function apply(ctx: Context, config: Config): void {
     }
     return {
       key,
-      sessionId: resumeSessionId ?? sessionId,
+      sessionId: createdSessionId,
       agent: handle.agent,
       handle,
       sequence: 0,
       chain: Promise.resolve(),
+      activeTools: 0,
+      disposed: false,
+      abortController: new AbortController(),
       touched: Date.now(),
     }
   }
 
   /** POST {base}/session/bind — bind a conversation and return tool schemas. Records nothing. */
-  async function onBind(body: Record<string, unknown>, res: ServerResponse): Promise<void> {
-    const request = body as unknown as VoiceEdgeBindRequest
-    const bootKey = asString(request.boot_key)
-    const fullKey = asString(request.full_key)
-    const claimed = asString(request.conversation_key)
+  async function onBind(body: Record<string, JsonValue>, res: ServerResponse): Promise<void> {
+    const bootKey = asString(body['boot_key'])
+    const fullKey = asString(body['full_key'])
+    const claimed = asString(body['conversation_key'])
     const key = claimed || fullKey || bootKey
     if (!key) throw new HttpError(400, 'conversation_key (or boot_key/full_key) is required', 'missing_key')
+    const cwd = asString(body['cwd']) || undefined
+    const candidateKeys = [...new Set([claimed, fullKey, bootKey].filter(Boolean))]
+    const candidateSessionIds = candidateKeys.map(sessionIdFor)
+
     let convo = lookup([claimed, fullKey, bootKey])
-    convo ??= await createConversation(key, bootKey, asString(request.cwd) || undefined)
+    if (convo === undefined) {
+      let pending: Promise<Conversation> | undefined
+      for (const sid of candidateSessionIds) {
+        pending = pendingBinds.get(sid)
+        if (pending !== undefined) break
+      }
+      if (pending !== undefined) {
+        convo = await pending
+      } else {
+        const createPromise = (async () => {
+          const created = await createConversation(key, candidateSessionIds, cwd)
+          if (pluginAbort.signal.aborted) {
+            await created.handle?.dispose().catch(() => {})
+            throw new HttpError(503, 'voice-edge: plugin is shutting down', 'agent_unavailable')
+          }
+          if (ctx.agents.get(created.sessionId) !== created.agent) {
+            await created.handle?.dispose().catch(() => {})
+            throw new HttpError(409, 'voice-edge: agent was disposed during bind', 'unknown_conversation')
+          }
+          return created
+        })()
+        for (const sid of candidateSessionIds) {
+          pendingBinds.set(sid, createPromise)
+        }
+        try {
+          convo = await createPromise
+        } finally {
+          for (const sid of candidateSessionIds) {
+            if (pendingBinds.get(sid) === createPromise) {
+              pendingBinds.delete(sid)
+            }
+          }
+        }
+      }
+    }
+
+    if (pluginAbort.signal.aborted) {
+      throw new HttpError(503, 'voice-edge: plugin is shutting down', 'agent_unavailable')
+    }
+    if (convo.disposed || ctx.agents.get(convo.sessionId) !== convo.agent) {
+      throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
+    }
+
     convo.touched = Date.now()
     conversations.set(convo.key, convo)
     bySessionId.set(convo.sessionId, convo)
     for (const alias of new Set([key, claimed, fullKey, bootKey].filter(Boolean))) {
+      const existingTarget = aliases.get(alias)
+      if (existingTarget !== undefined && existingTarget !== convo.key && conversations.has(existingTarget)) {
+        continue
+      }
+      if (alias !== convo.key && conversations.has(alias)) {
+        continue
+      }
       aliases.set(alias, convo.key)
     }
-    await evict()
+    await evict(convo.key)
     const tools: ToolSchema[] = ctx.tools.schemas(convo.agent)
     send(res, 200, {
       conversation_key: convo.key,
@@ -429,11 +545,11 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   /** Resolve the conversation or fail the request. */
-  function requireConversation(body: Record<string, unknown>): Conversation {
+  function requireConversation(body: Record<string, JsonValue>): Conversation {
     const key = asString(body['conversation_key'])
     if (!key) throw new HttpError(400, 'conversation_key is required', 'missing_key')
     const convo = lookup([key])
-    if (convo === undefined) {
+    if (convo === undefined || convo.disposed || pluginAbort.signal.aborted) {
       throw new HttpError(409, `unknown conversation_key ${JSON.stringify(key)} — call session/bind first`, 'unknown_conversation')
     }
     convo.touched = Date.now()
@@ -441,13 +557,12 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   /** POST {base}/event — append one client-delivered mirror event. */
-  async function onEvent(body: Record<string, unknown>, res: ServerResponse): Promise<void> {
-    const request = body as unknown as VoiceEdgeEventRequest
+  async function onEvent(body: Record<string, JsonValue>, res: ServerResponse): Promise<void> {
     const convo = requireConversation(body)
-    switch (asString(request.type)) {
+    switch (asString(body['type'])) {
       case 'voice-edge/sync': {
         convo.sequence += 1
-        const messages = Array.isArray(request.messages) ? request.messages : []
+        const messages = Array.isArray(body['messages']) ? body['messages'] : []
         const projected = projectMessages(messages)
         const userText = projected.find(message => message.role === 'user')?.text ?? ''
         if (generatedTitleApplies(convo.agent.session) && isTitleGenerationPrompt(userText)) {
@@ -460,11 +575,11 @@ export function apply(ctx: Context, config: Config): void {
         }
         // An ordinary turn supersedes any title turn that never finished.
         convo.titleTurn = undefined
-        const bootKey = asString(request.boot_key)
-        const fullKey = asString(request.full_key)
+        const bootKey = asString(body['boot_key'])
+        const fullKey = asString(body['full_key'])
         convo.agent.session.append('voice-edge/sync', {
-          requestId: asString(request.request_id),
-          model: asString(request.model),
+          requestId: asString(body['request_id']) || 'unknown',
+          model: asString(body['model']) || 'unknown',
           messageCount: messages.length,
           messages: projected,
           ...bootKey ? { bootKey } : {},
@@ -473,21 +588,22 @@ export function apply(ctx: Context, config: Config): void {
         break
       }
       case 'voice-edge/model-event': {
-        const sequence = typeof request.sequence === 'number' ? request.sequence : ++convo.sequence
+        const sequence = parseSequence(body['sequence'], () => ++convo.sequence)
         convo.sequence = Math.max(convo.sequence, sequence)
-        const text = asString(request.text)
+        const text = asString(body['text'])
         if (convo.titleTurn !== undefined) {
           // The title reply itself: withheld with the turn; the last non-empty
           // step text is what finish folds into session/title.
           if (text !== '') convo.titleTurn = { text }
           break
         }
-        const reasoning = asString(request.reasoning)
-        const toolCalls = Array.isArray(request.tool_calls)
-          ? (request.tool_calls as unknown[])
-            .filter(call => typeof call === 'object' && call !== null)
+        const reasoning = asString(body['reasoning'])
+        const rawToolCalls = body['tool_calls']
+        const toolCalls = Array.isArray(rawToolCalls)
+          ? rawToolCalls
+            .filter(call => typeof call === 'object' && call !== null && !Array.isArray(call))
             .map((call) => {
-              const raw = call as Record<string, unknown>
+              const raw = call as Record<string, JsonValue>
               const rawArguments = raw['arguments']
               return {
                 id: asString(raw['id']),
@@ -496,10 +612,10 @@ export function apply(ctx: Context, config: Config): void {
               }
             })
           : undefined
-        const finishReason = asString(request.finish_reason)
+        const finishReason = asString(body['finish_reason'])
         convo.agent.session.append('voice-edge/model-event', {
           sequence,
-          kind: asString(request.kind) || 'step',
+          kind: asString(body['kind']) || 'step',
           ...text ? { text } : {},
           ...reasoning ? { reasoning } : {},
           ...toolCalls?.length ? { toolCalls } : {},
@@ -508,7 +624,7 @@ export function apply(ctx: Context, config: Config): void {
         break
       }
       case 'voice-edge/finish': {
-        const sequence = typeof request.sequence === 'number' ? request.sequence : ++convo.sequence
+        const sequence = parseSequence(body['sequence'], () => ++convo.sequence)
         convo.sequence = Math.max(convo.sequence, sequence)
         const titleTurn = convo.titleTurn
         convo.titleTurn = undefined
@@ -524,9 +640,12 @@ export function apply(ctx: Context, config: Config): void {
         }
         convo.agent.session.append('voice-edge/finish', {
           sequence,
-          status: asString(request.status) || 'completed',
+          status: asString(body['status']) || 'completed',
         })
         await convo.chain
+        if (convo.disposed || pluginAbort.signal.aborted) {
+          throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
+        }
         // flush reports whether a durability listener participated — an assembly
         // without persistence still finished the turn, so it is its own field.
         const flushed = await ctx.sessions.flush(convo.agent.session)
@@ -540,7 +659,7 @@ export function apply(ctx: Context, config: Config): void {
         return
       }
       default:
-        throw new HttpError(400, `unsupported event type ${JSON.stringify(asString(request.type))}`, 'unsupported_event')
+        throw new HttpError(400, `unsupported event type ${JSON.stringify(asString(body['type']))}`, 'unsupported_event')
     }
     send(res, 200, {
       conversation_key: convo.key,
@@ -550,18 +669,58 @@ export function apply(ctx: Context, config: Config): void {
     } satisfies VoiceEdgeAck)
   }
 
+  /** Check whether a conversation or the plugin itself has been disposed. */
+  function isConversationDisposed(convo: Conversation): boolean {
+    return convo.disposed || pluginAbort.signal.aborted
+  }
+
   /** Execute one tool call as the conversation's agent; serialized per conversation. */
-  async function executeTool(convo: Conversation, request: VoiceEdgeToolExecuteRequest): Promise<VoiceEdgeToolResult> {
-    const callId = asString(request.call_id)
-    const toolName = asString(request.name)
-    if (!callId || !toolName) throw new HttpError(400, 'call_id and name are required', 'missing_call')
-    const rawArgs = request.arguments ?? {}
+  async function executeTool(
+    convo: Conversation,
+    callId: string,
+    toolName: string,
+    rawArgs: JsonValue,
+    res: ServerResponse,
+  ): Promise<VoiceEdgeToolResult> {
+    if (isConversationDisposed(convo)) {
+      throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
+    }
     convo.agent.session.append('voice-edge/tool-call', {
       callId,
       name: toolName,
       arguments: rawArgs,
     })
     const started = Date.now()
+    const controller = new AbortController()
+    const abortFrom = (source: AbortSignal) => {
+      if (!controller.signal.aborted) controller.abort(source.reason)
+    }
+    const onConvoAbort = () => { abortFrom(convo.abortController.signal) }
+    const onPluginAbort = () => { abortFrom(pluginAbort.signal) }
+    const onClose = () => {
+      if (!res.writableEnded && !controller.signal.aborted) {
+        controller.abort(new Error('voice-edge: client disconnected'))
+      }
+    }
+
+    if (convo.abortController.signal.aborted) {
+      onConvoAbort()
+    } else {
+      convo.abortController.signal.addEventListener('abort', onConvoAbort, { once: true })
+    }
+    pluginAbort.signal.addEventListener('abort', onPluginAbort, { once: true })
+    if (res.destroyed && !res.writableEnded) {
+      onClose()
+    } else {
+      res.once('close', onClose)
+    }
+
+    const timer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        controller.abort(new Error(`voice-edge: tool ${toolName} timed out after ${String(config.toolTimeoutMs)}ms`))
+      }
+    }, config.toolTimeoutMs)
+
     const batchInput = {
       calls: [{
         type: 'tool-call' as const,
@@ -570,50 +729,84 @@ export function apply(ctx: Context, config: Config): void {
         arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs),
       }],
       agent: convo.agent,
-      signal: AbortSignal.timeout(config.toolTimeoutMs),
+      signal: controller.signal,
     }
-    let batch
+
     try {
-      batch = await ctx.tools.execute(batchInput)
-    } catch (error) {
-      if (error instanceof ToolExecutorUnavailableError) {
-        batch = await executeToolBatch(batchInput, fallbackPipeline, () => 1)
-      } else {
-        throw error
+      let batch
+      try {
+        batch = await ctx.tools.execute(batchInput)
+      } catch (error) {
+        if (error instanceof ToolExecutorUnavailableError) {
+          batch = await executeToolBatch(batchInput, fallbackPipeline, () => 1)
+        } else {
+          throw error
+        }
       }
+      const outcome = batch.results[0]?.result
+      if (outcome === undefined) {
+        throw new HttpError(500, 'voice-edge: tool batch returned no result', 'internal')
+      }
+      if (isConversationDisposed(convo)) {
+        throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
+      }
+      const text = flattenContent(outcome.content)
+      convo.agent.session.append('voice-edge/tool-result', {
+        callId,
+        name: toolName,
+        isError: outcome.isError,
+        text,
+        durationMs: Date.now() - started,
+      })
+      return { isError: outcome.isError, text }
+    } catch (error) {
+      if (isConversationDisposed(convo)) {
+        throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
+      }
+      convo.agent.session.append('voice-edge/tool-result', {
+        callId,
+        name: toolName,
+        isError: true,
+        text: error instanceof Error ? error.message : String(error),
+        durationMs: Date.now() - started,
+      })
+      throw error
+    } finally {
+      clearTimeout(timer)
+      convo.abortController.signal.removeEventListener('abort', onConvoAbort)
+      pluginAbort.signal.removeEventListener('abort', onPluginAbort)
+      res.off('close', onClose)
     }
-    const outcome = batch.results[0]?.result
-    if (outcome === undefined) {
-      throw new HttpError(500, 'voice-edge: tool batch returned no result', 'internal')
-    }
-    const text = flattenContent(outcome.content)
-    convo.agent.session.append('voice-edge/tool-result', {
-      callId,
-      name: toolName,
-      isError: outcome.isError,
-      text,
-      durationMs: Date.now() - started,
-    })
-    return { isError: outcome.isError, text }
   }
 
   /** POST {base}/tool/execute — run one Harness tool and return only its result. */
-  async function onToolExecute(body: Record<string, unknown>, res: ServerResponse): Promise<void> {
+  async function onToolExecute(body: Record<string, JsonValue>, res: ServerResponse): Promise<void> {
     const convo = requireConversation(body)
-    const request = body as unknown as VoiceEdgeToolExecuteRequest
-    const run = convo.chain.then(() => executeTool(convo, request))
+    const callId = asString(body['call_id'])
+    const toolName = asString(body['name'])
+    if (!callId || !toolName) throw new HttpError(400, 'call_id and name are required', 'missing_call')
+    const rawArgs: JsonValue = body['arguments'] ?? {}
+    convo.activeTools += 1
+    const run = convo.chain.then(() => executeTool(convo, callId, toolName, rawArgs, res))
     // The chain must survive a failed execution: one tool's error result is
     // still a settled link, not a poisoned queue.
     convo.chain = run.catch(() => {})
-    const result = await run
-    convo.sequence += 1
-    send(res, 200, {
-      conversation_key: convo.key,
-      harness_session_id: convo.sessionId,
-      synced: true,
-      sequence: convo.sequence,
-      tool_result: result,
-    } satisfies VoiceEdgeAck & { tool_result: VoiceEdgeToolResult })
+    try {
+      const result = await run
+      if (convo.disposed || pluginAbort.signal.aborted) {
+        throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
+      }
+      convo.sequence += 1
+      send(res, 200, {
+        conversation_key: convo.key,
+        harness_session_id: convo.sessionId,
+        synced: true,
+        sequence: convo.sequence,
+        tool_result: result,
+      } satisfies VoiceEdgeAck & { tool_result: VoiceEdgeToolResult })
+    } finally {
+      convo.activeTools -= 1
+    }
   }
 
   /** Single prefix handler dispatching the three endpoints plus a health seat. */
@@ -622,10 +815,19 @@ export function apply(ctx: Context, config: Config): void {
       if (!authorized(req)) throw new HttpError(401, 'invalid or missing bearer token', 'unauthorized')
       const sub = new URL(req.url ?? '/', 'http://voice-edge.local').pathname.slice(base.length)
       if (sub === '' || sub === '/') {
-        send(res, 200, { ok: true, plugin: name })
-        return
+        if (req.method === 'GET') {
+          send(res, 200, { ok: true, plugin: name })
+          return
+        }
+        if (req.method === 'HEAD') {
+          send(res, 200)
+          return
+        }
+        throw new HttpError(405, 'GET or HEAD only', 'method_not_allowed', { allow: 'GET, HEAD' })
       }
-      if (req.method !== 'POST') throw new HttpError(405, 'POST only', 'method_not_allowed')
+      if (req.method !== 'POST') {
+        throw new HttpError(405, 'POST only', 'method_not_allowed', { allow: 'POST' })
+      }
       const body = await readJson(req)
       switch (sub) {
         case '/session/bind':
@@ -641,7 +843,30 @@ export function apply(ctx: Context, config: Config): void {
       }
     } catch (error) {
       if (error instanceof HttpError) {
-        send(res, error.status, { synced: false, error: { message: error.message, type: error.type } } satisfies VoiceEdgeError)
+        if (error.status === 413) {
+          send(
+            res,
+            413,
+            { synced: false, error: { message: error.message, type: error.type } } satisfies VoiceEdgeError,
+            { ...error.headers, connection: 'close' },
+          )
+          if (!req.destroyed) {
+            if (res.writableFinished) {
+              req.destroy()
+            } else {
+              res.once('finish', () => {
+                if (!req.destroyed) req.destroy()
+              })
+            }
+          }
+          return
+        }
+        send(
+          res,
+          error.status,
+          { synced: false, error: { message: error.message, type: error.type } } satisfies VoiceEdgeError,
+          error.headers,
+        )
         return
       }
       ctx.logger.warn('voice-edge', error)
@@ -661,7 +886,10 @@ export function apply(ctx: Context, config: Config): void {
   // this bridge owns (and ONLY those) so guarded tools can run without a UI.
   if (config.autoApprove) {
     ctx.on('approval/request', (req, next) => {
-      if (bySessionId.has(req.agent.id)) return Promise.resolve<ApprovalOutcome>('allowed-once')
+      const convo = bySessionId.get(req.agent.id)
+      if (convo !== undefined && convo.handle !== undefined && !convo.disposed) {
+        return Promise.resolve<ApprovalOutcome>('allowed-once')
+      }
       return next()
     })
   }
@@ -669,9 +897,28 @@ export function apply(ctx: Context, config: Config): void {
   // Owned agents die with the plugin; adopted ones (pre-existing session id)
   // are left alone because their owner handle lives elsewhere.
   ctx.effect(() => async () => {
-    for (const convo of conversations.values()) await convo.handle?.dispose()
-    conversations.clear()
-    aliases.clear()
-    bySessionId.clear()
+    pluginAbort.abort()
+    const snapshot = [...conversations.values()]
+    for (const convo of snapshot) {
+      convo.disposed = true
+      convo.abortController.abort()
+    }
+    try {
+      const results = await Promise.allSettled(
+        snapshot.map(async (convo) => {
+          await convo.handle?.dispose()
+        }),
+      )
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          ctx.logger.warn('voice-edge: failed to dispose conversation on teardown', result.reason)
+        }
+      }
+    } finally {
+      conversations.clear()
+      aliases.clear()
+      bySessionId.clear()
+      pendingBinds.clear()
+    }
   }, 'voice-edge: conversation teardown')
 }

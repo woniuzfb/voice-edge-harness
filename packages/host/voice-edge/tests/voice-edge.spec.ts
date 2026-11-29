@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import Loader from '@deepseek-ai/cordis-plugin-loader'
+import Loader, { type ModuleLoaderV2 } from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import SessionStore, { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -24,6 +24,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
+import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import * as VoiceEdge from '../src/index.ts'
 
 const TOKEN = 'test-secret'
@@ -42,6 +43,45 @@ function sessionIdFor(conversationKey: string): SessionId {
   return SessionId(`voice-edge-${createHash('sha256').update(conversationKey).digest('hex')}`)
 }
 
+/** Build a typed stub ModuleLoaderV2 serving only the test composition modules. */
+function createStubLoader(modules: Map<string, unknown>): ModuleLoaderV2 {
+  const loadCache: ModuleLoaderV2['loadCache'] = Object.assign(new Map(), {
+    get: () => undefined,
+    set() { return loadCache },
+    has: () => false,
+  })
+  return {
+    version: 'v2',
+    loadCache,
+    import(specifier: string) {
+      if (!modules.has(specifier)) return Promise.reject(new Error(`unexpected Loader import: ${specifier}`))
+      return Promise.resolve(modules.get(specifier))
+    },
+    register() {},
+    getOrCreateModuleJob() {
+      return Promise.reject(new Error('stub loader: getOrCreateModuleJob not implemented'))
+    },
+    resolveSync() {
+      throw new Error('stub loader: resolveSync not implemented')
+    },
+    load() {
+      return Promise.reject(new Error('stub loader: load not implemented'))
+    },
+  }
+}
+
+interface BootOptions {
+  roster?: boolean
+  preset?: string
+  persist?: string
+  path?: string
+  token?: string
+  autoApprove?: boolean
+  maxBodyBytes?: number
+  toolTimeoutMs?: number
+  maxConversations?: number
+}
+
 /**
  * Boot the composition and install a stub agent factory plus one global echo
  * tool. The factory builds a store-entered session and a minimal Agent, the
@@ -54,7 +94,7 @@ function sessionIdFor(conversationKey: string): SessionId {
  * `options.persist` composes the JSONL persistence backend rooted at that
  * directory (reusing a directory across two boots simulates a restart).
  */
-async function boot(options: { roster?: boolean; preset?: string; persist?: string } = {}): Promise<Context> {
+async function boot(options: BootOptions = {}): Promise<Context> {
   root = options.persist ?? await mkdtemp(join(tmpdir(), 'dsh-voice-edge-'))
   const configPath = join(root, 'cordis.yml')
   await writeFile(configPath, [
@@ -74,8 +114,13 @@ async function boot(options: { roster?: boolean; preset?: string; persist?: stri
     ],
     "- name: '@deepseek-ai/dsh-voice-edge'",
     '  config:',
-    `    token: ${TOKEN}`,
-    ...options.preset === undefined ? [] : [`    preset: ${options.preset}`],
+    `    token: ${JSON.stringify(options.token ?? TOKEN)}`,
+    ...options.path === undefined ? [] : [`    path: ${JSON.stringify(options.path)}`],
+    ...options.preset === undefined ? [] : [`    preset: ${JSON.stringify(options.preset)}`],
+    ...options.autoApprove === undefined ? [] : [`    autoApprove: ${String(options.autoApprove)}`],
+    ...options.maxBodyBytes === undefined ? [] : [`    maxBodyBytes: ${String(options.maxBodyBytes)}`],
+    ...options.toolTimeoutMs === undefined ? [] : [`    toolTimeoutMs: ${String(options.toolTimeoutMs)}`],
+    ...options.maxConversations === undefined ? [] : [`    maxConversations: ${String(options.maxConversations)}`],
     '',
   ].join('\n'))
 
@@ -94,13 +139,7 @@ async function boot(options: { roster?: boolean; preset?: string; persist?: stri
     ['@deepseek-ai/dsh-session-persistence-jsonl', JsonlPersistence],
     ['@deepseek-ai/dsh-voice-edge', VoiceEdge],
   ])
-  ctx.loader.internal = {
-    version: 'v2',
-    async import(specifier: string) {
-      if (!modules.has(specifier)) throw new Error(`unexpected Loader import: ${specifier}`)
-      return modules.get(specifier)
-    },
-  } as unknown as NonNullable<typeof ctx.loader.internal>
+  ctx.loader.internal = createStubLoader(modules)
   await ctx.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(configPath).href } })
   await ctx.loader.await()
 
@@ -668,4 +707,524 @@ describe('voice-edge bridge over a real Loader composition', () => {
     // second turn mirrored as ordinary content.
     expect(session.snapshotEvents().filter(event => event.type === 'voice-edge/sync')).toHaveLength(1)
   }, 30_000)
+
+  it('BUG_REPRO(VE-P0-05): deduplicates concurrent /session/bind across same key and boot_key/full_key', async () => {
+    const ctx = await boot()
+    let createCalls = 0
+    const origCreate = ctx.agents.create.bind(ctx.agents)
+    ctx.agents.create = async (options) => {
+      createCalls += 1
+      await new Promise(resolve => setTimeout(resolve, 40))
+      return origCreate(options)
+    }
+
+    const [a, b, c] = await Promise.all([
+      post(ctx, '/session/bind', { boot_key: 'sf-boot', model: 'm' }),
+      post(ctx, '/session/bind', { boot_key: 'sf-boot', full_key: 'sf-full', model: 'm' }),
+      post(ctx, '/session/bind', { conversation_key: 'sf-boot', boot_key: 'sf-boot', model: 'm' }),
+    ])
+    expect(a.status).toBe(200)
+    expect(b.status).toBe(200)
+    expect(c.status).toBe(200)
+    expect(createCalls).toBe(1)
+    expect(b.payload['harness_session_id']).toBe(a.payload['harness_session_id'])
+    expect(c.payload['harness_session_id']).toBe(a.payload['harness_session_id'])
+  }, 30_000)
+
+  it('BUG_REPRO(ARCH-P1-01): disposes orphan handle and returns 409 when agent is removed mid-bind', async () => {
+    const ctx = await boot()
+    let handleDisposed = false
+    const origCreate = ctx.agents.create.bind(ctx.agents)
+    ctx.agents.create = async (options) => {
+      const handle = await origCreate(options)
+      // Simulate the agent being removed from the registry before bind commits.
+      await ctx.agents.dispose(handle.agent.id)
+      return {
+        agent: handle.agent,
+        dispose: async () => {
+          handleDisposed = true
+          await handle.dispose()
+        },
+      }
+    }
+
+    const res = await post(ctx, '/session/bind', { conversation_key: 'mid-bind-gone', model: 'm' })
+    expect(res.status).toBe(409)
+    expect((res.payload['error'] as { type: string }).type).toBe('unknown_conversation')
+    expect(handleDisposed).toBe(true)
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P0-06): rejects invalid sequence values and falls back missing sync request_id/model to unknown', async () => {
+    const ctx = await boot()
+    await post(ctx, '/session/bind', { conversation_key: 'conv-seq', model: 'm' })
+
+    const syncRes = await post(ctx, '/event', {
+      conversation_key: 'conv-seq',
+      type: 'voice-edge/sync',
+      messages: [{ role: 'user', text: 'hello' }],
+    })
+    expect(syncRes.status).toBe(200)
+    const syncEvent = sessionOf(ctx, 'conv-seq').snapshotEvents().find(e => e.type === 'voice-edge/sync')
+    expect(syncEvent?.data.requestId).toBe('unknown')
+    expect(syncEvent?.data.model).toBe('unknown')
+
+    for (const badSeq of [-1, 1.5, '2', null, Number.MAX_SAFE_INTEGER + 1]) {
+      const bad = await post(ctx, '/event', {
+        conversation_key: 'conv-seq',
+        type: 'voice-edge/model-event',
+        sequence: badSeq,
+        kind: 'step',
+        text: 'bad',
+      })
+      expect(bad.status).toBe(400)
+      expect((bad.payload['error'] as { type: string }).type).toBe('invalid_sequence')
+    }
+
+    // Sequence remains clean and monotonic after rejected requests.
+    const ok = await post(ctx, '/event', {
+      conversation_key: 'conv-seq',
+      type: 'voice-edge/model-event',
+      kind: 'step',
+      text: 'good',
+    })
+    expect(ok.status).toBe(200)
+    expect(ok.payload['sequence']).toBe(2)
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-01): autoApprove approves bridge-owned agents only, not adopted live agents', async () => {
+    const ctx = await boot({ autoApprove: true })
+    // 1. Owned agent created by bridge.
+    const ownedRes = await post(ctx, '/session/bind', { conversation_key: 'owned-approval', model: 'm' })
+    expect(ownedRes.status).toBe(200)
+    const ownedAgent = ctx.agents.get(SessionId(String(ownedRes.payload['harness_session_id'])))
+    expect(ownedAgent).toBeDefined()
+
+    // 2. Pre-existing live agent adopted by bridge (handle === undefined).
+    const adoptedSessionId = sessionIdFor('adopted-approval')
+    const externalHandle = await ctx.agents.create({ sessionId: adoptedSessionId })
+    const adoptedRes = await post(ctx, '/session/bind', { conversation_key: 'adopted-approval', model: 'm' })
+    expect(adoptedRes.status).toBe(200)
+
+    expect(await ctx.waterfall(
+      'approval/request',
+      {
+        agent: ownedAgent!,
+        toolName: 've_echo',
+      },
+      () => Promise.resolve<ApprovalOutcome>('unavailable'),
+    )).toBe('allowed-once')
+
+    expect(await ctx.waterfall(
+      'approval/request',
+      {
+        agent: externalHandle.agent,
+        toolName: 've_echo',
+      },
+      () => Promise.resolve<ApprovalOutcome>('unavailable'),
+    )).toBe('unavailable')
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-02): appends paired error voice-edge/tool-result when tool execution throws or returns empty', async () => {
+    const ctx = await boot()
+    await post(ctx, '/session/bind', { conversation_key: 'conv-tool-err', model: 'm' })
+
+    const origExecute = ctx.tools.execute.bind(ctx.tools)
+    ctx.tools.execute = () => Promise.reject(new Error('boom-executor'))
+
+    const failed = await post(ctx, '/tool/execute', {
+      conversation_key: 'conv-tool-err',
+      call_id: 'call-err-1',
+      name: 've_echo',
+      arguments: { text: 'x' },
+    })
+    expect(failed.status).toBe(500)
+
+    ctx.tools.execute = () => Promise.resolve({ results: [], additionalContexts: [], concluded: false })
+    const empty = await post(ctx, '/tool/execute', {
+      conversation_key: 'conv-tool-err',
+      call_id: 'call-err-2',
+      name: 've_echo',
+      arguments: { text: 'y' },
+    })
+    expect(empty.status).toBe(500)
+    ctx.tools.execute = origExecute
+
+    const events = sessionOf(ctx, 'conv-tool-err').snapshotEvents()
+    const results = events.filter(e => e.type === 'voice-edge/tool-result')
+    expect(results).toHaveLength(2)
+    expect(results[0]?.data.callId).toBe('call-err-1')
+    expect(results[0]?.data.isError).toBe(true)
+    expect(results[0]?.data.text).toContain('boom-executor')
+    expect(results[1]?.data.callId).toBe('call-err-2')
+    expect(results[1]?.data.isError).toBe(true)
+    expect(results[1]?.data.text).toContain('no result')
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-03): teardown isolates handle.dispose() errors so all remaining conversations still dispose', async () => {
+    const ctx = await boot()
+    let disposeCount = 0
+    const origCreate = ctx.agents.create.bind(ctx.agents)
+    let first = true
+    ctx.agents.create = async (options) => {
+      const handle = await origCreate(options)
+      const isFirst = first
+      first = false
+      return {
+        agent: handle.agent,
+        dispose: async () => {
+          disposeCount += 1
+          await handle.dispose()
+          if (isFirst) throw new Error('simulated dispose failure')
+        },
+      }
+    }
+
+    await post(ctx, '/session/bind', { conversation_key: 'td-1', model: 'm' })
+    await post(ctx, '/session/bind', { conversation_key: 'td-2', model: 'm' })
+    await ctx.fiber.dispose()
+    context = undefined
+    expect(disposeCount).toBe(2)
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-04 & VE-P1-07 & VE-P2-01): validates config before installing global side effects', () => {
+    const fetchBefore = globalThis.fetch
+    const dummyCtx = new Context()
+    const makeConfig = (overrides: Partial<VoiceEdge.Config>): VoiceEdge.Config => ({
+      path: overrides.path ?? '/api/voice-edge',
+      token: overrides.token ?? 'valid-token',
+      autoApprove: overrides.autoApprove ?? true,
+      maxBodyBytes: overrides.maxBodyBytes ?? 1024,
+      toolTimeoutMs: overrides.toolTimeoutMs ?? 1000,
+      maxConversations: overrides.maxConversations ?? 4,
+    })
+    const invalidConfigs: VoiceEdge.Config[] = [
+      makeConfig({ token: '   ' }),
+      makeConfig({ token: ' padded ' }),
+      makeConfig({ path: '/' }),
+      makeConfig({ path: 'api/voice-edge' }),
+      makeConfig({ maxBodyBytes: 0 }),
+      makeConfig({ toolTimeoutMs: 0 }),
+      makeConfig({ maxConversations: 0 }),
+    ]
+    for (const cfg of invalidConfigs) {
+      expect(() => { VoiceEdge.apply(dummyCtx, cfg) }).toThrow()
+      expect(globalThis.fetch).toBe(fetchBefore)
+    }
+  })
+
+  it('BUG_REPRO(VE-P1-04): evict protects active tool executions and newly bound conversation', async () => {
+    const ctx = await boot({ maxConversations: 1 })
+    let releaseTool!: () => void
+    let toolStarted!: () => void
+    const startedPromise = new Promise<void>((resolve) => { toolStarted = resolve })
+    const gatePromise = new Promise<void>((resolve) => { releaseTool = resolve })
+
+    ctx.tools.register(defineTool({
+      name: 've_hold',
+      description: 'Hold until released.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'held' }],
+      },
+      async execute() {
+        toolStarted()
+        await gatePromise
+        return {}
+      },
+    }))
+
+    await post(ctx, '/session/bind', { conversation_key: 'active-conv', model: 'm' })
+    const inFlight = post(ctx, '/tool/execute', {
+      conversation_key: 'active-conv',
+      call_id: 'hold-1',
+      name: 've_hold',
+      arguments: {},
+    })
+    await startedPromise
+
+    // Binding a second conversation while maxConversations=1 must NOT evict active-conv or itself.
+    const second = await post(ctx, '/session/bind', { conversation_key: 'new-conv', model: 'm' })
+    expect(second.status).toBe(200)
+
+    releaseTool()
+    const toolRes = await inFlight
+    expect(toolRes.status).toBe(200)
+
+    // Now that active-conv is idle, binding a third conversation evicts active-conv (oldest).
+    const third = await post(ctx, '/session/bind', { conversation_key: 'third-conv', model: 'm' })
+    expect(third.status).toBe(200)
+    const stale = await post(ctx, '/event', {
+      conversation_key: 'active-conv',
+      type: 'voice-edge/sync',
+      messages: [{ role: 'user', text: 'after evict' }],
+    })
+    expect(stale.status).toBe(409)
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-05 & ARCH-P1-02): session/disposed aborts in-flight tool, skips tool-result append, and fails queued finish with 409', async () => {
+    const ctx = await boot()
+    let toolStarted!: () => void
+    let observedAbort = false
+    const startedPromise = new Promise<void>((resolve) => { toolStarted = resolve })
+
+    ctx.tools.register(defineTool({
+      name: 've_wait_abort',
+      description: 'Waits for abort signal.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'done' }],
+      },
+      execute(_args, toolCtx) {
+        toolStarted()
+        return new Promise((_resolve, reject) => {
+          toolCtx.signal.addEventListener('abort', () => {
+            observedAbort = true
+            reject(new Error('aborted'))
+          }, { once: true })
+        })
+      },
+    }))
+
+    const bound = await post(ctx, '/session/bind', { conversation_key: 'conv-dispose-race', model: 'm' })
+    const sid = SessionId(String(bound.payload['harness_session_id']))
+    const session = ctx.sessions.get(sid)!
+
+    const toolPromise = post(ctx, '/tool/execute', {
+      conversation_key: 'conv-dispose-race',
+      call_id: 'call-race-1',
+      name: 've_wait_abort',
+      arguments: {},
+    })
+    await startedPromise
+
+    // Queue a finish event behind the in-flight tool chain, then dispose the session.
+    const finishPromise = post(ctx, '/event', {
+      conversation_key: 'conv-dispose-race',
+      type: 'voice-edge/finish',
+    })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    await ctx.agents.dispose(sid)
+
+    const [toolRes, finishRes] = await Promise.all([toolPromise, finishPromise])
+    expect(observedAbort).toBe(true)
+    expect(toolRes.status).toBe(409)
+    expect(finishRes.status).toBe(409)
+    expect(session.snapshotEvents().filter(e => e.type === 'voice-edge/tool-result')).toHaveLength(0)
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-06): alias collision does not overwrite another active conversation', async () => {
+    const ctx = await boot()
+    const first = await post(ctx, '/session/bind', { conversation_key: 'conv-A', boot_key: 'shared-boot', model: 'm' })
+    expect(first.status).toBe(200)
+    // Bind a distinct conversation whose full_key collides with conv-A's canonical key.
+    const second = await post(ctx, '/session/bind', { conversation_key: 'conv-B', model: 'm' })
+    expect(second.status).toBe(200)
+    // Re-bind conv-B while also presenting conv-A as boot_key: lookup hits conv-B first,
+    // and alias registration must NOT overwrite conv-A.
+    const rebindB = await post(ctx, '/session/bind', {
+      conversation_key: 'conv-B',
+      boot_key: 'conv-A',
+      model: 'm',
+    })
+    expect(rebindB.status).toBe(200)
+    expect(rebindB.payload['harness_session_id']).toBe(second.payload['harness_session_id'])
+
+    // conv-A must still route to its own session, not conv-B.
+    const checkA = await post(ctx, '/session/bind', { conversation_key: 'conv-A', model: 'm' })
+    expect(checkA.status).toBe(200)
+    expect(checkA.payload['harness_session_id']).toBe(first.payload['harness_session_id'])
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-07 & ARCH-P1-03): oversized request body returns 413 with connection: close', async () => {
+    const ctx = await boot({ maxBodyBytes: 128 })
+    const response = await fetch(`http://127.0.0.1:${String(ctx.webServer.port)}/api/voice-edge/session/bind`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify({ conversation_key: 'k-big', padding: 'x'.repeat(512) }),
+    })
+    expect(response.status).toBe(413)
+    expect(response.headers.get('connection')?.toLowerCase()).toBe('close')
+    const payload = await response.json() as { error: { type: string } }
+    expect(payload.error.type).toBe('body_too_large')
+  }, 30_000)
+
+  it('BUG_REPRO(VE-P1-08): aborts tool signal on timeout and on client disconnect', async () => {
+    const ctx = await boot({ toolTimeoutMs: 120 })
+    let timeoutAborted = false
+    let disconnectAborted = false
+    let disconnectStarted!: () => void
+    const disconnectStartedPromise = new Promise<void>((resolve) => { disconnectStarted = resolve })
+
+    ctx.tools.register(defineTool({
+      name: 've_slow_timeout',
+      description: 'Never resolves unless aborted.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'never' }],
+      },
+      execute(_args, toolCtx) {
+        return new Promise((_resolve, reject) => {
+          toolCtx.signal.addEventListener('abort', () => {
+            timeoutAborted = true
+            reject(new Error('tool timed out'))
+          }, { once: true })
+        })
+      },
+    }))
+
+    ctx.tools.register(defineTool({
+      name: 've_slow_disconnect',
+      description: 'Waits for client disconnect.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'never' }],
+      },
+      execute(_args, toolCtx) {
+        disconnectStarted()
+        return new Promise((_resolve, reject) => {
+          toolCtx.signal.addEventListener('abort', () => {
+            disconnectAborted = true
+            reject(new Error('client gone'))
+          }, { once: true })
+        })
+      },
+    }))
+
+    await post(ctx, '/session/bind', { conversation_key: 'conv-abort', model: 'm' })
+    const timedOut = await post(ctx, '/tool/execute', {
+      conversation_key: 'conv-abort',
+      call_id: 'call-timeout',
+      name: 've_slow_timeout',
+      arguments: {},
+    })
+    expect(timedOut.status).toBe(200)
+    expect(timeoutAborted).toBe(true)
+    expect((timedOut.payload['tool_result'] as { isError: boolean }).isError).toBe(true)
+
+    // Client disconnect test on a second conversation with longer timeout.
+    await ctx.fiber.dispose()
+    const ctx2 = await boot({ toolTimeoutMs: 10_000 })
+    ctx2.tools.register(defineTool({
+      name: 've_slow_disconnect',
+      description: 'Waits for client disconnect.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'never' }],
+      },
+      execute(_args, toolCtx) {
+        disconnectStarted()
+        return new Promise((_resolve, reject) => {
+          toolCtx.signal.addEventListener('abort', () => {
+            disconnectAborted = true
+            reject(new Error('client gone'))
+          }, { once: true })
+        })
+      },
+    }))
+    await post(ctx2, '/session/bind', { conversation_key: 'conv-disc', model: 'm' })
+    const clientAbort = new AbortController()
+    const reqPromise = fetch(`http://127.0.0.1:${String(ctx2.webServer.port)}/api/voice-edge/tool/execute`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify({
+        conversation_key: 'conv-disc',
+        call_id: 'call-disc',
+        name: 've_slow_disconnect',
+        arguments: {},
+      }),
+      signal: clientAbort.signal,
+    }).catch(() => undefined)
+    await disconnectStartedPromise
+    clientAbort.abort()
+    await reqPromise
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(disconnectAborted).toBe(true)
+  }, 30_000)
+
+  it('PRESERVATION(VE-P2-02 & VE-P2-03 & VE-P2-04): health methods, Allow headers, early tool validation, and full_key probe', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-voice-edge-p2-'))
+    let ctx = await boot({ persist: dir })
+    const baseUrl = `http://127.0.0.1:${String(ctx.webServer.port)}/api/voice-edge`
+    const authHeaders = { authorization: `Bearer ${TOKEN}` }
+
+    const healthGet = await fetch(baseUrl, { method: 'GET', headers: authHeaders })
+    expect(healthGet.status).toBe(200)
+    expect(await healthGet.json()).toEqual({ ok: true, plugin: 'voice-edge' })
+
+    const healthHead = await fetch(baseUrl, { method: 'HEAD', headers: authHeaders })
+    expect(healthHead.status).toBe(200)
+    expect(await healthHead.text()).toBe('')
+
+    const healthPost = await fetch(baseUrl, { method: 'POST', headers: authHeaders })
+    expect(healthPost.status).toBe(405)
+    expect(healthPost.headers.get('allow')).toBe('GET, HEAD')
+
+    const bindGet = await fetch(`${baseUrl}/session/bind`, { method: 'GET', headers: authHeaders })
+    expect(bindGet.status).toBe(405)
+    expect(bindGet.headers.get('allow')).toBe('POST')
+
+    // VE-P2-03: missing call_id/name fails 400 immediately without blocking on convo.chain.
+    let releaseBlocker!: () => void
+    let blockerStarted!: () => void
+    const blockerStartedPromise = new Promise<void>((resolve) => { blockerStarted = resolve })
+    const blockerGate = new Promise<void>((resolve) => { releaseBlocker = resolve })
+    ctx.tools.register(defineTool({
+      name: 've_blocker',
+      description: 'Blocks until released.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'unblocked' }],
+      },
+      async execute() {
+        blockerStarted()
+        await blockerGate
+        return {}
+      },
+    }))
+    await post(ctx, '/session/bind', { conversation_key: 'full-probe-key', model: 'm' })
+    const blockingTool = post(ctx, '/tool/execute', {
+      conversation_key: 'full-probe-key',
+      call_id: 'blk-1',
+      name: 've_blocker',
+      arguments: {},
+    })
+    await blockerStartedPromise
+
+    const missingCall = await post(ctx, '/tool/execute', {
+      conversation_key: 'full-probe-key',
+      name: 've_echo',
+    })
+    expect(missingCall.status).toBe(400)
+    expect((missingCall.payload['error'] as { type: string }).type).toBe('missing_call')
+
+    releaseBlocker()
+    await blockingTool
+    await post(ctx, '/event', { conversation_key: 'full-probe-key', type: 'voice-edge/finish' })
+    const origSid = sessionIdFor('full-probe-key')
+    await ctx.fiber.dispose()
+
+    // VE-P2-04: after restart, bind claiming a new conversation_key with full_key='full-probe-key'
+    // still probes full_key and resumes the existing persisted session.
+    ctx = await boot({ persist: dir })
+    const resumed = await post(ctx, '/session/bind', {
+      conversation_key: 'new-claimed-key',
+      full_key: 'full-probe-key',
+      boot_key: 'other-boot-key',
+      model: 'm',
+    })
+    expect(resumed.status).toBe(200)
+    expect(resumed.payload['harness_session_id']).toBe(String(origSid))
+  }, 60_000)
 })

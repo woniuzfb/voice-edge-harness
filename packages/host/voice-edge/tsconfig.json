@@ -46,6 +46,9 @@
     },
     {
       "path": "../../util/veh-home"
+    },
+    {
+      "path": "../../util/values"
     }
   ]
 }

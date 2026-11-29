@@ -63,12 +63,12 @@ declare module '@deepseek-ai/dsh-session/types' {
   }
 }
 
-/** Bounded per-message mirror stored by `voice-edge/sync`. */
+/** Per-message mirror stored verbatim by `voice-edge/sync`. */
 export interface VoiceEdgeMessageProjection {
   role: string
   /** Tool name for tool-role messages; absent otherwise. */
   name?: string
-  /** Flattened text, truncated by the plugin before append. */
+  /** Verbatim text delivered by the client; bounded only by HTTP maxBodyBytes. */
   text: string
 }
 
