@@ -123,7 +123,7 @@ describe('web e2e: agent teamwork panel', () => {
     await info.hover()
     await tooltip.waitFor({ state: 'visible' })
     await compareOrRefreshGolden(join(SNAPSHOT_DIR, 'info.expected.md'), await captureStableAria(page, '[role="tooltip"]', scaffold.workspaceCwd), MODE)
-    expect(await toggle.getAttribute('aria-checked')).toBe('false')
+    expect(await toggle.getAttribute('aria-checked')).toBe('true')
     await page.getByRole('button', { name: /^Select model/u }).hover()
     await tooltip.waitFor({ state: 'hidden' })
     await page.keyboard.press('Shift')
@@ -135,7 +135,7 @@ describe('web e2e: agent teamwork panel', () => {
     await info.click()
     await tooltip.waitFor({ state: 'visible' })
     expect(await info.getAttribute('aria-describedby')).toBe(await tooltip.getAttribute('id'))
-    expect(await toggle.getAttribute('aria-checked')).toBe('false')
+    expect(await toggle.getAttribute('aria-checked')).toBe('true')
     await page.keyboard.press('Escape')
     await tooltip.waitFor({ state: 'hidden' })
     await page.keyboard.press('Escape')
@@ -157,10 +157,10 @@ describe('web e2e: agent teamwork panel', () => {
       return getComputedStyle(row).backgroundColor !== 'rgba(0, 0, 0, 0)'
     })).toBe(true)
     await page.mouse.click(labelPoint.x, labelPoint.y)
-    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('false')
     await info.click()
     await page.getByRole('tooltip').waitFor({ state: 'visible' })
-    expect(await toggle.getAttribute('aria-checked')).toBe('true')
+    expect(await toggle.getAttribute('aria-checked')).toBe('false')
     await page.keyboard.press('Escape')
     const gap = await toggle.evaluate((element) => {
       const control = element.getBoundingClientRect()
@@ -168,39 +168,39 @@ describe('web e2e: agent teamwork panel', () => {
       return { x: (help.right + control.left) / 2, y: control.top + control.height / 2 }
     })
     await page.mouse.click(gap.x, gap.y)
-    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('false')
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
     expect(await page.getByRole('tooltip').count()).toBe(0)
     await page.keyboard.press('Escape')
     expect(tripwire.pageErrors).toEqual([])
   })
 
-  it('defaults off and saves a Session selection in the model menu', async () => {
+  it('defaults on and saves a Session selection in the model menu', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-team-mode'))
     expect(await page.locator('[data-subagent-action]').count()).toBe(0)
     await page.getByRole('button', { name: /^Select model/u }).click()
     const toggle = page.getByRole('switch', { name: 'Enable agent teamwork', exact: true })
     await toggle.waitFor()
-    expect(await toggle.getAttribute('aria-checked')).toBe('false')
+    expect(await toggle.getAttribute('aria-checked')).toBe('true')
     await toggle.focus()
     await page.keyboard.press('ArrowUp')
     expect(await toggle.evaluate(element => element === document.activeElement)).toBe(false)
     await page.keyboard.press('ArrowDown')
     expect(await toggle.evaluate(element => element === document.activeElement)).toBe(true)
     await page.keyboard.press('Space')
-    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('true')
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe('false')
     await page.keyboard.press('Escape')
     expect(await page.locator('[data-subagent-action]').count()).toBe(0)
     const agent = scaffold.ctx.agents.list()[0]!
     expect(scaffold.ctx.commands.list(agent).some(command => command.name === 'team')).toBe(false)
     expect(agent.session.ownEvents().filter(event => event.type === 'command/run' || event.type === 'command/done')).toEqual([])
     const other = await scaffold.ctx.agents.create({ sessionId: SessionId('other-team-mode'), agentOptions: agent.options })
-    expect(scaffold.ctx.agentTeams.isEnabled(other.agent)).toBe(false)
+    expect(scaffold.ctx.agentTeams.isEnabled(other.agent)).toBe(true)
     await other.dispose()
     const beforeReload = tripwire.warnings.length
     await page.reload({ waitUntil: 'load' })
     await page.getByRole('button', { name: /^Select model/u }).click()
     expect(await page.locator('[data-subagent-action]').count()).toBe(0)
-    expect(await toggle.getAttribute('aria-checked')).toBe('true')
+    expect(await toggle.getAttribute('aria-checked')).toBe('false')
     await page.keyboard.press('Escape')
     acknowledgeReloadConnectionLoss(tripwire, beforeReload)
   }, 60_000)
@@ -209,7 +209,7 @@ describe('web e2e: agent teamwork panel', () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-team-command-input'))
     const input = page.locator('[data-composer-input]').first()
     const agent = scaffold.ctx.agents.list()[0]!
-    for (const enabled of [false, true]) {
+    for (const enabled of [true, false, true]) {
       await page.getByRole('button', { name: /^Select model/u }).click()
       const toggle = page.getByRole('switch', { name: 'Enable agent teamwork', exact: true })
       await toggle.click()
@@ -883,14 +883,14 @@ it.each(RECEIPT_LOCALES)('toggles teamwork in $language without command records 
     await suggestions.waitFor({ state: 'hidden' })
     await writeComposerDraft(page, input, '')
     expect(commandEvents()).toEqual([])
-    expect(scaffold.ctx.agentTeams.isEnabled(agent)).toBe(false)
+    expect(scaffold.ctx.agentTeams.isEnabled(agent)).toBe(true)
     const assertChatUnchanged = async (): Promise<void> => {
       await chat.getByText('Ready.', { exact: true }).waitFor()
       expect(await page.locator('[data-team-command], [data-chat-flow-kind="command"], [data-command-input]').count()).toBe(0)
       expect(await captureStableAria(page, '[data-chat-flow]', scaffold.workspaceCwd)).toBe(recordedReady)
       await expect.poll(captureLayout).toEqual(recordedLayout)
     }
-    for (const enabled of [true, false]) {
+    for (const enabled of [false, true, false]) {
       await page.getByRole('button', { name: locale.modelButton }).click()
       const toggle = page.getByRole('switch', { name: locale.toggle, exact: true })
       await toggle.click()
@@ -950,7 +950,7 @@ it.each(RECEIPT_LOCALES)('renders historical Team failures in $language without 
       expect(await row.getByText(locale.title, { exact: true }).count()).toBe(1)
       expect(await row.getByText(locale.enabled, { exact: true }).count()).toBe(0)
       expect(await row.getByText(locale.disabled, { exact: true }).count()).toBe(0)
-      expect(scaffold.ctx.agentTeams.isEnabled(agent)).toBe(false)
+      expect(scaffold.ctx.agentTeams.isEnabled(agent)).toBe(true)
       const collapsed = await captureStableAria(page, '[data-team-command]', scaffold.workspaceCwd)
       const disclosure = row.getByRole('button', { expanded: false })
       await disclosure.click()

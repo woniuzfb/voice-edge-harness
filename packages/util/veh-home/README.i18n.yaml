@@ -1,0 +1,49 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/util/veh-home/README.md
+/:
+  en: 1d5b1e55a0a12534
+  zh: bc581039da53ab13
+/deepseek-ai-dsh-veh-home:
+  en: d5a1726f00c52609
+  zh: 14b8ceb240b99271
+/deepseek-ai-dsh-veh-home/summary:
+  en: 7003f3c687502bda
+  zh: b6dbfed59cd5fbc1
+/deepseek-ai-dsh-veh-home/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-veh-home/use-this-package:
+  en: 91a7d2cf00f8b3fe
+  zh: 37e5ac512c241893
+/deepseek-ai-dsh-veh-home/understand-the-implementation:
+  en: b305979bbecb0efd
+  zh: 55d75bf9962b99dd
+/deepseek-ai-dsh-veh-home/understand-the-implementation/source-map:
+  en: 3da2d359594e1a5d
+  zh: 5dd1f46f838280a3
+/deepseek-ai-dsh-veh-home/further-exploration:
+  en: b00d7f806b84769b
+  zh: ad368c2d57dc786e
+/deepseek-ai-dsh-veh-home/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-veh-home/model-experience/host-side-path-resolution-via-getvehhome:
+  en: 18f09d0209aea6fd
+  zh: 0b2c79b4141fdeb5
+/deepseek-ai-dsh-veh-home/model-experience/host-side-path-resolution-via-getvehhome/what-the-model-sees:
+  en: 3832d3c3e46a4aef
+  zh: c1752d8ab9b495ec
+/deepseek-ai-dsh-veh-home/model-experience/host-side-path-resolution-via-getvehhome/token-effect:
+  en: 6a4a16faf6dd22e7
+  zh: 96b8ab5b0df54bbf
+/deepseek-ai-dsh-veh-home/model-experience/host-side-path-resolution-via-getvehhome/kv-cache-effect:
+  en: 07cd10d443e579ee
+  zh: 21d4c93bb87edae9
+/deepseek-ai-dsh-veh-home/known-limitations-and-deferred-work:
+  en: f785ca4f6c8a7521
+  zh: ecd063081970e860
+/deepseek-ai-dsh-veh-home/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: e88aeb617ffb74ea

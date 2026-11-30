@@ -2,33 +2,51 @@
 # section, a hash of its English and Chinese blocks outside code blocks and generated regions.
 # After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write README.md
-/deepseek-harness:
-  en: f68c4f080ce55ff2
-  zh: 88a76d7f7f0b260e
-/deepseek-harness/developer-preview:
-  en: 4ef4d8a71ac143f0
-  zh: 1bfc3149ba8e5543
-/deepseek-harness/run:
+/voiceedge-harness:
+  en: 6f317e5e8c2fd100
+  zh: 441b54bbfd8530aa
+/voiceedge-harness/developer-preview:
+  en: f2f901e0b17dd421
+  zh: c78b1eade7f7205c
+/voiceedge-harness/differences-from-upstream:
+  en: c1a2c0c950dc7fb5
+  zh: 78534a7c8c057c18
+/voiceedge-harness/the-ve-workflow:
+  en: 7e17646adb2f0829
+  zh: f781ca61606902ba
+/voiceedge-harness/the-ve-workflow/command-reference:
+  en: b05ef010d6485fe9
+  zh: ee00011a9317a8e7
+/voiceedge-harness/the-ve-workflow/end-to-end-workflow:
+  en: e87c2ed2ca051712
+  zh: 5e8400f2dc50bf1b
+/voiceedge-harness/the-ve-workflow/safety-guardrails:
+  en: 7a6542c3f330e51c
+  zh: 9ee917286ac89db6
+/voiceedge-harness/the-ve-workflow/key-artifact-paths:
+  en: 15e6092fb759b4c9
+  zh: a8842b04d751f687
+/voiceedge-harness/run:
   en: 4e0248e4c6474fc6
-  zh: eb2fb8d78c7d6bc0
-/deepseek-harness/run/run-from-npm:
-  en: e22005cd42e6cbad
-  zh: 0f536f4208df1d60
-/deepseek-harness/run/run-from-source:
-  en: 819e3f7c144d0d64
-  zh: de815f040975dba7
-/deepseek-harness/community-and-support:
-  en: 20acf6451fdc869b
-  zh: d06246dd019ecef7
-/deepseek-harness/contributing:
+  zh: 5491f0aa70750247
+/voiceedge-harness/run/run-from-source:
+  en: dd06e0b9d17c8c7b
+  zh: 11d277fcfca0c264
+/voiceedge-harness/run/run-upstream-from-npm:
+  en: d5e63b33a7c24700
+  zh: 9dbe51507dec6d4b
+/voiceedge-harness/community-and-support:
+  en: 50da27db49a4156d
+  zh: 8081062dbf2c939f
+/voiceedge-harness/contributing:
   en: cabc2d3e9f8898bd
   zh: 83b6d238bae29ce3
-/deepseek-harness/development:
-  en: 803ca2b11b497bed
-  zh: 8b4071eb0e7783ef
-/deepseek-harness/citation:
+/voiceedge-harness/development:
+  en: 15bb4f068bee6186
+  zh: 01ddcd28805e1aa1
+/voiceedge-harness/citation:
   en: 6704e9e5a8d49a91
   zh: 85c9cdd8d56f8e9d
-/deepseek-harness/license:
+/voiceedge-harness/license:
   en: 926995344fc1c72b
   zh: c92fab5abf85932f

@@ -1,52 +1,113 @@
-# DeepSeek Harness
+# VoiceEdge Harness
 
 [English](README.md) | 中文
 
-DeepSeek Harness（`dsh`）是由 [DeepSeek AI](https://deepseek.com) 开发的开源 agent harness（智能体框架）。
+VoiceEdge Harness（`veh`）是基于上游 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（`dsh`，原由 [DeepSeek AI](https://deepseek.com) 开发）的开源 fork。
 
-它构建于**一切皆插件**的架构之上，由 [Cordis](https://github.com/cordiverse/cordis) 驱动，其设计参见论文 [_A Programming Paradigm for Spatiotemporal Composability_](https://arxiv.org/abs/2608.25512)。
+它继承了**一切皆插件**的架构，由 [Cordis](https://github.com/cordiverse/cordis) 驱动，其设计参见论文 [_A Programming Paradigm for Spatiotemporal Composability_](https://arxiv.org/abs/2608.25512)。
 
-文档：[https://deepseek-harness.github.io/deepseek-harness/](https://deepseek-harness.github.io/deepseek-harness/)
+上游文档：[https://deepseek-harness.github.io/deepseek-harness/](https://deepseek-harness.github.io/deepseek-harness/)
 
 ## 开发者预览
 
-DeepSeek Harness 处于 _开发者预览_ 阶段，正在快速迭代。**未来将出现破坏兼容性的变更。**
+VoiceEdge Harness 与上游 DeepSeek Harness 均处于 _开发者预览_ 阶段，正在快速迭代。**未来将出现破坏兼容性的变更。**
 
 运行本项目前，请阅读[安全说明](SAFETY.zh.md)。
+
+## 与上游 DeepSeek Harness 的区别
+
+相对上游 DeepSeek Harness，VoiceEdge Harness 新增了 4 个工作区包以及运行时、Desktop、团队协作与 UI 增强：
+
+| 包名 | 路径 | 职责 |
+| --- | --- | --- |
+| `@deepseek-ai/dsh-veh-home` | `packages/util/veh-home/` | 解析独立的 `VEH_HOME` 路径，默认指向 `~/.veh` 且绝不回退至 `DSH_HOME`。 |
+| `@deepseek-ai/dsh-voice-edge` | [`packages/host/voice-edge/`](packages/host/voice-edge/README.zh.md) | 提供 `/api/voice-edge` HTTP 桥接（`/session/bind`、`/event`、`/tool/execute`）、出站品牌重写（`brand.ts`）与 `--import ./packages/host/voice-edge/src/register.ts` 运行时拦截器。 |
+| `@deepseek-ai/dsh-client-ui-voice-edge` | [`packages/client/ui-voice-edge/`](packages/client/ui-voice-edge/README.zh.md) | 在 Web 聊天视图中只读渲染 `voice-edge/*` 镜像会话事件。 |
+| `@deepseek-ai/dsh-command-ve` | `packages/host/command-ve/` | 提供挂载于 `packages/bundle/web-app/cordis.patch.yml` 的 `/ve` 斜杠命令与双层反向传播工程工作流插件。 |
+
+- **VEH 运行时拦截器与环境隔离**：通过 `--import ./packages/host/voice-edge/src/register.ts` 预加载，将运行时状态隔离到 `~/.veh`（`VEH_HOME`），完成首次从 `~/.dsh` 到 `~/.veh` 的迁移并执行出站品牌重写。
+- **Desktop VEH 构建插件与打包发布工具**：新增 `apps/desktop/scripts/plugins/veh-build-plugin.mjs`、Desktop 运行时拦截器（`apps/desktop/src/veh-interceptor.ts` 与 `apps/desktop-host/src/veh-interceptor.ts`）、源码打包脚本（`pnpm run pack:source`）、发布脚本（`pnpm run release` 与 `pnpm run release:delete`）及 `.github/workflows/desktop-release.yml`。
+- **Web/Desktop 智能体团队协作默认开启**：`packages/bundle/web-app/cordis.patch.yml` 覆写 `agent-team` 为 `defaultEnabled: true`（同时保留 `maxTasks: 256`），使交互式 GUI 新根会话开箱即用，而 Headless、SDK 与 ACP 仍保持显式开启（`defaultEnabled: false`）。
+- **持久化会话删除与 UI 增强**：新增 `AgentRegistry.dispose`、`WorkspaceRegistry.deleteSession` 与侧边栏删除菜单，并加入仅允许光栅图的内联 base64 图片渲染门控（拒绝 SVG）、`/ve` 命令卡片展示与产物路径直开。
+
+## /ve 命令与工作流程
+
+`@deepseek-ai/dsh-command-ve` 注册了 `/ve` 斜杠命令，用于将**包工头（Foreman）**多轮起草定稿与 **Team Lead** 工程执行及跨仓教训反传治理严格分离。
+
+### 命令一览
+
+| 命令 | 模式 | 用途 |
+| --- | --- | --- |
+| `/ve` | 只读 | 输出当前 VE 状态快照（VEH Home、仓库根目录、种子版本、活跃草稿、待处理日志、待审/延期提案）并附完整用法说明。 |
+| `/ve task [requirement]` | 包工头 | 不带 `requirement` 时进入待命接单模式先澄清需求、不提前建草稿；带 `requirement` 时在 `.memory/foreman/drafts/<draft_id>/` 下创建持久化包工头草稿，落盘不可变 `versions/v001.md` 与 `state.json`。 |
+| `/ve resume <draft_id> [note]` | 包工头 | 恢复进行中的包工头草稿会话，支持附带补充说明或附件；手工编辑当前版本时自动捕获为 `versions/v(NNN+1).md`。 |
+| `/ve revise <draft_id> <instruction_or_review_path>` | 包工头 | 按修订指令或外部审查文件路径递增生成下一不可变版本 `versions/vNNN.md` 并更新 `state.json`（修订已 `FROZEN` 草稿时会派生新草稿并归档旧导出文件）。 |
+| `/ve audit <draft_id> [--loop [--max-rounds N]]` | 审查 | 为当前草稿版本生成绑定 `current_version_sha256` 的外部 Fresh-Pair 审查 Prompt；`--loop` 开启多轮审查循环，默认 `N = 5`。 |
+| `/ve check <draft_id>` | 只读 | 严格只读、无锁、零写盘预检全部 7 项定稿门禁与 Draft Execution Guard。 |
+| `/ve freeze <draft_id>` | 定稿 | 校验全部 7 项定稿门禁，剥离 `DRAFT_ONLY` 横幅、写入 `VE_FROZEN_PROOF` 元数据块，并将冻结后的 Team Lead 任务契约导出至 `.memory/prompt/<draft_id>.md`。 |
+| `/ve review [--include-deferred]` | 治理 | 通过 Host Broker 汇总并审阅各已登记仓库中脱敏后的待审全局反传提案（可选包含已延后项）。 |
+| `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | 治理 | 通过四阶段事务日志对跨仓全局提案落盘裁决结果，并更新全局规则与统计（`deferred` 必须提供 `--next-review-at <ISO>`，其他裁决禁止携带该参数）。 |
+| `/ve status` | 只读 | 严格只读展示当前活跃草稿、已登记工作区、待审提案与全局规则元数据快照，不修改任何状态。 |
+
+**附件门控**：仅 `task`、`resume` 与 `revise` 允许携带附件；其余 7 个子命令携带附件时将立即拒绝且不触发模型调用。
+
+**只读自检工具（`ve_check_draft`）**：当 `tools` 服务已挂载时，`@deepseek-ai/dsh-command-ve` 会可选注册 `ve_check_draft`。该工具无锁、零写盘，并与 `/ve check`、`/ve freeze` 共用单一真相源 `checkDraftGates`，供包工头在每轮回复前自检草稿门禁。
+
+### 端到端工作流程
+
+1. **包工头起草与不可变版本迭代**：使用 `/ve task [requirement]` 创建草稿（或不带参数运行 `/ve task` 先进入待命接单模式澄清范围），并通过 `/ve resume` 或 `/ve revise` 多轮细化需求。每次修订均递增落盘不可变 `versions/vNNN.md` 并更新 `state.json`；包工头可只读查码并在回复前调用 `ve_check_draft` 自检，严禁修改源码或运行测试。
+2. **可选外部 Fresh-Pair 审查**：执行 `/ve audit <draft_id>` 生成单轮外部审查 Prompt，或附加 `--loop [--max-rounds N]`（默认 `N = 5`）开展多轮审查与修订；`/ve revise` 在吸收外部审查意见前会校验摘要（防 `PROMPT_HASH_MISMATCH`）。
+3. **7 项定稿门禁与冻结导出**：先用 `/ve check <draft_id>` 只读核验全部 7 项定稿门禁与 Draft Execution Guard，再执行 `/ve freeze <draft_id>` 将冻结契约导出至 `.memory/prompt/<draft_id>.md`（旧版冻结契约归档至 `.memory/prompt/archive/`）。全部 7 项门禁依次校验：（1）零未解析 `<...>` 占位符；（2）零 `open_blockers`；（3）审查记录 Schema 合法、零 `NEEDS_RECONFIRM` 且全部 P0/P1 已关闭；（4）核心章节完备（目标、非目标、白名单、Oracle、DoD）；（5）`effective_lessons_sha256` 与 `template_sha256` 有效；（6）草稿正文哈希与 `state.current_version_sha256` 一致；（7）基线新鲜度校验（`BASIS_STALE` 须由人类显式确认 `basis_override_ack`）。
+4. **Team Lead 阶段 0–6B 编排与 A/B 对比**：基于冻结后的 `.memory/prompt/<draft_id>.md` 开启 Team Lead 会话。Team Lead 依次执行阶段 0.0 Preflight（校验 `DRAFT_NOT_FROZEN`、`PROMPT_NOT_FROZEN` 与 `TEAM_MODE_REQUIRED`）、里程碑 A 设计与里程碑 B 并行 Worker 实施及 Fresh-Pair 审查、阶段 3 本地静态与测试门禁、阶段 4 在 `/tmp` 隔离沙箱内执行 `degraded-solo` A/B 对比、可选阶段 5 零继承融合复验，以及阶段 6A/6B 收口（`06_finalize.md` 与 `manifest.json`）。
+5. **跨仓全局反传治理**：运行 `/ve review [--include-deferred]` 审阅各登记仓库提交的脱敏全局教训提案，随后使用 `/ve decide` 裁决。Host Broker 通过四阶段 `decision_journal.jsonl` 事务日志幂等落盘，并按 `run_id` 幂等汇总全局 `03-lessons.stats.json`。
+
+### 核心安全约束
+
+- **人类独占宪法（`~/.veh/ve/CONSTITUTION.md`）**：永久排除在 `meta.json` 自动升级之外，固化 8 条不可削弱底线（包工头严禁启动 Team Lead；Team Lead 严禁写入 `~/.veh/ve/`；`.memory/prompt/` 仅存冻结交付物；Git 零污染；Lead 对源码与测试永久只读并执行全量白名单 Diff 终审；阶段 0.0 Team mode Preflight 不可跳过；`degraded-solo` 严格限定于 `/tmp` 沙箱且禁用派生代理与 Team 工具；融合产物 C 零继承）。
+- **Draft Execution Guard**：每份草稿顶部强制注入 `DRAFT_ONLY / NOT_FROZEN` 警示头，Team Lead 阶段 0.0 在创建任何 run 目录前均校验草稿警示头已移除且 `VE_FROZEN_PROOF` 的 SHA-256 与磁盘冻结状态一致。
+- **`.memory/` 严禁 Git 暂存与提交**：所有 `.memory/` 目录均为本地工作流产物，严禁执行 `git add` 或 `git commit`。
+- **全局提案脱敏与幂等崩溃恢复**：`pending_global_backprop.jsonl` 中的跨仓全局提案均经脱敏且单条不超过 600 字节；`/ve decide` 通过四阶段 `decision_journal.jsonl` 事务日志保障幂等崩溃恢复。
+
+### 关键产物路径
+
+| 路径 | 职责 |
+| --- | --- |
+| `~/.veh/ve/` | 全局 VE 根目录，存放人类独占的 `CONSTITUTION.md`、内置种子规则（`00-kickoff.md`–`04-compare-backprop.md`、`ARCHIVE.md`、`templates/`）、`workspace_registry.json`、`03-lessons.stats.json`、`reviewed_proposals.jsonl`、`deferred_proposals.jsonl` 与 `decision_journal.jsonl`。 |
+| `.memory/foreman/drafts/<draft_id>/` | 持久化包工头草稿目录，存放 `state.json`、不可变 `versions/vNNN.md` 以及外部审查 Prompt 与记录。 |
+| `.memory/prompt/` | 仅由 `/ve freeze <draft_id>` 导出的冻结 Team Lead 任务契约（`<draft_id>.md`），被替代的历史契约归档于 `.memory/prompt/archive/`。 |
+| `.memory/report/<run_id>/` | 单次 Team Lead 运行的证据账本（`01_milestone_a_design.md`、`02_team_pre_pass.md`、`03_team_final_pass.md`、`04_compare_team_vs_degraded.md`、`05_fusion_c_pass.md`、`06_finalize.md` 与 `manifest.json`）。 |
+| `.memory/ve/` | 仓库本地 VE 教训与等待 `/ve review`、`/ve decide` 审理的 `pending_global_backprop.jsonl` 队列。 |
+| `/tmp/` | 阶段 4 `degraded-solo` A/B 对比运行的隔离沙箱，以及可选落盘的长 `/ve task` 命令临时文件，确保真实仓库零污染。 |
 
 <a id="run"></a>
 
 ## 运行
 
-### 通过 `npm` 运行
-
-安装 `Node.js`，然后运行：
-
-```sh
-npx @deepseek-ai/dsh web
-```
-
-该命令默认会在 `http://127.0.0.1:3080` 启动 Web UI，本机启动时还会用默认浏览器打开页面。通过 SSH 启动时只打印宿主机 URL，因为本地转发地址由 SSH 客户端或编辑器持有。传入 `--no-open` 可仅运行服务器而不打开浏览器。详见 [Web UI 指南](docs/user/guide/index.zh.md)。
-
 <a id="run-from-source"></a>
 
 ### 从源码运行
 
-如需从仓库源码运行：
+从仓库源码构建并运行 VoiceEdge Harness：
 
 ```sh
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness
 pnpm install
 pnpm run build
 pnpm dsh web
 ```
 
-`pnpm run build` 会准备仓库产物。`pnpm dsh web` 会直接使用这些已构建产物，不会重新构建。
+`pnpm run build` 会准备仓库产物。`pnpm dsh web` 会直接使用这些已构建产物在 `http://127.0.0.1:3080` 启动 Web UI（不会重新构建），本机启动时自动用默认浏览器打开页面（通过 SSH 启动时只打印宿主机 URL；传入 `--no-open` 可仅运行服务器而不打开浏览器）。可使用 `pnpm run pack:source` 打包可分发的源码压缩包。详见 [Web UI 指南](docs/user/guide/index.zh.md)。
+
+### 通过 `npm` 运行上游版本
+
+如需运行上游 DeepSeek Harness 的 `npm` 包（不含 VoiceEdge Harness fork 新增功能），请安装 `Node.js` 后运行：
+
+```sh
+npx @deepseek-ai/dsh web
+```
 
 ## 社区与支持
 
-- 通过 [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions) 提交反馈或 bug 报告。
+- 通过 [GitHub Discussions](https://github.com/deepseek-ai/deepseek-harness/discussions) 提交上游反馈或 bug 报告。
 - 为你的插件仓库添加 [`dsh-plugin`](https://github.com/topics/dsh-plugin) 话题，便于被发现。
 - 欢迎加入 DeepSeek Harness 企微群！扫描下方二维码填写入群问卷，小助手会定期发送入群邀请。
 
@@ -73,7 +134,7 @@ pnpm dsh web
 
 请先阅读[开发指南](docs/development.zh.md)与[架构文档](docs/architecture.zh.md)。
 
-`pnpm run dev:web` 会在一个终端里完成构建、启动，并在源码修改时重建 client bundle；`make help` 列出 Web 与 Desktop 对应的 Make target。完整表格见开发指南的「应用命令」一节。
+`pnpm run dev:web` 会在一个终端里完成构建、启动，并在源码修改时重建 client bundle；`pnpm run dev:desktop` 以开发模式启动 Desktop 客户端；`make help` 列出 Web 与 Desktop 对应的 Make target。完整表格见开发指南的「应用命令」一节。
 
 面向 agent：请遵循 [AGENTS.md](AGENTS.md)。
 

@@ -1194,9 +1194,9 @@ describe('web e2e: plugin manager', () => {
       await teamPage.getByRole('button', { name: /^选择模型/u }).click()
       const mode = teamPage.getByRole('switch', { name: '启用智能体团队协作', exact: true })
       await mode.waitFor()
-      expect(await mode.getAttribute('aria-checked')).toBe('false')
+      expect(await mode.getAttribute('aria-checked')).toBe('true')
       await mode.click()
-      await expect.poll(() => mode.getAttribute('aria-checked')).toBe('true')
+      await expect.poll(() => mode.getAttribute('aria-checked')).toBe('false')
       expect(teamTripwire.pageErrors).toEqual([])
       expect(teamTripwire.warnings).toEqual([])
     } finally {

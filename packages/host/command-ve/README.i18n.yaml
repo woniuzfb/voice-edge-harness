@@ -1,0 +1,70 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/host/command-ve/README.md
+/:
+  en: 138a558c8398446f
+  zh: afe2eaa883a5fa13
+/deepseek-ai-dsh-command-ve:
+  en: ef08e3be4644225c
+  zh: 63b46ba2b5d454dc
+/deepseek-ai-dsh-command-ve/summary:
+  en: 5b3cd7dd8459d367
+  zh: 0135e684aac60ca7
+/deepseek-ai-dsh-command-ve/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 09388d293f9be9cb
+/deepseek-ai-dsh-command-ve/use-this-package:
+  en: c45602f68dd27932
+  zh: f65ca0b02aca2805
+/deepseek-ai-dsh-command-ve/use-this-package/command-reference:
+  en: e160b85e61f213cb
+  zh: 85dcedbbe9c449d3
+/deepseek-ai-dsh-command-ve/use-this-package/attachment-validation:
+  en: ec2d18f4729a3f47
+  zh: 95808c5e42f371bf
+/deepseek-ai-dsh-command-ve/use-this-package/optional-ve-check-draft-tool:
+  en: 6ca6fdb9ca9334d6
+  zh: 6c617bce53fe5d86
+/deepseek-ai-dsh-command-ve/understand-the-implementation:
+  en: 42b15ac6321706aa
+  zh: 4ed0861911abaf5d
+/deepseek-ai-dsh-command-ve/understand-the-implementation/source-map:
+  en: 6a4c30e218e806e4
+  zh: 875adc49c95be62a
+/deepseek-ai-dsh-command-ve/further-exploration:
+  en: eca0946fcf71f249
+  zh: 84b79a7e1d11d175
+/deepseek-ai-dsh-command-ve/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise:
+  en: 94086d4a1946af84
+  zh: 3da065a2d82cc50e
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/what-the-model-sees:
+  en: a261ef13b36625c7
+  zh: 71ed78abc8e5e908
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/token-effect:
+  en: d520547598674de9
+  zh: 02ebda5696965d7e
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/kv-cache-effect:
+  en: 463326297c06b83b
+  zh: 2e869187f95b68d6
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool:
+  en: 394819ce604d881b
+  zh: 1f52c2ba67e61571
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool/what-the-model-sees:
+  en: f38dff83ac48f782
+  zh: 5df00615148e4711
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool/token-effect:
+  en: 42d89acadfeaf1e3
+  zh: 2b5c3441f39961fb
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool/kv-cache-effect:
+  en: 5b03abf6d3c380cf
+  zh: 545af2b652d9480e
+/deepseek-ai-dsh-command-ve/known-limitations-and-deferred-work:
+  en: c0ea6b4ed3058719
+  zh: 37aae7c1e1344d70
+/deepseek-ai-dsh-command-ve/known-limitations-and-deferred-work/dev-note:
+  en: e67f633dc6fe7773
+  zh: e88aeb617ffb74ea
