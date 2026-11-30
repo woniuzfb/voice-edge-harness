@@ -900,3 +900,152 @@ describe('Task-board persistence', () => {
   })
 
 })
+
+describe('TeamService.applyDefaultEnabled', () => {
+  async function createPersistedRoots(ctx: Context, ids: SessionId[]): Promise<void> {
+    for (const id of ids) {
+      const handle = await ctx.agents.create({
+        sessionId: id,
+        agentOptions: { provider: 'mock', model: 'mock' },
+      })
+      await ctx.sessions.flush(handle.agent.session)
+      await handle.dispose()
+    }
+  }
+
+  it('enables and flushes an unrecorded root during pre-publication setup and on a live Agent, and is idempotent', async () => {
+    const { ctx, teamFiber } = await setup([], { defaultEnabled: false }, false)
+    const prePubId = SessionId('apply-default-pre-pub')
+    const liveId = SessionId('apply-default-live')
+    await createPersistedRoots(ctx, [prePubId, liveId])
+    await teamFiber.dispose()
+    await ctx.plugin(TeamService, { defaultEnabled: true })
+
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+    const prePub = await ctx.agents.resume({
+      resumeSessionId: prePubId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      setup: async (_agentCtx, agent) => {
+        expect(ctx.agents.get(agent.id)).toBeUndefined()
+        await ctx.agentTeams.applyDefaultEnabled(agent)
+      },
+    })
+    expect(durable(prePub.agent).enabled).toBe(true)
+    expect(ctx.agentTeams.isEnabled(prePub.agent)).toBe(true)
+    expect(prePub.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toHaveLength(1)
+    expect(flushSpy).toHaveBeenCalledWith(prePub.agent.session)
+
+    flushSpy.mockClear()
+    await ctx.agentTeams.applyDefaultEnabled(prePub.agent)
+    expect(prePub.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toHaveLength(1)
+    expect(flushSpy).not.toHaveBeenCalled()
+    await prePub.dispose()
+
+    const live = await ctx.agents.resume({
+      resumeSessionId: liveId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    expect(durable(live.agent).enabled).toBeUndefined()
+    expect(ctx.agentTeams.isEnabled(live.agent)).toBe(false)
+
+    flushSpy.mockClear()
+    await ctx.agentTeams.applyDefaultEnabled(live.agent)
+    expect(durable(live.agent).enabled).toBe(true)
+    expect(ctx.agentTeams.isEnabled(live.agent)).toBe(true)
+    expect(live.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toHaveLength(1)
+    expect(flushSpy).toHaveBeenCalledWith(live.agent.session)
+
+    flushSpy.mockClear()
+    await ctx.agentTeams.applyDefaultEnabled(live.agent)
+    expect(live.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toHaveLength(1)
+    expect(flushSpy).not.toHaveBeenCalled()
+    await live.dispose()
+  })
+
+  it('preserves an explicit disabled selection without appending or flushing', async () => {
+    const { ctx, lead } = await setup([], { defaultEnabled: true }, false)
+    await ctx.agentTeams.setEnabled(lead, false)
+    const before = lead.session.ownEvents().filter(event => event.type === 'team/mode').length
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+
+    await ctx.agentTeams.applyDefaultEnabled(lead)
+    expect(durable(lead).enabled).toBe(false)
+    expect(ctx.agentTeams.isEnabled(lead)).toBe(false)
+    expect(lead.session.ownEvents().filter(event => event.type === 'team/mode')).toHaveLength(before)
+    expect(flushSpy).not.toHaveBeenCalled()
+  })
+
+  it('is a no-op when defaultEnabled is false', async () => {
+    const { ctx, lead } = await setup([], { defaultEnabled: false }, false)
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+
+    await ctx.agentTeams.applyDefaultEnabled(lead)
+    expect(durable(lead).enabled).toBeUndefined()
+    expect(ctx.agentTeams.isEnabled(lead)).toBe(false)
+    expect(lead.session.ownEvents().filter(event => event.type === 'team/mode')).toEqual([])
+    expect(flushSpy).not.toHaveBeenCalled()
+  })
+
+  it('is a no-op for subagent origin and live non-root descendants', async () => {
+    const { ctx, lead, teamFiber } = await setup([], { defaultEnabled: false }, false)
+    const liveChildId = SessionId('apply-default-live-child')
+    await createPersistedRoots(ctx, [liveChildId])
+    await teamFiber.dispose()
+    await ctx.plugin(TeamService, { defaultEnabled: true })
+
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+    const subagentHandle = await ctx.agents.create({
+      sessionId: SessionId('apply-default-subagent'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { origin: 'subagent', parentSession: lead.id },
+      setup: async (_agentCtx, agent) => {
+        bindSubagentActivation(ctx, agent, lead)
+        await ctx.agentTeams.applyDefaultEnabled(agent)
+      },
+    })
+    await ctx.agentTeams.applyDefaultEnabled(subagentHandle.agent)
+    expect(subagentHandle.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toEqual([])
+    expect(flushSpy).not.toHaveBeenCalled()
+    await subagentHandle.dispose()
+
+    const liveChildHandle = await ctx.agents.resume({
+      resumeSessionId: liveChildId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      setup: (_agentCtx, agent) => {
+        bindSubagentActivation(ctx, agent, lead)
+      },
+    })
+    flushSpy.mockClear()
+    await ctx.agentTeams.applyDefaultEnabled(liveChildHandle.agent)
+    expect(liveChildHandle.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toEqual([])
+    expect(flushSpy).not.toHaveBeenCalled()
+    await liveChildHandle.dispose()
+  })
+
+  it('aborts before appending when the signal is already aborted and propagates flush errors', async () => {
+    const { ctx, teamFiber } = await setup([], { defaultEnabled: false }, false)
+    const id = SessionId('apply-default-signal')
+    await createPersistedRoots(ctx, [id])
+    await teamFiber.dispose()
+    await ctx.plugin(TeamService, { defaultEnabled: true })
+
+    const resumed = await ctx.agents.resume({
+      resumeSessionId: id,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+    const controller = new AbortController()
+    controller.abort(new Error('cancelled default'))
+    await expect(ctx.agentTeams.applyDefaultEnabled(resumed.agent, controller.signal))
+      .rejects.toThrow('cancelled default')
+    expect(durable(resumed.agent).enabled).toBeUndefined()
+    expect(resumed.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toEqual([])
+    expect(flushSpy).not.toHaveBeenCalled()
+
+    const failure = new Error('default flush failed')
+    flushSpy.mockRejectedValueOnce(failure)
+    await expect(ctx.agentTeams.applyDefaultEnabled(resumed.agent)).rejects.toBe(failure)
+    await resumed.dispose()
+  })
+})

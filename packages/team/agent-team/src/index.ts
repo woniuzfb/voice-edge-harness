@@ -118,6 +118,23 @@ export class TeamService extends TypertRemoteService {
   }
 
   /**
+   * Apply the configured default Team mode to a root Session that has not recorded a Team selection.
+   * Safe both before Agent publication (during resume setup, after Session announcement) and on live Agents.
+   * @param agent - root Agent whose Session may receive the configured default.
+   * @param signal - optional cancellation checked before appending `team/mode`.
+   * @returns fulfillment after the appended selection flushes, or immediately when no change applies.
+   */
+  async applyDefaultEnabled(agent: Agent, signal?: AbortSignal): Promise<void> {
+    if (!this.defaultEnabled) return
+    if (agent.session.header.origin === 'subagent') return
+    if (this.ctx.agents.get(agent.id) === agent && this.ctx.subagents.rootOf(agent) !== agent) return
+    if (this.projection.stateOf(agent.session).enabled !== undefined) return
+    signal?.throwIfAborted()
+    agent.session.append('team/mode', { enabled: true })
+    await this.ctx.sessions.flush(agent.session)
+  }
+
+  /**
    * Create one unowned pending task in the Team Lead log.
    * @param caller - exact live Team member creating the task.
    * @param request - task text, blockers, and advisory write scopes.

@@ -44,6 +44,15 @@ const CONVERSATION_START_EVENTS: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * Test whether a committed Session event type marks the start of a conversation.
+ * @param type - Session event type.
+ * @returns whether the event clears a Session's blank state.
+ */
+export function isConversationStartEvent(type: string): boolean {
+  return CONVERSATION_START_EVENTS.has(type)
+}
+
+/**
  * Advance the Session-list metadata projection by one committed event.
  * @param state - metadata before the event.
  * @param event - next committed Session event.
@@ -53,7 +62,7 @@ export function applySessionListMetadata(
   state: SessionListMetadata,
   event: SessionEvent,
 ): SessionListMetadata {
-  const blank = state.blank && !CONVERSATION_START_EVENTS.has(event.type)
+  const blank = state.blank && !isConversationStartEvent(event.type)
   const lastPromptAt = event.type === 'user/message' && event.data.source.kind === 'user'
     ? event.time
     : state.lastPromptAt

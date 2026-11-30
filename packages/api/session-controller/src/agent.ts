@@ -7,11 +7,13 @@ import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type {} from '@deepseek-ai/dsh-agent-team'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+import { isConversationStartEvent } from './list.ts'
 
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
@@ -358,7 +360,7 @@ export class ApiSessionAgentController {
       if (observed.header.cwd !== request.cwd) {
         throw new ApiSessionCwdConflict(sessionId, request.cwd, observed.header.cwd)
       }
-      reusable = request.reusable(sessionId) && !observed.events.some(event => event.type === 'turn/start')
+      reusable = request.reusable(sessionId) && !observed.events.some(event => isConversationStartEvent(event.type))
     }
     const composition = await this.composeAgent(request.agentPreset)
     if (!reusable) return this.createMinted(request.cwd, composition)
@@ -390,13 +392,18 @@ export class ApiSessionAgentController {
     const current = this.presetForSession(live.session)
     const presets = this.ctx.get('agentPresets')
     const target = composition.agentPreset
-    if (presets === undefined || target === undefined || target === current) return live
-    try {
-      await presets.select(live, target)
-    } catch (error: unknown) {
-      if (remoteErrorOf(error)?.code !== 'agent-preset/locked') throw error
+    if (presets !== undefined && target !== undefined && target !== current) {
+      try {
+        await presets.select(live, target)
+      } catch (error: unknown) {
+        if (remoteErrorOf(error)?.code !== 'agent-preset/locked') throw error
+        return undefined
+      }
+    }
+    if (this.ctx.agents.get(live.id) !== live || !request.reusable(live.id) || !this.isBlank(live.session)) {
       return undefined
     }
+    await this.ctx.get('agentTeams')?.applyDefaultEnabled(live)
     return live
   }
 
@@ -409,14 +416,19 @@ export class ApiSessionAgentController {
       if (target !== undefined && this.presetForSession(agent.session) !== target) {
         agent.session.append('agent-preset/selected', { agentPreset: target })
       }
+      await this.ctx.get('agentTeams')?.applyDefaultEnabled(agent)
       return commit
     }
   }
 
-  /** Whether no turn has started, by the predicate the preset registry's `select` enforces. */
+  /** Whether no turn or conversation-start event has been recorded for the Session. */
   private isBlank(session: Session): boolean {
     const boundary = this.ctx.agents.turnBoundaryOf(session)
-    return boundary.openTurnStartSeq === null && boundary.lastTurn === 0
+    if (boundary.openTurnStartSeq !== null || boundary.lastTurn !== 0) return false
+    const metadata = this.ctx.get('sessionProjections')
+      ?.snapshot(session, ['sessionListMetadata'])
+      .values.sessionListMetadata
+    return metadata?.blank !== false
   }
 
   /** Without a roster, reuse cannot apply a named preset. */

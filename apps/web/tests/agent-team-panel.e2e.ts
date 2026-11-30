@@ -1,17 +1,20 @@
 // Keyless assembled-browser coverage for per-Session agent teamwork
 // over the real Host projection frame flow.
+import { mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import type { Browser, Page } from 'playwright'
 import { chromium } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, onTestFinished, vi } from 'vitest'
 import type {} from '@deepseek-ai/dsh-agent-team'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import {
+  SESSION_FORMAT_VERSION, SessionId, SessionSeq, type SessionEvent, type SessionHeader,
+} from '@deepseek-ai/dsh-session'
 import { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import {
   acknowledgeReloadConnectionLoss, assertFixtureInventory, captureStableAria, compareOrRefreshGolden,
-  launchWebScaffold, watchConsole, webSnapshotMode, type WebScaffold,
+  launchWebScaffold, readPersistedEvents, watchConsole, webSnapshotMode, type WebScaffold,
 } from './scaffold.ts'
 import { assertWarningDialogLayout, connectFreshWorkspace, connectFreshWorkspaceZh, newEnglishPage, saveFailureShot, writeComposerDraft } from './support.ts'
 
@@ -1024,4 +1027,242 @@ it('uses the Chinese collaboration name in the switch and disable confirmation',
   } finally {
     try { await browser?.close() } finally { await scaffold.close() }
   }
+})
+
+describe('Agent Teams defaultEnabled on blank session reuse', () => {
+  let browser: Browser
+
+  beforeAll(async () => {
+    browser = await chromium.launch()
+  }, 60_000)
+
+  afterAll(async () => {
+    await browser?.close()
+  })
+
+  async function persistRootSession(
+    scaffold: WebScaffold,
+    id: SessionId,
+    cwd: string,
+    events: readonly SessionEvent[] = [],
+  ): Promise<void> {
+    const createdAt = Date.now() - 60_000
+    const header: SessionHeader = {
+      version: SESSION_FORMAT_VERSION,
+      id,
+      createdAt,
+      cwd,
+      isSeeded: false,
+      delegationDepth: 0,
+    }
+    const handle = await scaffold.ctx.sessionPersistence.create(header)
+    try {
+      if (events.length > 0) await handle.append(events)
+      await handle.flush()
+    } finally {
+      await handle.close()
+    }
+    if (!events.some(event => event.type === 'turn/start')) {
+      const prepared = scaffold.ctx.sessions.prepare(id, { meta: header })
+      await scaffold.ctx.sessionProjectionCache.write(prepared)
+    }
+  }
+
+  async function waitForTeamToggle(page: Page, expected: 'true' | 'false'): Promise<void> {
+    await page.getByRole('button', { name: /^Select model/u }).click()
+    const toggle = page.getByRole('switch', { name: 'Enable agent teamwork', exact: true })
+    await toggle.waitFor({ state: 'visible', timeout: 10_000 })
+    await expect.poll(() => toggle.getAttribute('aria-checked')).toBe(expected)
+    await page.keyboard.press('Escape')
+    await toggle.waitFor({ state: 'hidden', timeout: 10_000 })
+  }
+
+  async function teamModeEvents(scaffold: WebScaffold, id: SessionId): Promise<readonly SessionEvent[]> {
+    const events = await readPersistedEvents(scaffold, id)
+    return events.filter(event => event.type === 'team/mode')
+  }
+
+  async function withIsolatedReusePage(
+    shotName: string,
+    run: (scaffold: WebScaffold, page: Page, tripwire: ReturnType<typeof watchConsole>) => Promise<void>,
+  ): Promise<void> {
+    const scaffold = await launchWebScaffold()
+    const page = await newEnglishPage(browser)
+    const tripwire = watchConsole(page)
+    try {
+      await run(scaffold, page, tripwire)
+      expect(tripwire.pageErrors).toEqual([])
+      expect(tripwire.warnings).toEqual([])
+    } catch (error) {
+      await saveFailureShot(page, shotName)
+      throw error
+    } finally {
+      await page.close()
+      await scaffold.close()
+    }
+  }
+
+  it('enables Agent Teams once when reusing a cold blank root session and stays idempotent', async () => {
+    await withIsolatedReusePage('web-e2e-team-reuse-cold', async (scaffold, page) => {
+      const blankId = SessionId('cold-blank-team-reuse')
+      const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, 'Cold Reuse Workspace')
+      await persistRootSession(scaffold, blankId, scaffold.workspaceCwd)
+      await workspace.attachSession(blankId)
+      expect(scaffold.ctx.agents.get(blankId)).toBeUndefined()
+      expect(scaffold.ctx.sessions.get(blankId)).toBeUndefined()
+
+      const initialCreation = page.waitForResponse('**/api/session/create')
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const initialResponse = await initialCreation
+      expect(await initialResponse.json()).toMatchObject({ result: { ok: true, value: { sessionId: blankId } } })
+      await page.locator('[data-composer-input][contenteditable="true"]').waitFor({ timeout: 15_000 })
+
+      await waitForTeamToggle(page, 'true')
+      const agent = scaffold.ctx.agents.get(blankId)
+      expect(agent).toBeDefined()
+      expect(scaffold.ctx.agentTeams.isEnabled(agent!)).toBe(true)
+      expect(workspace.sessionIds).toEqual([blankId])
+      const firstPersisted = await teamModeEvents(scaffold, blankId)
+      expect(firstPersisted).toHaveLength(1)
+      expect(firstPersisted[0]?.data).toEqual({ enabled: true })
+
+      const repeatCreation = page.waitForResponse('**/api/session/create')
+      await page.getByRole('button', { name: 'New session', exact: true }).last().click()
+      const repeatResponse = await repeatCreation
+      expect(await repeatResponse.json()).toMatchObject({ result: { ok: true, value: { sessionId: blankId } } })
+      await waitForTeamToggle(page, 'true')
+      expect(scaffold.ctx.agentTeams.isEnabled(agent!)).toBe(true)
+      const afterRepeat = await teamModeEvents(scaffold, blankId)
+      expect(afterRepeat).toHaveLength(1)
+      expect(afterRepeat[0]?.data).toEqual({ enabled: true })
+    })
+  }, 60_000)
+
+  it('enables Agent Teams live without reload when reusing an already-live blank root session', async () => {
+    await withIsolatedReusePage('web-e2e-team-reuse-hot', async (scaffold, page) => {
+      const wsA = join(scaffold.workspaceCwd, 'ws-alpha')
+      const wsB = join(scaffold.workspaceCwd, 'ws-beta')
+      await mkdir(wsA, { recursive: true })
+      await mkdir(wsB, { recursive: true })
+      await scaffold.ctx.workspaceRegistry.create(wsA, 'Alpha Workspace')
+
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      await page.locator('[data-composer-input][contenteditable="true"]').waitFor({ timeout: 15_000 })
+
+      const blankBId = SessionId('hot-blank-team-reuse')
+      const workspaceB = await scaffold.ctx.workspaceRegistry.create(wsB, 'Beta Workspace')
+      await persistRootSession(scaffold, blankBId, wsB)
+      await workspaceB.attachSession(blankBId)
+      const resumed = await scaffold.ctx.agents.resume({ resumeSessionId: blankBId })
+      expect(scaffold.ctx.agents.get(blankBId)).toBe(resumed.agent)
+      expect(scaffold.ctx.agentTeams.isEnabled(resumed.agent)).toBe(false)
+
+      const betaRow = page.locator('[role="treeitem"][aria-expanded]')
+        .filter({ has: page.getByText('Beta Workspace', { exact: true }) })
+      await betaRow.waitFor({ state: 'visible', timeout: 15_000 })
+      await betaRow.hover()
+      const reuseCreation = page.waitForResponse('**/api/session/create')
+      await page.getByRole('button', { name: 'New session in Beta Workspace', exact: true }).click()
+      const reuseResponse = await reuseCreation
+      expect(await reuseResponse.json()).toMatchObject({ result: { ok: true, value: { sessionId: blankBId } } })
+      await page.locator('[data-composer-input][contenteditable="true"]').waitFor({ timeout: 15_000 })
+
+      await waitForTeamToggle(page, 'true')
+      expect(scaffold.ctx.agentTeams.isEnabled(resumed.agent)).toBe(true)
+      const persisted = await teamModeEvents(scaffold, blankBId)
+      expect(persisted).toHaveLength(1)
+      expect(persisted[0]?.data).toEqual({ enabled: true })
+    })
+  }, 60_000)
+
+  it('preserves explicit disabled selection across both cold and hot blank session reuse', async () => {
+    await withIsolatedReusePage('web-e2e-team-reuse-explicit-off', async (scaffold, page) => {
+      const blankId = SessionId('explicit-off-blank-reuse')
+      const createdAt = Date.now() - 60_000
+      const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, 'Explicit Off Workspace')
+      await persistRootSession(scaffold, blankId, scaffold.workspaceCwd, [
+        { type: 'team/mode', seq: SessionSeq(0), time: createdAt, data: { enabled: false } },
+      ])
+      await workspace.attachSession(blankId)
+      expect(scaffold.ctx.agents.get(blankId)).toBeUndefined()
+
+      const coldCreation = page.waitForResponse('**/api/session/create')
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      const coldResponse = await coldCreation
+      expect(await coldResponse.json()).toMatchObject({ result: { ok: true, value: { sessionId: blankId } } })
+      await page.locator('[data-composer-input][contenteditable="true"]').waitFor({ timeout: 15_000 })
+
+      await waitForTeamToggle(page, 'false')
+      const agent = scaffold.ctx.agents.get(blankId)
+      expect(agent).toBeDefined()
+      expect(scaffold.ctx.agentTeams.isEnabled(agent!)).toBe(false)
+      const afterCold = await teamModeEvents(scaffold, blankId)
+      expect(afterCold).toHaveLength(1)
+      expect(afterCold[0]?.data).toEqual({ enabled: false })
+
+      const hotCreation = page.waitForResponse('**/api/session/create')
+      await page.getByRole('button', { name: 'New session', exact: true }).last().click()
+      const hotResponse = await hotCreation
+      expect(await hotResponse.json()).toMatchObject({ result: { ok: true, value: { sessionId: blankId } } })
+      await waitForTeamToggle(page, 'false')
+      expect(scaffold.ctx.agentTeams.isEnabled(agent!)).toBe(false)
+      const afterHot = await teamModeEvents(scaffold, blankId)
+      expect(afterHot).toHaveLength(1)
+      expect(afterHot[0]?.data).toEqual({ enabled: false })
+    })
+  }, 60_000)
+
+  it('keeps historical non-blank sessions untouched without writing team/mode', async () => {
+    await withIsolatedReusePage('web-e2e-team-reuse-historical', async (scaffold, page) => {
+      const historyId = SessionId('historical-no-team-mode')
+      const createdAt = Date.now() - 60_000
+      const workspace = await scaffold.ctx.workspaceRegistry.create(scaffold.workspaceCwd, 'History Workspace')
+      await persistRootSession(scaffold, historyId, scaffold.workspaceCwd, [
+        { type: 'turn/start', seq: SessionSeq(0), time: createdAt, data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: SessionSeq(1),
+          time: createdAt + 1,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'Historical question without team mode.' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+        { type: 'step/start', seq: SessionSeq(2), time: createdAt + 2, data: { turn: 1, step: 1 } },
+        {
+          type: 'assistant/message',
+          seq: SessionSeq(3),
+          time: createdAt + 3,
+          data: {
+            stream: [],
+            turn: 1,
+            step: 1,
+            message: createMessage({
+              role: 'assistant',
+              content: [{ type: 'text', text: 'Historical reply.' }],
+              source: { kind: 'model', provider: 'fixture', model: 'fixture' },
+            }),
+          },
+          surfaceOp: 'append',
+        },
+        { type: 'step/end', seq: SessionSeq(4), time: createdAt + 4, data: { turn: 1, step: 1 } },
+        { type: 'turn/end', seq: SessionSeq(5), time: createdAt + 5, data: { turn: 1, reason: { kind: 'completed' } } },
+      ])
+      await workspace.attachSession(historyId)
+
+      await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+      await page.locator('[data-composer-input][contenteditable="true"]').waitFor({ timeout: 15_000 })
+      const historyRow = page.locator('[role="treeitem"][aria-selected="false"]').last()
+      await historyRow.waitFor({ state: 'visible', timeout: 15_000 })
+      await historyRow.click()
+      await page.getByText('Historical reply.', { exact: true }).waitFor({ timeout: 15_000 })
+
+      await waitForTeamToggle(page, 'false')
+      const historyAgent = scaffold.ctx.agents.get(historyId)
+      expect(historyAgent).toBeDefined()
+      expect(scaffold.ctx.agentTeams.isEnabled(historyAgent!)).toBe(false)
+      expect(await teamModeEvents(scaffold, historyId)).toEqual([])
+    })
+  }, 60_000)
 })
