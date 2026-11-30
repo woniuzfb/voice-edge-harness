@@ -25,6 +25,7 @@ import {
   stripDraftHeaderLines,
   stripFrozenProof,
   syncManualEdit,
+  unwrapDraftContractFence,
   validateExternalReviewRecord,
 } from '../src/drafts.ts'
 import { sha256Hex } from '../src/path-safety.ts'
@@ -2005,5 +2006,284 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     const safeExplanatoryDraft = `> 说明：严禁直接复制使用此草稿。\n\n\`\`\`markdown\n> 可直接复制使用的 Prompt\n\`\`\`\n\n${CLEAN_PROMPT}`
     const safeGate = evaluateFreezeGates(baseCleanState(safeExplanatoryDraft), safeExplanatoryDraft, [], {})
     expect(safeGate.ok).toBe(true)
+  })
+})
+
+describe('unwrapDraftContractFence & single-layer frozen export (BUG_REPRO, PRESERVATION, FORMAT_ROUNDTRIP_SENTINEL)', () => {
+  it('BUG_REPRO: unwraps legacy template markdown shell in freezeDraft with single outer fence, immutable vNNN.md, split summary, and dual-hash closure', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const legacyTemplateDraft = [
+      '# voiceedge-harness 测试环境隔离修复 Prompt（同构模板草稿）',
+      '',
+      '> **核心原则**：安全底线受宪法硬守门。',
+      '> **写入边界**：仅允许修改白名单路径。',
+      '> **规范基准**：`~/.veh/ve/CONSTITUTION.md`。',
+      '',
+      '---',
+      '',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '```markdown',
+      '你现在担任本次任务的 **Team Lead**。',
+      '',
+      '### 1.1 目标（Goals）',
+      '- 查明根因并完成修复。',
+      '',
+      '### 1.2 非目标（Non-Goals）',
+      '- 不触碰全局 `~/.veh/ve/`。',
+      '',
+      '### 1.3 写入白名单（Write Whitelist）',
+      '- `packages/host/command-ve/src/drafts.ts`',
+      '',
+      '### 1.4 Oracle',
+      '- 冻结导出仅保留单层外层围栏。',
+      '',
+      '### 1.5 DoD',
+      '- per-file 100% 覆盖率且 typecheck 全绿。',
+      '```',
+      '',
+      '---',
+      '',
+      '## 二、本版 Prompt 设计要点摘要',
+      '',
+      '1. 移除导出中冗余的内层 `markdown` 壳。',
+      '2. 保持 `versions/vNNN.md` 不可变与双向哈希闭环。',
+      '',
+    ].join('\n')
+
+    const created = await createDraft(repo, 'single fence freeze repro', {
+      initialContent: legacyTemplateDraft,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      now: new Date('2026-11-30T06:00:00Z'),
+      env,
+    })
+    const draftDir = getDraftDir(repo, created.draft_id)
+    const v1BeforeFreeze = await readFile(join(draftDir, 'versions/v001.md'), 'utf8')
+    expect(v1BeforeFreeze).toContain('## 一、Team Lead 执行任务契约\n\n```markdown\n')
+
+    const frozen = await freezeDraft(repo, created.draft_id, {
+      now: new Date('2026-11-30T06:05:00Z'),
+      env,
+    })
+    expect(frozen.ok).toBe(true)
+    if (!frozen.ok) return
+
+    // versions/v001.md remains byte-for-byte immutable on disk
+    expect(await readFile(join(draftDir, 'versions/v001.md'), 'utf8')).toBe(v1BeforeFreeze)
+
+    const exported = await readFile(join(repo, frozen.exportPath), 'utf8')
+    // Single outer 4-backtick markdown fence and zero redundant inner markdown shell
+    expect(exported.startsWith('> 可直接复制使用的 Prompt\n\n````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
+    expect(exported).toContain('## 一、Team Lead 执行任务契约\n\n你现在担任本次任务的 **Team Lead**。')
+    expect(exported).not.toContain('## 一、Team Lead 执行任务契约\n\n```markdown')
+    expect(exported.match(/^`{3,}markdown$/gmu)).toEqual(['````markdown'])
+    // Bottom summary split cleanly outside closing fence
+    expect(exported.endsWith('\n````\n\n> 本版 Prompt 设计要点摘要\n\n1. 移除导出中冗余的内层 `markdown` 壳。\n2. 保持 `versions/vNNN.md` 不可变与双向哈希闭环。\n')).toBe(true)
+
+    // Full export and standalone inner-fenced copy both satisfy stripFrozenProof SHA-256 === FROZEN_PROOF & state.json
+    const proofHashMatch = /^> - `final_prompt_sha256`: `([a-f0-9]{64})`$/mu.exec(exported)
+    expect(proofHashMatch).not.toBeNull()
+    const proofSha = proofHashMatch![1]!
+    expect(proofSha).toBe(frozen.state.final_prompt_sha256)
+    expect(sha256Hex(exported)).toBe(frozen.state.frozen_export_sha256)
+
+    const strippedFull = stripFrozenProof(exported)
+    expect(strippedFull).not.toContain('```markdown')
+    expect(strippedFull).toContain('# voiceedge-harness 测试环境隔离修复 Prompt（同构模板草稿）')
+    expect(strippedFull).toContain('## 一、Team Lead 执行任务契约')
+    expect(sha256Hex(strippedFull)).toBe(proofSha)
+
+    const innerCopy = exported
+      .replace(/^> 可直接复制使用的 Prompt\n\n`{4}markdown\n/u, '')
+      .replace(/\n`{4}\n\n> 本版 Prompt 设计要点摘要[\s\S]*$/u, '')
+    expect(innerCopy.startsWith('<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
+    expect(stripFrozenProof(innerCopy)).toBe(strippedFull)
+    expect(sha256Hex(stripFrozenProof(innerCopy))).toBe(proofSha)
+  })
+
+  it('PRESERVATION & FORMAT_ROUNDTRIP_SENTINEL: covers every branch of unwrapDraftContractFence, idempotency, nested code fences, CRLF/LF, and historical double-fenced export compatibility', () => {
+    // 1. 0 anchor headings -> unchanged
+    const noAnchor = '# Title\n\n## 目标\n- Keep\n'
+    expect(unwrapDraftContractFence(noAnchor)).toBe(noAnchor)
+
+    // 2. Fake anchor heading inside a code fence -> unchanged
+    const fencedAnchor = [
+      '# Title',
+      '```markdown',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '```markdown',
+      'inner',
+      '```',
+      '```',
+      '',
+    ].join('\n')
+    expect(unwrapDraftContractFence(fencedAnchor)).toBe(fencedAnchor)
+
+    // 3. >= 2 top-level anchor headings -> unchanged
+    const duplicateAnchors = [
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '```markdown',
+      'first',
+      '```',
+      '',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '```markdown',
+      'second',
+      '```',
+      '',
+    ].join('\n')
+    expect(unwrapDraftContractFence(duplicateAnchors)).toBe(duplicateAnchors)
+
+    // 4. Anchor followed only by blank lines to EOF / anchor at EOF -> unchanged
+    const anchorOnlyEof = '## 一、Team Lead 执行任务契约'
+    expect(unwrapDraftContractFence(anchorOnlyEof)).toBe(anchorOnlyEof)
+    const anchorBlanksEof = '## 一、Team Lead 执行任务契约\n   \n\t\n'
+    expect(unwrapDraftContractFence(anchorBlanksEof)).toBe(anchorBlanksEof)
+
+    // 5. Anchor followed by plain prose / heading -> unchanged
+    const anchorPlainBody = '## 一、Team Lead 执行任务契约\n\n你现在担任 Team Lead。\n'
+    expect(unwrapDraftContractFence(anchorPlainBody)).toBe(anchorPlainBody)
+
+    // 6. Anchor followed by non-markdown/md fence (json, bash, bare) -> unchanged
+    for (const lang of ['json', 'bash', '']) {
+      const nonMd = `## 一、Team Lead 执行任务契约\n\n\`\`\`${lang}\ncontent\n\`\`\`\n`
+      expect(unwrapDraftContractFence(nonMd)).toBe(nonMd)
+    }
+
+    // 7. `md` and mixed-case `Markdown` -> unwrapped cleanly + idempotent
+    const mdTag = '# Header\n\n## 一、Team Lead 执行任务契约\n\n```md\nBody A\n```\n'
+    const mdUnwrapped = unwrapDraftContractFence(mdTag)
+    expect(mdUnwrapped).toBe('# Header\n\n## 一、Team Lead 执行任务契约\n\nBody A\n')
+    expect(unwrapDraftContractFence(mdUnwrapped)).toBe(mdUnwrapped)
+
+    const mixedCaseTag = '## 一、Team Lead 执行任务契约\n\n```Markdown\nBody B\n```\n'
+    expect(unwrapDraftContractFence(mixedCaseTag)).toBe('## 一、Team Lead 执行任务契约\n\nBody B\n')
+
+    // 8. 4-backtick shell containing nested 3-backtick bash/ts blocks -> nested blocks preserved 100%
+    const nestedFourTick = [
+      '# Top',
+      '---',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '````markdown',
+      '执行命令：',
+      '```bash',
+      'pnpm test',
+      '```',
+      '示例类型：',
+      '```ts',
+      'export const ok = true',
+      '```',
+      '````',
+      '',
+    ].join('\n')
+    const nestedExpected = [
+      '# Top',
+      '---',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '执行命令：',
+      '```bash',
+      'pnpm test',
+      '```',
+      '示例类型：',
+      '```ts',
+      'export const ok = true',
+      '```',
+      '',
+    ].join('\n')
+    expect(unwrapDraftContractFence(nestedFourTick)).toBe(nestedExpected)
+    expect(unwrapDraftContractFence(nestedExpected)).toBe(nestedExpected)
+
+    // 9. Unclosed fence -> unchanged
+    const unclosed = '## 一、Team Lead 执行任务契约\n\n```markdown\nBody without close\n'
+    expect(unwrapDraftContractFence(unclosed)).toBe(unclosed)
+
+    // 10. Non-blank trailing content after closing fence (subsequent section or second code block) -> unchanged
+    const trailingSection = '## 一、Team Lead 执行任务契约\n\n```markdown\nBody\n```\n\n## 补充说明\nKeep\n'
+    expect(unwrapDraftContractFence(trailingSection)).toBe(trailingSection)
+    const secondBlock = '## 一、Team Lead 执行任务契约\n\n```markdown\nFirst\n```\n\n```markdown\nSecond\n```\n'
+    expect(unwrapDraftContractFence(secondBlock)).toBe(secondBlock)
+
+    // 11. Only trailing blank lines after closing fence -> unwrapped cleanly, trailing blanks preserved
+    const trailingBlanks = '## 一、Team Lead 执行任务契约\n\n```markdown\nBody\n```\n  \n\t\n'
+    expect(unwrapDraftContractFence(trailingBlanks)).toBe('## 一、Team Lead 执行任务契约\n\nBody\n  \n\t\n')
+
+    // 12. Pure CRLF preservation
+    const crlfShell = [
+      '# Title',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '```markdown',
+      'Line 1',
+      'Line 2',
+      '```',
+      '',
+    ].join('\r\n')
+    expect(unwrapDraftContractFence(crlfShell)).toBe([
+      '# Title',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      'Line 1',
+      'Line 2',
+      '',
+    ].join('\r\n'))
+
+    // 13. Closing fence without trailing newline
+    const noTrailingNl = '## 一、Team Lead 执行任务契约\n\n```markdown\nLine 1\n```'
+    expect(unwrapDraftContractFence(noTrailingNl)).toBe('## 一、Team Lead 执行任务契约\n\nLine 1\n')
+
+    // 14. Empty shell fence
+    const emptyShell = '## 一、Team Lead 执行任务契约\n\n```markdown\n```\n'
+    expect(unwrapDraftContractFence(emptyShell)).toBe('## 一、Team Lead 执行任务契约\n\n')
+
+    // 15. Legitimate inline example markdown block in contract body is NEVER stripped
+    const bodyWithExampleMd = [
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '请参考以下示例：',
+      '```markdown',
+      '# Example',
+      '```',
+      '',
+    ].join('\n')
+    expect(unwrapDraftContractFence(bodyWithExampleMd)).toBe(bodyWithExampleMd)
+
+    // 16. Historical double-fenced export compatibility (stripFrozenProof does NOT unwrap inner shell)
+    const legacyDoubleInnerBody = [
+      '# Legacy Historical Prompt',
+      '',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '```markdown',
+      'Historical contract body',
+      '```',
+      '',
+    ].join('\n')
+    const legacyProof = formatFrozenProof({
+      draftId: '2026-11-29_2300_historical_double_fence',
+      taskSlug: 'historical_double_fence',
+      finalPromptPath: '.memory/prompt/2026-11-29_2300_historical_double_fence.md',
+      finalPromptSha256: sha256Hex(legacyDoubleInnerBody),
+      frozenAt: '2026-11-29T23:18:35.387Z',
+    })
+    const historicalDoubleExport = formatFrozenExport(legacyProof, legacyDoubleInnerBody, '1. Historical summary')
+    expect(historicalDoubleExport).toContain('````markdown\n<!-- VE_FROZEN_PROOF:BEGIN -->')
+    expect(historicalDoubleExport).toContain('## 一、Team Lead 执行任务契约\n\n```markdown\nHistorical contract body\n```')
+    expect(stripFrozenProof(historicalDoubleExport)).toBe(legacyDoubleInnerBody)
+    expect(sha256Hex(stripFrozenProof(historicalDoubleExport))).toBe(sha256Hex(legacyDoubleInnerBody))
+
+    // Historical export with legacy `## 可直接复制使用的 Prompt` header also stays 100% compatible
+    const legacyHeadingDoubleExport = historicalDoubleExport.replace(
+      '> 可直接复制使用的 Prompt',
+      '## 可直接复制使用的 Prompt',
+    )
+    expect(stripFrozenProof(legacyHeadingDoubleExport)).toBe(legacyDoubleInnerBody)
+    expect(sha256Hex(stripFrozenProof(legacyHeadingDoubleExport))).toBe(sha256Hex(legacyDoubleInnerBody))
   })
 })

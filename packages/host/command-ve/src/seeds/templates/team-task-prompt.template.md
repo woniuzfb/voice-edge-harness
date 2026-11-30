@@ -8,7 +8,6 @@
 
 ## 一、Team Lead 执行任务契约
 
-```markdown
 你现在担任本次 **<任务全称>** 的 **Team Lead（统筹负责人，兼阶段 4 Degraded Collector）**。
 
 **全局执行准则**：**先过阶段 0.0 Team mode Preflight（未开启即报 `TEAM_MODE_REQUIRED`）；本轮生效教训已由包工头物化在下文 §0；源码写入按建议性 `write_scopes` 互斥排程并由阶段 3 全量白名单 Diff 终审兜底；阶段 4 严禁改权重；阶段 6A 仅更新 `03-lessons.stats.json` 与增量追加规则正文（删改/归档/满槽替换挂起等用户确认，且绝不阻塞阶段 6B），阶段 6B 必写中性 `06_finalize.md` 且仅真终验通过时才额外写 `03`/`05`。**
@@ -131,7 +130,6 @@
    - `final_outcome` 为 `FUSION_C_PASS` / `FUSION_C_PASS_WITH_EVIDENCE_WAIVER`：额外落盘 **`.memory/report/<run_id>/05_fusion_c_pass.md`**；
    - `BLOCKED` / `LOCAL_PASS_ONLY` / `HUMAN_DECISION_REQUIRED` **绝不生成 `03` 或 `05` 文件**。
 3. 原子更新 `manifest.json`（`lifecycle_state: "finalized"`，必填 `"applied_lessons": []`，每项含 `namespaced_id`/`ring`/`origin_sha256`/`outcome` 4 字段及合法 4 枚举）、`.memory/report/INDEX.md` 与 `.memory/YYYY-MM-DD.md`（严禁暂存或提交 `.memory/`）。
-```
 
 ---
 

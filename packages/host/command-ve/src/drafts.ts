@@ -61,6 +61,7 @@ const SINGLE_LINE_ATX_HEADING_PATTERN = /^(#{1,6}[ \t]+)(.*)$/u
 const BLOCKQUOTE_LINE_PATTERN = /^([ \t]*>(?:[ \t]*>)*[ \t]*)(.*)$/u
 const BLANK_LINE_PATTERN = /^[ \t]*$/u
 const STANDALONE_HR_PATTERN = /^[ \t]*---[ \t]*$/u
+const CONTRACT_SECTION_HEADING_PATTERN = /^##[ \t]+一、Team Lead 执行任务契约[ \t]*$/u
 const SUMMARY_SECTION_HEADING_PATTERN = /^##[ \t]+二、本版 Prompt 设计要点摘要(?:[（(][^\r\n]*[）)])?[ \t]*$/u
 const TOP_LEVEL_ATX_HEADING_PATTERN = /^#{1,6}[ \t]+/u
 const FROZEN_PROOF_TOP_PATTERN = new RegExp(
@@ -348,6 +349,82 @@ export function splitFrozenBodyAndSummary(canonicalBody: string): SplitFrozenBod
   const lastPrefixLine = prefixLines[prefixLines.length - 1]
   const executableBody = lastPrefixLine === undefined ? '' : canonicalBody.slice(0, lastPrefixLine.nextStart)
   return { executableBody, designSummary }
+}
+
+/**
+ * Unwrap a single legacy template shell fence (`markdown`/`md`) placed directly under the
+ * unique top-level `## 一、Team Lead 执行任务契约` heading when that fence spans to EOF
+ * (with only optional trailing blank lines).
+ *
+ * Fail-Safe: if any structural precondition is not met (0 or >=2 top-level anchor headings,
+ * anchor inside a fence, non-`markdown`/`md` or missing opening fence, unclosed fence, or
+ * non-blank trailing content after the closing fence), returns `executableBody` byte-for-byte unchanged.
+ *
+ * @param executableBody - Executable prompt body after `splitFrozenBodyAndSummary`.
+ * @returns Executable prompt body with the legacy contract shell fence lines removed, or unchanged input.
+ */
+export function unwrapDraftContractFence(executableBody: string): string {
+  const lines = splitLinesWithOffsets(executableBody)
+  let anchorIndex = -1
+  let anchorCount = 0
+
+  scanOutermostLines(lines, (line, idx) => {
+    if (CONTRACT_SECTION_HEADING_PATTERN.test(line.text)) {
+      anchorIndex = idx
+      anchorCount += 1
+      if (anchorCount > 1) {
+        return true
+      }
+    }
+  })
+
+  if (anchorCount !== 1) {
+    return executableBody
+  }
+
+  let openIndex = anchorIndex + 1
+  let openLine = lines[openIndex]
+  while (openLine !== undefined && BLANK_LINE_PATTERN.test(openLine.text)) {
+    openIndex += 1
+    openLine = lines[openIndex]
+  }
+  if (openLine === undefined) {
+    return executableBody
+  }
+
+  const openMatch = OPEN_FENCE_PATTERN.exec(openLine.text)
+  if (openMatch === null) {
+    return executableBody
+  }
+  const fenceLen = String(openMatch[1]).length
+  const lang = String(openMatch[2]).trim().toLowerCase()
+  if (lang !== 'markdown' && lang !== 'md') {
+    return executableBody
+  }
+
+  let closeIndex = -1
+  let closeLine: IndexedLine | undefined
+  for (const [offset, line] of lines.slice(openIndex + 1).entries()) {
+    const closeTicks = CLOSE_FENCE_PATTERN.exec(line.text)?.[1]
+    if (closeTicks !== undefined && closeTicks.length >= fenceLen) {
+      closeIndex = openIndex + 1 + offset
+      closeLine = line
+      break
+    }
+  }
+  if (closeLine === undefined) {
+    return executableBody
+  }
+
+  for (const tailLine of lines.slice(closeIndex + 1)) {
+    if (!BLANK_LINE_PATTERN.test(tailLine.text)) {
+      return executableBody
+    }
+  }
+
+  return executableBody.slice(0, openLine.start)
+    + executableBody.slice(openLine.nextStart, closeLine.start)
+    + executableBody.slice(closeLine.nextStart)
 }
 
 const BACKTICK_RUN_PATTERN = /`+/gu
@@ -1737,7 +1814,8 @@ export async function freezeDraft(
     const exportRel = `.memory/prompt/${state.draft_id}.md`
     const iso = (options?.now ?? new Date()).toISOString()
     const rawCanonical = stripDraftHeaderLines(content)
-    const { executableBody, designSummary } = splitFrozenBodyAndSummary(rawCanonical)
+    const { executableBody: splitBody, designSummary } = splitFrozenBodyAndSummary(rawCanonical)
+    const executableBody = unwrapDraftContractFence(splitBody)
     const finalPromptSha256 = sha256Hex(executableBody)
     const proofBlock = formatFrozenProof({
       draftId: state.draft_id,
