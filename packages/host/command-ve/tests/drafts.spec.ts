@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  checkDraftGates,
   computeBasisHashes,
   createDraft,
   DRAFT_ONLY_HEADER,
   evaluateFreezeGates,
   extractStructuredSectionHeadings,
+  findUnresolvedPlaceholders,
   formatFrozenExport,
   formatFrozenProof,
   freezeDraft,
@@ -156,6 +158,23 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(content).toContain('concurrent cross-examination')
       expect(content).toContain('confirmed real `P2`')
       expect(content).toContain('REJECTED / DEFERRED')
+      expect(content).toContain('ve_check_draft')
+      expect(content).toContain(`draft_id: "${draft.draft_id}"`)
+      expect(content).toContain('Intermediate rounds')
+      expect(content).toContain('versions/v(NNN+1).md')
+      expect(content).toContain('historical blocking P0/P1 ... is OPEN')
+      expect(content).toContain('Final closure')
+      expect(content).toContain('verdict: "READY"')
+      expect(content).toContain('current_version_sha256')
+      expect(content).toContain('ok: true')
+      expect(content).toContain('NEEDS_RECONFIRM')
+      expect(content).toContain('Draft Execution Guard')
+      expect(content).toContain('re-running `ve_check_draft`')
+      expect(content).toContain("NEVER overwrite any historical completed round's `reviews/*.json`")
+      expect(content).toContain('NEVER forge `basis_override_ack`')
+      expect(content).toContain('acknowledged_by: "user"')
+      expect(content).toContain('Gate 7 (BASIS_STALE)')
+      expect(content).toContain('open_blockers')
     }
 
     // Freeze draft, then single-round audit succeeds while --loop is rejected
@@ -972,7 +991,9 @@ describe('Oracle-4 & Oracle-5: Gate 4 structured Markdown section heading valida
     ].join('\n')
     const nonGoalsGate = evaluateFreezeGates(makeValidState(nonGoalsOnly), nonGoalsOnly, [])
     expect(nonGoalsGate.ok).toBe(false)
-    expect(nonGoalsGate.failures).toEqual(['Gate 4 failed: missing required section (目标 / Goals).'])
+    expect(nonGoalsGate.failures).toHaveLength(1)
+    expect(nonGoalsGate.failures[0]).toContain('Gate 4 failed: missing required section (目标 / Goals')
+    expect(nonGoalsGate.failures[0]).toContain('detected headings:')
 
     // 3. Non-Markdown fences (ts, json, bash, bare, and 4-backtick with inner 3-backtick) must be ignored
     const codeFencesOnly = [
@@ -2285,5 +2306,296 @@ describe('unwrapDraftContractFence & single-layer frozen export (BUG_REPRO, PRES
     )
     expect(stripFrozenProof(legacyHeadingDoubleExport)).toBe(legacyDoubleInnerBody)
     expect(sha256Hex(stripFrozenProof(legacyHeadingDoubleExport))).toBe(sha256Hex(legacyDoubleInnerBody))
+  })
+})
+
+describe('Gate 1 precision placeholder detection, diagnostic details & read-only checkDraftGates', () => {
+  it('BUG_REPRO: allows VE protocol variables, TS generics, HTML tags, autolinks, CLI examples, and fenced code blocks while reporting exact 1-based line numbers on hits', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const richTechnicalDraft = [
+      '# Task Prompt: Technical Protocol & Generics',
+      '',
+      '## 目标',
+      '- Write report to `.memory/report/<run_id>/00_workflow_patch.md` and `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_<file>`.',
+      '- Dispatch `worker-<scope>` and `reviewer-arch-r<k>` bound to <a_attempt_id> / <b_attempt_id> and <run_id>.',
+      '- Keep Promise<DraftState> and Record<string, unknown> signatures unchanged.',
+      '- Support <br> line breaks, <details open><summary>Notes</summary></details>, and <https://example.com/docs> or <mailto:ve@example.com>.',
+      '- Run `/ve freeze <draft_id>` after `/ve check <draft_id>`.',
+      '- Verify comparison operators `a < b` 与 `c > d` across separate inline code spans are not misread as a placeholder.',
+      '',
+      '```ts',
+      'const raw = "<placeholder>"',
+      'const zh = "<待替换代码块示例>"',
+      'type MapResult = Promise<DraftState>',
+      '```',
+      '',
+      '~~~bash',
+      'echo "<TODO: inside tilde fence>"',
+      '~~~',
+      '',
+      '## 非目标',
+      '- No changes outside whitelist.',
+      '',
+      '## 写入白名单',
+      '- packages/host/command-ve/src/drafts.ts',
+      '',
+      '## Oracle',
+      '- Deterministic check for <scope>, <k>, <rand4>, <file>, <YYYY-MM-DD>, <YYYYMMDD_HHMMSS>.',
+      '',
+      '## DoD',
+      '- All tests pass.',
+      '',
+    ].join('\n')
+
+    expect(findUnresolvedPlaceholders(richTechnicalDraft)).toEqual([])
+
+    const created = await createDraft(repo, 'technical protocol', {
+      initialContent: richTechnicalDraft,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const check = await checkDraftGates(repo, created.draft_id, { env })
+    expect(check.ok).toBe(true)
+    expect(check.failures).toEqual([])
+
+    // Verify Gate 1 reports exact 1-based line numbers and truncates past 5 hits with (+N more)
+    const manyPlaceholders = [
+      '# Title',
+      'Line 2 <p1>',
+      'Line 3 <p2>',
+      'Line 4 <p3>',
+      'Line 5 <p4>',
+      'Line 6 <p5>',
+      'Line 7 <p6>',
+      'Line 8 <p7>',
+      '## 目标',
+      '- ok',
+      '## 非目标',
+      '- ok',
+      '## 写入白名单',
+      '- ok',
+      '## Oracle',
+      '- ok',
+      '## DoD',
+      '- ok',
+    ].join('\n')
+    const hits = findUnresolvedPlaceholders(manyPlaceholders)
+    expect(hits.map(h => `${h.line}:${h.token}`)).toEqual([
+      '2:<p1>',
+      '3:<p2>',
+      '4:<p3>',
+      '5:<p4>',
+      '6:<p5>',
+      '7:<p6>',
+      '8:<p7>',
+    ])
+    const gate = evaluateFreezeGates(
+      { ...created, current_version_sha256: sha256Hex(manyPlaceholders) },
+      manyPlaceholders,
+      [],
+      created.frozen_basis_hashes,
+    )
+    expect(gate.ok).toBe(false)
+    expect(gate.failures).toEqual([
+      'Gate 1 failed: unresolved <...> placeholder remains in draft (L2: <p1>; L3: <p2>; L4: <p3>; L5: <p4>; L6: <p5> (+2 more)).',
+    ])
+
+    // Verify enhanced diagnostic feedback for Draft Execution Guard, Gate 2, Gate 4, Gate 6, Gate 7
+    const diagBody = '> 可直接复制使用的 Prompt\n\n## 目标\n- only goals\n'
+    const diagState: DraftState = {
+      ...created,
+      current_version_sha256: HASH_A,
+      open_blockers: ['Need API sign-off', 'Clarify migration window'],
+      basis_status: 'FRESH',
+      frozen_basis_hashes: { '$VEH_HOME/ve/01-prompt-spec.md': HASH_A },
+      basis_override_ack: null,
+    }
+    const diagGate = evaluateFreezeGates(
+      diagState,
+      diagBody,
+      [],
+      { '$VEH_HOME/ve/01-prompt-spec.md': HASH_B },
+    )
+    expect(diagGate.ok).toBe(false)
+    expect(diagGate.failures.some(f => f.startsWith('Draft execution guard failed:') && f.includes('L1:'))).toBe(true)
+    expect(diagGate.failures.some(f => f.startsWith('Gate 2 failed: 2 open blocker(s) remain') && f.includes('Need API sign-off'))).toBe(true)
+    expect(diagGate.failures.some(f => f.startsWith('Gate 4 failed: missing required section') && f.includes('detected headings: 目标'))).toBe(true)
+    expect(diagGate.failures.some(f => f.startsWith('Gate 6 failed:') && f.includes(`expected ${HASH_A.slice(0, 12)}`))).toBe(true)
+    expect(diagGate.failures.some(f => f.startsWith('Gate 7 failed:') && f.includes('$VEH_HOME/ve/01-prompt-spec.md'))).toBe(true)
+  })
+
+  it('PRESERVATION: blocks prose placeholders, inline-code wrapped template slots, and legacy contract shell + summary placeholders with exact 1-based lines', () => {
+    const proseAndInlineCases = [
+      '# Draft',
+      'Line 2: <placeholder>',
+      'Line 3: <待与用户确认非目标>',
+      'Line 4: ID<待补充> and v1<待确认>',
+      'Line 5: Task<placeholder> and Array<TODO>',
+      'Line 6: <summary_todo>',
+      'Line 7: `<允许修改的文件/目录白名单>`',
+      'Line 8: `<global:L-xxx / repo:L-xxx / NONE>`',
+      'Line 9: `<00..04 / templates>` and `<sha256>`',
+      'Line 10: `<输入/场景 1>` -> `<精确期望输出/行为 1>`',
+      'Line 11: `<TODO: fix>` and `<TBD - confirm>`',
+    ].join('\n')
+
+    const hits = findUnresolvedPlaceholders(proseAndInlineCases)
+    expect(hits.map(h => `L${h.line}:${h.token}`)).toEqual([
+      'L2:<placeholder>',
+      'L3:<待与用户确认非目标>',
+      'L4:<待补充>',
+      'L4:<待确认>',
+      'L5:<placeholder>',
+      'L5:<TODO>',
+      'L6:<summary_todo>',
+      'L7:<允许修改的文件/目录白名单>',
+      'L8:<global:L-xxx / repo:L-xxx / NONE>',
+      'L9:<00..04 / templates>',
+      'L9:<sha256>',
+      'L10:<输入/场景 1>',
+      'L10:<精确期望输出/行为 1>',
+      'L11:<TODO: fix>',
+      'L11:<TBD - confirm>',
+    ])
+
+    // Legacy template with outer markdown shell AND trailing summary section:
+    // both inner contract placeholders and trailing summary placeholders must be caught with exact 1-based line numbers,
+    // while nested code fences inside the shell remain skipped.
+    const legacyWithSummary = [
+      '⛔ [DRAFT_ONLY / NOT_FROZEN] header',
+      '',
+      '## 一、Team Lead 执行任务契约',
+      '',
+      '````markdown',
+      '### 1. 目标',
+      '- 内层占位符：<待确认核心目标>',
+      '- 行内代码壳占位符：`<白名单路径>`',
+      '```ts',
+      'const ignored = "<代码块内忽略>"',
+      '```',
+      '````',
+      '',
+      '---',
+      '',
+      '## 二、本版 Prompt 设计要点摘要',
+      '',
+      '1. <要点 1：锁定核心 Oracle 与对称 `task_contract.frozen.md` 边界>',
+      '2. <要点 2：四层 `lstat` 路径/symlink 安全校验与可独立复核的 `base_a/b_tree_manifest_sha256`>',
+      '3. <要点 3：`EVIDENCE_UNAVAILABLE` 裁决闭环、规则正文与 `03-lessons.stats.json` 统计解耦及阶段 6B 永不阻塞落盘>',
+    ].join('\n')
+
+    const legacyHits = findUnresolvedPlaceholders(legacyWithSummary)
+    expect(legacyHits.map(h => `L${h.line}:${h.token}`)).toEqual([
+      'L7:<待确认核心目标>',
+      'L8:<白名单路径>',
+      'L18:<要点 1：锁定核心 Oracle 与对称 `task_contract.frozen.md` 边界>',
+      'L19:<要点 2：四层 `lstat` 路径/symlink 安全校验与可独立复核的 `base_a/b_tree_manifest_sha256`>',
+      'L20:<要点 3：`EVIDENCE_UNAVAILABLE` 裁决闭环、规则正文与 `03-lessons.stats.json` 统计解耦及阶段 6B 永不阻塞落盘>',
+    ])
+  })
+
+  it('GATE_SELF_CHECK: checkDraftGates matches freezeDraft SSOT, performs zero disk writes/locks, and handles missing, corrupt, and terminal drafts', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+
+    // 1. Invalid draft_id & missing draft
+    const invalidIdCheck = await checkDraftGates(repo, '../escape', { env })
+    expect(invalidIdCheck.ok).toBe(false)
+    expect(invalidIdCheck.failures[0]).toContain('Invalid draft_id:')
+
+    const missingCheck = await checkDraftGates(repo, 'nonexistent-draft', { env })
+    expect(missingCheck.ok).toBe(false)
+    expect(missingCheck.failures[0]).toContain('Draft not found:')
+
+    // 2. Draft with failing gates: checkDraftGates & freezeDraft return identical failures, with zero writes/locks
+    const failingDraft = await createDraft(repo, 'self check failing', {
+      env,
+      effectiveLessonsSha256: null,
+      templateSha256: null,
+    })
+    const failingDir = getDraftDir(repo, failingDraft.draft_id)
+    const stateBefore = await readFile(join(failingDir, 'state.json'), 'utf8')
+    const v1Before = await readFile(join(failingDir, 'versions/v001.md'), 'utf8')
+
+    // Remove any leftover lock file created by createDraft before checking strict read-only behavior
+    await rm(join(failingDir, '.draft.lock'), { force: true })
+    await rm(join(failingDir, '.draft'), { force: true })
+
+    const checkFail = await checkDraftGates(repo, failingDraft.draft_id, { env })
+    expect(checkFail.ok).toBe(false)
+    expect(checkFail.draft_id).toBe(failingDraft.draft_id)
+    expect(checkFail.status).toBe('DRAFTING')
+    expect(checkFail.revision).toBe(1)
+    expect(checkFail.current_version_file).toBe('versions/v001.md')
+    expect(checkFail.current_version_sha256).toBe(failingDraft.current_version_sha256)
+    expect(checkFail.failures.some(f => f.startsWith('Gate 1 failed:') && f.includes('<待与用户确认非目标>'))).toBe(true)
+
+    // Strict zero-write verification: no lock file, no state/version mutation, no .memory/prompt/
+    expect(existsSync(join(failingDir, '.draft.lock'))).toBe(false)
+    expect(existsSync(join(failingDir, '.draft'))).toBe(false)
+    expect(existsSync(join(repo, '.memory/prompt'))).toBe(false)
+    expect(await readFile(join(failingDir, 'state.json'), 'utf8')).toBe(stateBefore)
+    expect(await readFile(join(failingDir, 'versions/v001.md'), 'utf8')).toBe(v1Before)
+
+    // SSOT equivalence with freezeDraft
+    const freezeFail = await freezeDraft(repo, failingDraft.draft_id, { env })
+    expect(freezeFail.ok).toBe(false)
+    if (!freezeFail.ok) {
+      expect(checkFail.failures).toEqual(freezeFail.failures)
+    }
+
+    // 3. Manual disk drift without syncing -> checkDraftGates reports Gate 6 failure and does NOT create v002.md
+    await writeFile(join(failingDir, 'versions/v001.md'), `${CLEAN_PROMPT}\n# drifted\n`, 'utf8')
+    const driftCheck = await checkDraftGates(repo, failingDraft.draft_id, { env })
+    expect(driftCheck.ok).toBe(false)
+    expect(driftCheck.failures.some(f => f.startsWith('Gate 6 failed:'))).toBe(true)
+    expect(existsSync(join(failingDir, 'versions/v002.md'))).toBe(false)
+
+    // 4. Clean draft -> checkDraftGates passes without mutating disk, then freezeDraft succeeds, then terminal check fails
+    const cleanDraft = await createDraft(repo, 'self check clean', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const cleanDir = getDraftDir(repo, cleanDraft.draft_id)
+    await rm(join(cleanDir, '.draft.lock'), { force: true })
+    await rm(join(cleanDir, '.draft'), { force: true })
+
+    const cleanCheck = await checkDraftGates(repo, cleanDraft.draft_id, { env })
+    expect(cleanCheck.ok).toBe(true)
+    expect(cleanCheck.failures).toEqual([])
+    expect(existsSync(join(cleanDir, '.draft.lock'))).toBe(false)
+    expect(existsSync(join(repo, '.memory/prompt', `${cleanDraft.draft_id}.md`))).toBe(false)
+
+    const frozen = await freezeDraft(repo, cleanDraft.draft_id, { env })
+    expect(frozen.ok).toBe(true)
+
+    const terminalCheck = await checkDraftGates(repo, cleanDraft.draft_id, { env })
+    expect(terminalCheck.ok).toBe(false)
+    expect(terminalCheck.status).toBe('FROZEN')
+    expect(terminalCheck.failures[0]).toContain('terminal status FROZEN')
+
+    // 5. Missing version file & corrupt state.json
+    const missingVerDraft = await createDraft(repo, 'missing version', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    await rm(join(getDraftDir(repo, missingVerDraft.draft_id), missingVerDraft.current_version_file))
+    const missingVerCheck = await checkDraftGates(repo, missingVerDraft.draft_id, { env })
+    expect(missingVerCheck.ok).toBe(false)
+    expect(missingVerCheck.failures[0]).toContain('Gate 6 failed: draft version file missing on disk')
+
+    const corruptDir = getDraftDir(repo, 'corrupt-state-draft')
+    await mkdir(corruptDir, { recursive: true })
+    await writeFile(join(corruptDir, 'state.json'), '{not-valid-json', 'utf8')
+    const corruptCheck = await checkDraftGates(repo, 'corrupt-state-draft', { env })
+    expect(corruptCheck.ok).toBe(false)
+    expect(corruptCheck.status).toBeUndefined()
+    expect(corruptCheck.failures[0]).toContain('Invalid draft state:')
   })
 })

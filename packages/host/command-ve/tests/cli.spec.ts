@@ -105,6 +105,12 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
   })
 
   it('parses freeze, review, decide, and status and blocks attachments on all 6 restricted entries', () => {
+    expect(parseVeCommand('check d-1')).toEqual({ ok: true, command: { kind: 'check', draftId: 'd-1' } })
+    expect(parseVeCommand('check').ok).toBe(false)
+    expect(parseVeCommand('check d-1 extra').ok).toBe(false)
+    expect(parseVeCommand('check d-1', true).ok).toBe(false)
+    expect(VE_USAGE).toContain('/ve check <draft_id>')
+
     expect(parseVeCommand('freeze d-1')).toEqual({ ok: true, command: { kind: 'freeze', draftId: 'd-1' } })
     expect(parseVeCommand('freeze').ok).toBe(false)
     expect(parseVeCommand('freeze d-1 extra').ok).toBe(false)
@@ -155,7 +161,7 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
     expect(parseVeCommand('unknown-cmd').ok).toBe(false)
   })
 
-  it('validates draft_id safety across resume, revise, audit, and freeze', () => {
+  it('validates draft_id safety across resume, revise, audit, check, and freeze', () => {
     expect(isSafeDraftId('2026-11-28_1200_auth_fix')).toBe(true)
     expect(isSafeDraftId('draft_v1.2')).toBe(true)
     expect(isSafeDraftId('')).toBe(false)
@@ -174,6 +180,7 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
         `revise ${badId} update note`,
         `audit ${badId}`,
         `audit ${badId} --loop --max-rounds 2`,
+        `check ${badId}`,
         `freeze ${badId}`,
       ]) {
         const res = parseVeCommand(cmd)

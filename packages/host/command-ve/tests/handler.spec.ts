@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -7,7 +8,12 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation } from '@deepseek-ai/dsh-commands'
 import { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createDraft, getDraftDir, readDraftState } from '../src/drafts.ts'
-import { buildForemanFollowupPrompt, executeVeCommand, resolveInvocationCwd } from '../src/handler.ts'
+import {
+  buildForemanFollowupPrompt,
+  executeVeCommand,
+  formatDraftGateCheckResult,
+  resolveInvocationCwd,
+} from '../src/handler.ts'
 import { sha256Hex } from '../src/path-safety.ts'
 
 const tempDirs: string[] = []
@@ -54,7 +60,7 @@ afterEach(async () => {
   }
 })
 
-describe('VE command handler (all 9 entry points + cwd chain + attachment gate)', () => {
+describe('VE command handler (all 10 entry points + cwd chain + attachment gate)', () => {
   it('resolves cwd via workingDirectory -> session.header.cwd -> process.cwd()', () => {
     const { invocation: withHeader } = makeInvocation('status', { cwd: '/tmp/header-cwd' })
     expect(resolveInvocationCwd(makeCtx('/tmp/service-cwd'), withHeader)).toBe('/tmp/service-cwd')
@@ -63,7 +69,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(resolveInvocationCwd(makeCtx(), noHeader)).toBe(process.cwd())
   })
 
-  it('rejects attachments on all 6 restricted entries without invoking agent.followup (Oracle 1)', async () => {
+  it('rejects attachments on all 7 restricted entries without invoking agent.followup (Oracle 1)', async () => {
     const ceiling = await makeTempDir('ve-handler-att-')
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -72,7 +78,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     }
     const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
 
-    for (const raw of ['', 'status', 'review', 'freeze d-1', 'audit d-1', 'audit d-1 --loop --max-rounds 3', 'decide PROP-1 rejected']) {
+    for (const raw of ['', 'status', 'review', 'check d-1', 'freeze d-1', 'audit d-1', 'audit d-1 --loop --max-rounds 3', 'decide PROP-1 rejected']) {
       const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
       const res = await executeVeCommand(makeCtx(), invocation, env)
       expect(res.kind).toBe('error')
@@ -584,7 +590,91 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(standbyPrompt).toContain('  7. NEVER modify `CONSTITUTION.md`.')
     expect(standbyPrompt).toContain('Long `/ve task` command delivery:')
     expect(standbyPrompt).toContain('/tmp/')
+    expect(standbyPrompt).toContain('Markdown fenced code block')
     expect(standbyPrompt).toContain('clickable file path link')
     expect(standbyPrompt).not.toContain('/ve review')
+    expect(standbyPrompt).not.toContain('ve_check_draft')
+    expect(standbyPrompt).not.toContain('/ve check ')
+
+    const activeDraftPrompt = buildForemanFollowupPrompt({
+      headline: 'Active draft d-9',
+      repoRoot: repo,
+      globalVeDir: join(ceiling, 'veh', 've'),
+      draftId: 'd-9',
+      draftDir: getDraftDir(repo, 'd-9'),
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 0,
+    })
+    expect(activeDraftPrompt).toContain('ve_check_draft')
+    expect(activeDraftPrompt).toContain('does NOT violate Hard Redline #2')
+    expect(activeDraftPrompt).toContain('/ve check d-9')
+    expect(activeDraftPrompt).toContain('Markdown fenced code block')
+  })
+
+  it('executes /ve check <draft_id> strictly read-only with pass/fail output, zero disk writes, no ensureSeeds/registerWorkspace, and no agent.followup', async () => {
+    const ceiling = await makeTempDir('ve-handler-check-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    // 1. Missing draft on completely uninitialized VEH_HOME: fails without creating VEH_HOME or invoking followup
+    const missingCall = makeInvocation('check missing-draft')
+    const missingRes = await executeVeCommand(ctx, missingCall.invocation, env)
+    expect(missingRes.kind).toBe('error')
+    expect(missingRes.text).toContain('VE Draft Gate Check FAILED for missing-draft')
+    expect(missingCall.followup).not.toHaveBeenCalled()
+    expect(existsSync(vehHome)).toBe(false)
+
+    // 2. Incomplete draft fails with detailed gate issues and leaves zero lock files or .memory/prompt/
+    const incompleteDraft = await createDraft(repo, 'incomplete check draft', { env })
+    const failCall = makeInvocation(`check ${incompleteDraft.draft_id}`)
+    const failRes = await executeVeCommand(ctx, failCall.invocation, env)
+    expect(failRes.kind).toBe('error')
+    expect(failRes.text).toContain(`VE Draft Gate Check FAILED for ${incompleteDraft.draft_id}`)
+    expect(failRes.text).toContain('Gate 5')
+    expect(failCall.followup).not.toHaveBeenCalled()
+    expect(existsSync(join(repo, '.memory', 'prompt'))).toBe(false)
+    const incompleteEntries = await readdir(getDraftDir(repo, incompleteDraft.draft_id))
+    expect(incompleteEntries.some(e => e.includes('.lock'))).toBe(false)
+
+    // 3. Clean draft passes with formatted summary and zero writes
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Done',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- 1+1=2',
+      '## DoD\n- Green',
+    ].join('\n')
+    const readyDraft = await createDraft(repo, 'ready check draft', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const passCall = makeInvocation(`check ${readyDraft.draft_id}`)
+    const passRes = await executeVeCommand(ctx, passCall.invocation, env)
+    expect(passRes.kind).toBe('success')
+    expect(passRes.text).toContain(`VE Draft Gate Check PASSED for ${readyDraft.draft_id}`)
+    expect(passRes.text).toContain('versions/v001.md')
+    expect(passCall.followup).not.toHaveBeenCalled()
+    expect(existsSync(join(repo, '.memory', 'prompt'))).toBe(false)
+    expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
+
+    // Direct unit check on formatDraftGateCheckResult helper
+    expect(formatDraftGateCheckResult({
+      ok: true,
+      draft_id: 'd-fmt',
+      status: 'DRAFTING',
+      revision: 2,
+      current_version_file: 'versions/v002.md',
+      failures: [],
+    })).toBe('VE Draft Gate Check PASSED for d-fmt [DRAFTING, v002, versions/v002.md]: all freeze gates passed.')
   })
 })

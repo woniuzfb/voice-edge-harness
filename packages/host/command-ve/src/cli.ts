@@ -14,6 +14,7 @@ export const VE_USAGE = [
   '  /ve resume <draft_id> [note]',
   '  /ve revise <draft_id> <instruction_or_review_path>',
   '  /ve audit <draft_id> [--loop [--max-rounds N]]',
+  '  /ve check <draft_id>',
   '  /ve freeze <draft_id>',
   '  /ve review [--include-deferred]',
   '  /ve decide <prop_id> <merged_global|local_only|rejected|deferred> [--next-review-at <ISO>] [note]',
@@ -176,7 +177,7 @@ function parseDecideArgs(rest: string): VeCliParseResult {
  * Parse a `/ve` slash command input string and enforce attachment gating.
  *
  * Only `task`, `resume`, and `revise` permit attachments. Bare `/ve`, `audit`,
- * `freeze`, `review`, `decide`, and `status` immediately reject attachments.
+ * `check`, `freeze`, `review`, `decide`, and `status` immediately reject attachments.
  * Reserved subcommand words inside `/ve task ...` (such as `/ve task review auth middleware`)
  * always route to `task`.
  *
@@ -248,6 +249,15 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
     }
     case 'audit':
       return parseAuditArgs(rest)
+    case 'check': {
+      if (rest.length === 0 || /\s/u.test(rest)) {
+        return { ok: false, error: 'Expected exactly one <draft_id> for /ve check.' }
+      }
+      if (!isSafeDraftId(rest)) {
+        return { ok: false, error: `Invalid draft_id: ${rest}` }
+      }
+      return { ok: true, command: { kind: 'check', draftId: rest } }
+    }
     case 'freeze': {
       if (rest.length === 0 || /\s/u.test(rest)) {
         return { ok: false, error: 'Expected exactly one <draft_id> for /ve freeze.' }

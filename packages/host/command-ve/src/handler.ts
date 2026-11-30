@@ -1,5 +1,5 @@
 /**
- * Command execution handler wiring all 9 `/ve` entry points, `cwd` resolution,
+ * Command execution handler wiring all 10 `/ve` entry points, `cwd` resolution,
  * attachment gating, Broker/Draft/Seed operations, and `agent.followup` submission.
  *
  * @module @deepseek-ai/dsh-command-ve/handler
@@ -21,6 +21,7 @@ import {
 } from './broker.ts'
 import { parseVeCommand, VE_USAGE } from './cli.ts'
 import {
+  checkDraftGates,
   createDraft,
   freezeDraft,
   generateAuditPrompt,
@@ -30,7 +31,7 @@ import {
 } from './drafts.ts'
 import { sha256Hex } from './path-safety.ts'
 import { ensureSeeds } from './seeds.ts'
-import type { StatusSnapshot } from './types.ts'
+import type { DraftGateCheckResult, StatusSnapshot } from './types.ts'
 
 /**
  * Resolve the effective working directory for a `/ve` invocation following
@@ -76,6 +77,28 @@ export function formatStatusSnapshot(snapshot: StatusSnapshot): string {
 }
 
 /**
+ * Format a read-only `DraftGateCheckResult` into a concise human-readable report.
+ *
+ * @param result - Structured gate check result returned by `checkDraftGates`.
+ * @returns Formatted single-line pass or multiline failure report.
+ */
+export function formatDraftGateCheckResult(result: DraftGateCheckResult): string {
+  const metaParts: string[] = []
+  if (result.status !== undefined) metaParts.push(result.status)
+  if (result.revision !== undefined) metaParts.push(`v${String(result.revision).padStart(3, '0')}`)
+  if (result.current_version_file !== undefined) metaParts.push(result.current_version_file)
+  const metaSuffix = metaParts.length > 0 ? ` [${metaParts.join(', ')}]` : ''
+
+  if (result.ok) {
+    return `VE Draft Gate Check PASSED for ${result.draft_id}${metaSuffix}: all freeze gates passed.`
+  }
+  return [
+    `VE Draft Gate Check FAILED for ${result.draft_id}${metaSuffix} (${result.failures.length} issue(s)):`,
+    ...result.failures.map(f => `- ${f}`),
+  ].join('\n')
+}
+
+/**
  * Compute stable SHA-256 digests for admitted command attachments.
  *
  * @param invocation - Incoming command invocation.
@@ -113,8 +136,9 @@ export function buildForemanFollowupPrompt(params: {
     ? [
       `  - Active draft directory: ${params.draftDir} (state.json, decisions.jsonl, ${params.versionFile})`,
       `  - Immutable draft versions (STRICT): NEVER edit or overwrite any existing \`versions/vNNN.md\` in place (including \`${params.versionFile}\`); any draft refinement or revision MUST create the next immutable version \`versions/v(NNN+1).md\` (preserving the \`DRAFT_ONLY\` header) and update \`state.json\` accordingly (or advance via \`/ve revise ${params.draftId} <instruction_or_review_path>\`).`,
+      `  - Per-round gate self-check (MANDATORY): after generating or revising \`versions/vNNN.md\` and updating \`state.json\`, BEFORE reporting back to the user, you MUST call the read-only tool \`ve_check_draft\` (single source of truth shared with \`/ve freeze\`, passing \`draft_id: "${params.draftId}"\`) to validate all 7 freeze gates + Draft Execution Guard. Calling read-only \`ve_check_draft\` does NOT violate Hard Redline #2 (\`NEVER run tests or reproduction commands\`). If any fixable gate violation is reported, immediately write the next immutable \`versions/v(NNN+1).md\`, sync \`state.json\`, and re-run \`ve_check_draft\` until cleared before replying (record only genuine user-decision items in \`open_blockers\`).`,
       `- ${proposalLine}`,
-      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve revise ${params.draftId} <instruction_or_review_path>\`, or \`/ve freeze ${params.draftId}\`.`,
+      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve check ${params.draftId}\`, \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve revise ${params.draftId} <instruction_or_review_path>\`, or \`/ve freeze ${params.draftId}\`.`,
     ]
     : [
       '  - Active draft: none yet (standby intake mode; do NOT create an empty draft prematurely).',
@@ -140,13 +164,13 @@ export function buildForemanFollowupPrompt(params: {
     '  5. NEVER write directly to `.memory/prompt/` (only `/ve freeze` exports).',
     '  6. NEVER modify global `~/.veh/ve/` weights.',
     '  7. NEVER modify `CONSTITUTION.md`.',
-    '- Long `/ve task` command delivery: whenever providing a long `/ve task <refined_requirement>` command to the user, in addition to providing the full command text in your reply, also write the full command to a local temporary file under `/tmp/` and include a clickable file path link in your reply.',
+    '- Long `/ve task` command delivery: whenever providing a long `/ve task <refined_requirement>` command to the user, in addition to providing the full command text in your reply, also write the full command to a local temporary file under `/tmp/` (e.g. `.md`) wrapped inside a Markdown fenced code block (dynamically increasing the outer backtick count if the command itself contains backticks) for one-click copy, and include a clickable file path link in your reply.',
     ...draftLines,
   ].join('\n')
 }
 
 /**
- * Execute one `/ve` slash command invocation across all 9 entry points.
+ * Execute one `/ve` slash command invocation across all 10 entry points.
  *
  * @param ctx - Active Cordis context.
  * @param invocation - Command invocation payload from `@deepseek-ai/dsh-commands`.
@@ -316,6 +340,14 @@ export async function executeVeCommand(
       return {
         kind: 'success',
         text: `Generated ${modeLabel} audit prompt at ${audit.promptPath} (sha256: ${audit.promptSha256})${editText}.`,
+      }
+    }
+    case 'check': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const result = await checkDraftGates(repoRoot, command.draftId, { env })
+      return {
+        kind: result.ok ? 'success' : 'error',
+        text: formatDraftGateCheckResult(result),
       }
     }
     case 'freeze': {

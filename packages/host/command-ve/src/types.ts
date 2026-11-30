@@ -10,6 +10,7 @@ export type VeSubcommandName =
   | 'resume'
   | 'revise'
   | 'audit'
+  | 'check'
   | 'freeze'
   | 'review'
   | 'decide'
@@ -18,7 +19,7 @@ export type VeSubcommandName =
 /** Allowed proposal decision kinds for `/ve decide`. */
 export type VeDecisionKind = 'merged_global' | 'local_only' | 'rejected' | 'deferred'
 
-/** Parsed representation of any `/ve` invocation (bare + 8 named subcommands). */
+/** Parsed representation of any `/ve` invocation (bare + 9 named subcommands). */
 export type ParsedVeCommand =
   | { readonly kind: 'bare' }
   | { readonly kind: 'task'; readonly requirement?: string }
@@ -30,6 +31,7 @@ export type ParsedVeCommand =
     readonly loop: boolean
     readonly maxRounds: number
   }
+  | { readonly kind: 'check'; readonly draftId: string }
   | { readonly kind: 'freeze'; readonly draftId: string }
   | { readonly kind: 'review'; readonly includeDeferred: boolean }
   | {
@@ -498,6 +500,42 @@ export interface FreezeGateResult {
   /** Whether all 7 gates passed. */
   readonly ok: boolean
   /** List of gate failure reasons (empty when `ok === true`). */
+  readonly failures: readonly string[]
+}
+
+/** One unresolved placeholder hit detected by Gate 1. */
+export interface UnresolvedPlaceholderHit {
+  /** 1-based line number in the original draft file. */
+  readonly line: number
+  /** Exact matched placeholder token including angle brackets. */
+  readonly token: string
+  /** Trimmed line excerpt containing the placeholder. */
+  readonly context: string
+}
+
+/** Options for strictly read-only draft gate pre-check (`checkDraftGates`). */
+export interface DraftGateCheckOptions {
+  /** Optional pre-measured basis hashes overriding live disk measurement. */
+  readonly currentBasisHashes?: Readonly<Record<string, string>>
+  /** Optional environment dictionary used to resolve `$VEH_HOME`. */
+  readonly env?: NodeJS.ProcessEnv | undefined
+}
+
+/** Result of strictly read-only, lock-free draft gate pre-check (`checkDraftGates`). */
+export interface DraftGateCheckResult {
+  /** Whether all freeze gates passed. */
+  readonly ok: boolean
+  /** Target draft identifier. */
+  readonly draft_id: string
+  /** Draft lifecycle status when `state.json` was loaded and valid. */
+  readonly status?: DraftStatus
+  /** Current revision number when `state.json` was loaded and valid. */
+  readonly revision?: number
+  /** Current version relative path when `state.json` was loaded and valid. */
+  readonly current_version_file?: string
+  /** Current version SHA-256 when `state.json` was loaded and valid. */
+  readonly current_version_sha256?: string
+  /** List of gate or state failure reasons (empty when `ok === true`). */
   readonly failures: readonly string[]
 }
 

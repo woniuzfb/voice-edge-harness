@@ -26,11 +26,14 @@ import { loadBundledSeed } from './seeds.ts'
 import type {
   DraftAuditResult,
   DraftFreezeResult,
+  DraftGateCheckOptions,
+  DraftGateCheckResult,
   DraftReviseResult,
   DraftState,
   DraftStatus,
   ExternalReviewRecord,
   FreezeGateResult,
+  UnresolvedPlaceholderHit,
 } from './types.ts'
 
 export { validateExternalReviewRecord } from './schemas.ts'
@@ -82,7 +85,43 @@ const STRUCTURED_HEADING_PATTERNS: readonly RegExp[] = [
 const NON_GOAL_PATTERN = /(?:非目标|Non[\s-]?Goals?)/giu
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u
-const PLACEHOLDER_PATTERN = /<[a-zA-Z0-9_\u4e00-\u9fa5][^>\n]{0,80}>/u
+const CM_OPEN_BACKTICK_FENCE_PATTERN = /^ {0,3}(`{3,})([^`]*)$/u
+const CM_CLOSE_BACKTICK_FENCE_PATTERN = /^ {0,3}(`{3,})[ \t]*$/u
+const CM_OPEN_TILDE_FENCE_PATTERN = /^ {0,3}(~{3,})(.*)$/u
+const CM_CLOSE_TILDE_FENCE_PATTERN = /^ {0,3}(~{3,})[ \t]*$/u
+const INLINE_CODE_ANGLE_TOKEN_PATTERN = /<[^<>\n]{1,80}>/gu
+const PROSE_ANGLE_TOKEN_PATTERN = /<[a-zA-Z0-9_\u4e00-\u9fa5][^<>\n]{0,120}>/gu
+const CJK_CHAR_PATTERN = /[\u4e00-\u9fa5]/u
+const EXPLICIT_PLACEHOLDER_PATTERN = new RegExp(
+  '^<(?:(?:placeholder|todo|tbd|replace[_ -]?me|fill[_ -]?in|insert[_ -]?here'
+  + '|your[_ -][^<>\\n]{1,40})(?:[\\s:_-][^<>\\n]{0,40})?)>$',
+  'iu',
+)
+const TEMPLATE_L_XXX_PATTERN = /\bL-xxx\b/iu
+const TEMPLATE_RANGE_OR_ENUM_PATTERN = /(?:\.\.|[ \t]+\/[ \t]+)/u
+const TEMPLATE_SHA256_SLOT_PATTERN = /^<sha256>$/iu
+const SAFE_HTML_TAG_PATTERN = new RegExp(
+  '^<(?:br|hr|sub|sup|details|summary|span|div|code|pre|a|img|p|ul|ol|li'
+  + '|table|thead|tbody|tr|th|td|em|strong|del|s|kbd|mark|blockquote|b|i|u)'
+  + '(?:\\s[^<>\\n]*)?\\/?>$',
+  'iu',
+)
+const AUTOLINK_PATTERN = /^<(?:https?:\/\/[^\s<>]+|mailto:[^\s<>]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})>$/u
+const GENERIC_PRECEDING_CHAR_PATTERN = /[a-zA-Z0-9_$]/u
+const GENERIC_ASCII_INNER_PATTERN = /^[a-zA-Z0-9_$,\s.?|&[\]():=>'"-]+$/u
+const RUNTIME_PROTOCOL_TOKENS: ReadonlySet<string> = new Set([
+  'run_id',
+  'scope',
+  'k',
+  'a_attempt_id',
+  'b_attempt_id',
+  'rand4',
+  'file',
+  'draft_id',
+  'attempt_id',
+  'YYYY-MM-DD',
+  'YYYYMMDD_HHMMSS',
+])
 
 const REQUIRED_SECTIONS: readonly { readonly label: string; readonly matches: (heading: string) => boolean }[] = [
   {
@@ -184,21 +223,308 @@ function matchStandaloneBlockquoteCopyPasteHeader(line: string): string | null {
   return COPY_PASTE_STANDALONE_PATTERN.test(unwrapped) ? prefix : null
 }
 
-function hasTopLevelCopyPasteHeader(content: string): boolean {
+interface CopyPasteHeaderHit {
+  readonly line: number
+  readonly text: string
+}
+
+function findTopLevelCopyPasteHeaders(content: string): readonly CopyPasteHeaderHit[] {
   const lines = splitLinesWithOffsets(content)
-  let found = false
-  scanOutermostLines(lines, (line) => {
+  const hits: CopyPasteHeaderHit[] = []
+  scanOutermostLines(lines, (line, idx) => {
     const atxMatch = SINGLE_LINE_ATX_HEADING_PATTERN.exec(line.text)
     if (atxMatch !== null && COPY_PASTE_HEADING_TEST_PATTERN.test(String(atxMatch[2]))) {
-      found = true
-      return true
+      hits.push({ line: idx + 1, text: line.text.trim() })
+      return
     }
     if (matchStandaloneBlockquoteCopyPasteHeader(line.text) !== null) {
-      found = true
-      return true
+      hits.push({ line: idx + 1, text: line.text.trim() })
     }
   })
-  return found
+  return hits
+}
+
+interface LineSegment {
+  readonly kind: 'text' | 'code'
+  readonly text: string
+  readonly start: number
+  readonly rawStart: number
+  readonly rawEnd: number
+}
+
+function splitInlineCodeSegments(line: string): LineSegment[] {
+  const segments: LineSegment[] = []
+  let textStart = 0
+  let i = 0
+  while (i < line.length) {
+    if (line[i] !== '`') {
+      i += 1
+      continue
+    }
+    const tickStart = i
+    while (i < line.length && line[i] === '`') {
+      i += 1
+    }
+    const tickLen = i - tickStart
+
+    let search = i
+    let closeStart = -1
+    while (search < line.length) {
+      if (line[search] !== '`') {
+        search += 1
+        continue
+      }
+      const runStart = search
+      while (search < line.length && line[search] === '`') {
+        search += 1
+      }
+      if (search - runStart === tickLen) {
+        closeStart = runStart
+        break
+      }
+    }
+
+    if (closeStart !== -1) {
+      if (tickStart > textStart) {
+        segments.push({
+          kind: 'text',
+          text: line.slice(textStart, tickStart),
+          start: textStart,
+          rawStart: textStart,
+          rawEnd: tickStart,
+        })
+      }
+      segments.push({
+        kind: 'code',
+        text: line.slice(i, closeStart),
+        start: i,
+        rawStart: tickStart,
+        rawEnd: closeStart + tickLen,
+      })
+      i = closeStart + tickLen
+      textStart = i
+    }
+  }
+  if (textStart < line.length) {
+    segments.push({
+      kind: 'text',
+      text: line.slice(textStart),
+      start: textStart,
+      rawStart: textStart,
+      rawEnd: line.length,
+    })
+  }
+  return segments
+}
+
+function isTemplateAsciiSlotPlaceholder(token: string): boolean {
+  return (
+    TEMPLATE_L_XXX_PATTERN.test(token)
+    || TEMPLATE_RANGE_OR_ENUM_PATTERN.test(token)
+    || TEMPLATE_SHA256_SLOT_PATTERN.test(token)
+  )
+}
+
+function findLegacyContractShellFenceLines(lines: readonly IndexedLine[]): ReadonlySet<number> {
+  let summaryHeadingIndex = -1
+  scanOutermostLines(lines, (line, idx) => {
+    if (SUMMARY_SECTION_HEADING_PATTERN.test(line.text)) {
+      summaryHeadingIndex = idx
+    } else if (summaryHeadingIndex !== -1 && TOP_LEVEL_ATX_HEADING_PATTERN.test(line.text)) {
+      summaryHeadingIndex = -1
+    }
+  })
+
+  let bodyEndIndex = lines.length
+  if (summaryHeadingIndex !== -1) {
+    bodyEndIndex = summaryHeadingIndex
+    while (bodyEndIndex > 0 && BLANK_LINE_PATTERN.test(lines[bodyEndIndex - 1]?.text ?? '')) {
+      bodyEndIndex -= 1
+    }
+    if (bodyEndIndex > 0 && STANDALONE_HR_PATTERN.test(lines[bodyEndIndex - 1]?.text ?? '')) {
+      bodyEndIndex -= 1
+      while (bodyEndIndex > 0 && BLANK_LINE_PATTERN.test(lines[bodyEndIndex - 1]?.text ?? '')) {
+        bodyEndIndex -= 1
+      }
+    }
+  }
+
+  const bodyLines = lines.slice(0, bodyEndIndex)
+  let anchorIndex = -1
+  let anchorCount = 0
+  scanOutermostLines(bodyLines, (line, idx) => {
+    if (CONTRACT_SECTION_HEADING_PATTERN.test(line.text)) {
+      anchorIndex = idx
+      anchorCount += 1
+      if (anchorCount > 1) {
+        return true
+      }
+    }
+  })
+  if (anchorCount !== 1) {
+    return new Set()
+  }
+
+  let openIndex = anchorIndex + 1
+  let openLine = bodyLines[openIndex]
+  while (openLine !== undefined && BLANK_LINE_PATTERN.test(openLine.text)) {
+    openIndex += 1
+    openLine = bodyLines[openIndex]
+  }
+  if (openLine === undefined) {
+    return new Set()
+  }
+
+  const openMatch = OPEN_FENCE_PATTERN.exec(openLine.text)
+  if (openMatch === null) {
+    return new Set()
+  }
+  const fenceLen = String(openMatch[1]).length
+  const lang = String(openMatch[2]).trim().toLowerCase()
+  if (lang !== 'markdown' && lang !== 'md') {
+    return new Set()
+  }
+
+  let closeIndex = -1
+  for (let i = openIndex + 1; i < bodyLines.length; i += 1) {
+    const closeLine = bodyLines[i]
+    const closeTicks = closeLine !== undefined ? CLOSE_FENCE_PATTERN.exec(closeLine.text)?.[1] : undefined
+    if (closeTicks !== undefined && closeTicks.length >= fenceLen) {
+      closeIndex = i
+      break
+    }
+  }
+  if (closeIndex === -1) {
+    return new Set()
+  }
+
+  for (let i = closeIndex + 1; i < bodyLines.length; i += 1) {
+    const trailingLine = bodyLines[i]
+    if (trailingLine !== undefined && !BLANK_LINE_PATTERN.test(trailingLine.text)) {
+      return new Set()
+    }
+  }
+
+  return new Set([openIndex, closeIndex])
+}
+
+/**
+ * Deterministically locate unresolved `<...>` placeholders in a foreman draft while
+ * preserving exact 1-based original line numbers.
+ *
+ * - Skips only the two opening/closing fence lines of a legacy `## 一、Team Lead 执行任务契约`
+ *   markdown shell (including drafts with trailing `## 二、本版 Prompt 设计要点摘要`).
+ * - Skips CommonMark §4.5 fenced code blocks (0-3 leading spaces, backtick or tilde >= 3).
+ * - Inside inline code spans: allows technical/protocol ASCII angle tokens by default, but
+ *   fail-closed rejects any CJK `<...>`, explicit English placeholders (`TODO`/`TBD`/`placeholder`/etc.),
+ *   and template ASCII slot patterns (`L-xxx`, `00..04` / spaced `/` option enums, `<sha256>`).
+ * - In plain prose: allows safe HTML tags, Markdown autolinks, pure ASCII generics preceded by
+ *   an identifier character (excluding explicit placeholders and template slots), and VE runtime
+ *   protocol variables; rejects all other `<...>` tokens.
+ *
+ * @param content - Raw draft markdown content.
+ * @returns Ordered list of unresolved placeholder hits with 1-based line numbers.
+ */
+export function findUnresolvedPlaceholders(content: string): readonly UnresolvedPlaceholderHit[] {
+  const lines = splitLinesWithOffsets(content)
+  const legacyShellFenceLines = findLegacyContractShellFenceLines(lines)
+  const hits: UnresolvedPlaceholderHit[] = []
+
+  let activeFence: { readonly char: '`' | '~'; readonly len: number } | null = null
+
+  for (const [lineIdx, line] of lines.entries()) {
+    if (legacyShellFenceLines.has(lineIdx)) {
+      continue
+    }
+
+    const text = line.text
+    if (activeFence !== null) {
+      const closePattern = activeFence.char === '`' ? CM_CLOSE_BACKTICK_FENCE_PATTERN : CM_CLOSE_TILDE_FENCE_PATTERN
+      const closeRun = closePattern.exec(text)?.[1]
+      if (closeRun !== undefined && closeRun.length >= activeFence.len) {
+        activeFence = null
+      }
+      continue
+    }
+
+    const openBacktick = CM_OPEN_BACKTICK_FENCE_PATTERN.exec(text)?.[1]
+    if (openBacktick !== undefined) {
+      activeFence = { char: '`', len: openBacktick.length }
+      continue
+    }
+    const openTilde = CM_OPEN_TILDE_FENCE_PATTERN.exec(text)?.[1]
+    if (openTilde !== undefined) {
+      activeFence = { char: '~', len: openTilde.length }
+      continue
+    }
+
+    const context = text.trim().slice(0, 120)
+    const segments = splitInlineCodeSegments(text)
+    const lineHits: { readonly pos: number; readonly hit: UnresolvedPlaceholderHit }[] = []
+    const proseParts: string[] = []
+
+    for (const segment of segments) {
+      if (segment.kind === 'code') {
+        if (segment.text.includes('<') || segment.text.includes('>')) {
+          for (const match of segment.text.matchAll(INLINE_CODE_ANGLE_TOKEN_PATTERN)) {
+            const token = match[0]
+            if (
+              CJK_CHAR_PATTERN.test(token)
+              || EXPLICIT_PLACEHOLDER_PATTERN.test(token)
+              || isTemplateAsciiSlotPlaceholder(token)
+            ) {
+              lineHits.push({
+                pos: segment.start + (match.index ?? 0),
+                hit: { line: lineIdx + 1, token, context },
+              })
+            }
+          }
+          proseParts.push(' '.repeat(segment.rawEnd - segment.rawStart))
+        } else {
+          proseParts.push(text.slice(segment.rawStart, segment.rawEnd))
+        }
+        continue
+      }
+
+      proseParts.push(segment.text)
+    }
+
+    const proseLine = proseParts.join('')
+    for (const match of proseLine.matchAll(PROSE_ANGLE_TOKEN_PATTERN)) {
+      const token = match[0]
+      const absStart = match.index ?? 0
+      const inner = token.slice(1, -1)
+
+      if (SAFE_HTML_TAG_PATTERN.test(token)) continue
+      if (AUTOLINK_PATTERN.test(token)) continue
+      if (RUNTIME_PROTOCOL_TOKENS.has(inner)) continue
+
+      const prevChar = absStart > 0 ? text[absStart - 1] : undefined
+      if (
+        prevChar !== undefined
+        && GENERIC_PRECEDING_CHAR_PATTERN.test(prevChar)
+        && GENERIC_ASCII_INNER_PATTERN.test(inner)
+        && !EXPLICIT_PLACEHOLDER_PATTERN.test(token)
+        && !isTemplateAsciiSlotPlaceholder(token)
+      ) {
+        continue
+      }
+
+      lineHits.push({
+        pos: absStart,
+        hit: { line: lineIdx + 1, token, context },
+      })
+    }
+
+    if (lineHits.length > 1) {
+      lineHits.sort((a, b) => a.pos - b.pos)
+    }
+    for (const entry of lineHits) {
+      hits.push(entry.hit)
+    }
+  }
+
+  return hits
 }
 
 function hasTopLevelAtxHeading(content: string): boolean {
@@ -685,6 +1011,14 @@ function hashMapsEqual(
   return leftKeys.every((key, idx) => key === rightKeys[idx] && left[key] === right[key])
 }
 
+function diffHashMapKeys(
+  left: Readonly<Record<string, string>>,
+  right: Readonly<Record<string, string>>,
+): string[] {
+  const keys = Array.from(new Set([...Object.keys(left), ...Object.keys(right)])).sort()
+  return keys.filter(key => left[key] !== right[key])
+}
+
 /**
  * Allocate a collision-free `draft_id` under `<repoRoot>/.memory/foreman/drafts/`.
  *
@@ -1108,6 +1442,10 @@ function buildAuditLoopPrompt(
     '4. Convergence & severity rules: stop with `READY` when `P0 == 0 && P1 == 0` and no pending confirmed real `P2` remain; when `P0/P1` exist, fix them together with confirmed real, low-cost, in-scope `P2` into immutable `versions/v(NNN+1).md`, update `state.json`/`reviews/`, and rotate to a new Fresh-Pair for the next round; when only confirmed real `P2` remain, fix them into immutable `versions/v(NNN+1).md` and close after a light re-check; mark only purely subjective style or out-of-scope `P2` as `REJECTED / DEFERRED` with explicit rationale.',
     `5. Circuit breakers: stop immediately when reaching max_rounds (${maxRounds}), encountering a human architecture trade-off, or observing the same issue oscillate across 2 consecutive rounds.`,
     '6. Hard boundary: never modify repository source code, `.memory/ve/`, `~/.veh/ve/`, or auto-freeze into `.memory/prompt/`.',
+    `7. Mandatory gate self-check (\`ve_check_draft\`): invoke the strictly read-only, lock-free, zero-write tool \`ve_check_draft\` with \`draft_id: "${draftId}"\` (sharing the exact same 7 freeze gates + Draft Execution Guard evaluator as \`/ve freeze\`) at two checkpoints:`,
+    '   - **Intermediate rounds** (after writing a new immutable `versions/v(NNN+1).md` and updating `state.json`/`reviews/`, before rotating to the next Fresh-Pair): Draft Execution Guard, Gate 1, Gate 2, Gate 3 JSON syntax & `ExternalReviewRecord` schema validity, Gate 4, Gate 5, and Gate 6 MUST all pass. Fix any such failure on the spot by incrementing to a new immutable `versions/v(NNN+1).md` (or fixing `state.json` / only the current round\'s newly written `reviews/rev-<ts>-r<k>.json` if it has a JSON syntax or `ExternalReviewRecord` schema error — NEVER overwrite any historical completed round\'s `reviews/*.json`) and re-running `ve_check_draft`. Do NOT stall the loop or tamper with historical reviews over expected intermediate Gate 3 notices (`historical blocking P0/P1 ... is OPEN`) that await the next Fresh-Pair verification; proceed to the next Fresh-Pair round normally.',
+    '   - **Final closure** (after the new Fresh-Pair confirms convergence and persists a `verdict: "READY"` review bound to the latest `current_version_sha256`, before exiting the loop): re-run `ve_check_draft` and require 100% pass across all 7 gates + Draft Execution Guard (`ok: true`, including Gate 3 with all P0/P1 closed and zero `NEEDS_RECONFIRM`).',
+    '   - **Human-only escalations (`Gate 7 / BASIS_STALE`)**: NEVER forge `basis_override_ack` (`acknowledged_by: "user"` is strictly reserved for human confirmation). If `ve_check_draft` reports `Gate 7 (BASIS_STALE)` or any unresolved item requiring a human decision, record it in `open_blockers` and stop the loop immediately.',
     '',
     '## Mandatory ExternalReviewRecord JSON Schema (`reviews/rev-{ts}-r{k}.json`)',
     'Every `reviews/rev-{ts}-r{k}.json` file MUST strictly conform to the `ExternalReviewRecord` schema below. Custom field names (e.g. `"id"` instead of `"finding_id"`) and custom status values (e.g. `"FIXED_IN_V002"`) are STRICTLY FORBIDDEN and will cause `/ve freeze` Gate 3 to fail immediately.',
@@ -1672,18 +2010,35 @@ function evaluateFreezeGatesFromEntries(
   const failures: string[] = []
 
   // Draft execution guard: forbid top-level copy-paste headers in unfrozen drafts
-  if (hasTopLevelCopyPasteHeader(content)) {
-    failures.push('Draft execution guard failed: copy-paste header is forbidden in unfrozen drafts.')
+  const copyPasteHits = findTopLevelCopyPasteHeaders(content)
+  if (copyPasteHits.length > 0) {
+    const preview = copyPasteHits
+      .slice(0, 3)
+      .map(hit => `L${hit.line}: ${hit.text.slice(0, 60)}`)
+      .join('; ')
+    const more = copyPasteHits.length > 3 ? ` (+${copyPasteHits.length - 3} more)` : ''
+    failures.push(`Draft execution guard failed: copy-paste header is forbidden in unfrozen drafts (${preview}${more}).`)
   }
 
-  // Gate 1: Zero <...> placeholders
-  if (PLACEHOLDER_PATTERN.test(content)) {
-    failures.push('Gate 1 failed: unresolved <...> placeholder remains in draft.')
+  // Gate 1: Zero unresolved <...> placeholders
+  const placeholderHits = findUnresolvedPlaceholders(content)
+  if (placeholderHits.length > 0) {
+    const preview = placeholderHits
+      .slice(0, 5)
+      .map(hit => `L${hit.line}: ${hit.token}`)
+      .join('; ')
+    const more = placeholderHits.length > 5 ? ` (+${placeholderHits.length - 5} more)` : ''
+    failures.push(`Gate 1 failed: unresolved <...> placeholder remains in draft (${preview}${more}).`)
   }
 
   // Gate 2: Zero open blockers
   if (state.open_blockers.length > 0) {
-    failures.push(`Gate 2 failed: ${state.open_blockers.length} open blocker(s) remain.`)
+    const preview = state.open_blockers
+      .slice(0, 3)
+      .map(blocker => blocker.trim().slice(0, 80))
+      .join('; ')
+    const more = state.open_blockers.length > 3 ? ` (+${state.open_blockers.length - 3} more)` : ''
+    failures.push(`Gate 2 failed: ${state.open_blockers.length} open blocker(s) remain (${preview}${more}).`)
   }
 
   // Gate 3: Schema-validated reviews, NEEDS_RECONFIRM, current-version union & multi-round closure
@@ -1691,9 +2046,12 @@ function evaluateFreezeGatesFromEntries(
 
   // Gate 4: Core sections complete (structured headings only)
   const headings = extractStructuredSectionHeadings(content)
+  const headingsPreview = headings.length > 0
+    ? `${headings.slice(0, 8).join(', ')}${headings.length > 8 ? ` (+${headings.length - 8} more)` : ''}`
+    : 'none'
   for (const section of REQUIRED_SECTIONS) {
     if (!headings.some(heading => section.matches(heading))) {
-      failures.push(`Gate 4 failed: missing required section (${section.label}).`)
+      failures.push(`Gate 4 failed: missing required section (${section.label}; detected headings: ${headingsPreview}).`)
     }
   }
 
@@ -1706,13 +2064,18 @@ function evaluateFreezeGatesFromEntries(
   }
 
   // Gate 6: Prompt consistency check
-  if (content.trim().length === 0 || sha256Hex(content) !== state.current_version_sha256) {
-    failures.push('Gate 6 failed: draft version content does not match state.current_version_sha256.')
+  const actualContentSha = sha256Hex(content)
+  if (content.trim().length === 0 || actualContentSha !== state.current_version_sha256) {
+    const detail = content.trim().length === 0
+      ? 'content is empty'
+      : `expected ${state.current_version_sha256.slice(0, 12)}, got ${actualContentSha.slice(0, 12)}`
+    failures.push(`Gate 6 failed: draft version content does not match state.current_version_sha256 (${detail}).`)
   }
 
   // Gate 7: Basis freshness or exact freeze-time basis_override_ack match
   const effectiveBasis = currentBasisHashes ?? state.frozen_basis_hashes
-  const basisStale = state.basis_status === 'BASIS_STALE' || !hashMapsEqual(state.frozen_basis_hashes, effectiveBasis)
+  const driftedKeys = diffHashMapKeys(state.frozen_basis_hashes, effectiveBasis)
+  const basisStale = state.basis_status === 'BASIS_STALE' || driftedKeys.length > 0
   if (basisStale) {
     const ack: unknown = state.basis_override_ack
     if (
@@ -1722,7 +2085,10 @@ function evaluateFreezeGatesFromEntries(
       || !isStringRecord(ack.current_basis_hashes)
       || !hashMapsEqual(ack.current_basis_hashes, effectiveBasis)
     ) {
-      failures.push('Gate 7 failed: BASIS_STALE requires a valid user basis_override_ack matching freeze-time basis hashes.')
+      const driftDetail = driftedKeys.length > 0
+        ? `drifted basis: ${driftedKeys.join(', ')}`
+        : 'status=BASIS_STALE'
+      failures.push(`Gate 7 failed: BASIS_STALE requires a valid user basis_override_ack matching freeze-time basis hashes (${driftDetail}).`)
     }
   }
 
@@ -1760,6 +2126,88 @@ export function evaluateFreezeGates(
     raw: review,
   }))
   return evaluateFreezeGatesFromEntries(state, content, entries, currentBasisHashes)
+}
+
+/**
+ * Strictly read-only, lock-free draft gate pre-check sharing the exact same
+ * `evaluateFreezeGatesFromEntries` single source of truth as `freezeDraft`.
+ *
+ * Never acquires `.draft` locks, never mutates `state.json`, never ingests manual edits,
+ * and never writes to `.memory/prompt/`.
+ *
+ * @param repoRoot - Absolute repository root path.
+ * @param draftId - Target draft identifier.
+ * @param options - Optional pre-measured basis hashes and environment dictionary.
+ * @returns Structured gate check result with draft metadata and failure details.
+ */
+export async function checkDraftGates(
+  repoRoot: string,
+  draftId: string,
+  options?: DraftGateCheckOptions,
+): Promise<DraftGateCheckResult> {
+  if (!isSafeDraftId(draftId)) {
+    return {
+      ok: false,
+      draft_id: draftId,
+      failures: [`Invalid draft_id: ${draftId}`],
+    }
+  }
+
+  const draftDir = getDraftDir(repoRoot, draftId)
+  const statePath = join(draftDir, 'state.json')
+  if (!existsSync(statePath)) {
+    return {
+      ok: false,
+      draft_id: draftId,
+      failures: [`Draft not found: ${draftId}`],
+    }
+  }
+
+  const loaded = await readDraftStateUnlocked(draftDir)
+  if (!loaded.ok) {
+    return {
+      ok: false,
+      draft_id: draftId,
+      failures: [`Invalid draft state: ${loaded.errors.join('; ')}`],
+    }
+  }
+
+  const state = loaded.value
+  const baseMeta = {
+    draft_id: state.draft_id,
+    status: state.status,
+    revision: state.revision,
+    current_version_file: state.current_version_file,
+    current_version_sha256: state.current_version_sha256,
+  }
+
+  if (!MUTABLE_DRAFT_STATUSES.has(state.status)) {
+    return {
+      ok: false,
+      ...baseMeta,
+      failures: [`Draft ${draftId} is already in terminal status ${state.status}.`],
+    }
+  }
+
+  const currentPath = join(draftDir, state.current_version_file)
+  if (!existsSync(currentPath)) {
+    return {
+      ok: false,
+      ...baseMeta,
+      failures: [`Gate 6 failed: draft version file missing on disk (${state.current_version_file}).`],
+    }
+  }
+
+  const content = await readFile(currentPath, 'utf8')
+  const reviewEntries = await loadDraftReviewEntries(draftDir)
+  const measuredBasis = options?.currentBasisHashes ?? await computeBasisHashes(repoRoot, options?.env)
+  const gate = evaluateFreezeGatesFromEntries(state, content, reviewEntries, measuredBasis)
+
+  return {
+    ok: gate.ok,
+    ...baseMeta,
+    failures: gate.failures,
+  }
 }
 
 /**

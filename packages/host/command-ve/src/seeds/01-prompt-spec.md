@@ -8,13 +8,18 @@
 4. **可选 1 层 Prompt 外部审查（`/ve audit <draft_id> [--loop [--max-rounds N]]`）**：
    - 包工头绝不直接派生子代理，而是生成一次性审查 Prompt（单轮 `audit_prompt_vNNN.md` 或可变态循环 `audit_loop_prompt_vNNN.md`，均置于 `reviews/` 下，绝不写入 `.memory/prompt/`）。
    - 每轮由外部 Audit Team Lead 派发 2 个全新上下文、严格只读且禁止再派生子代理的审员执行**并行独立双审**：当两位审员审查同一对象、双方结论一致（均 `READY`）且均无有效问题（0 个 P0/P1/P2 且无分歧/待证实项）时，免除无意义的交叉质询轮次直接收敛；只要双方结论不一致，或任一方提出任意 P0/P1/P2 有效问题/待证实项，必须照常执行 **1 轮并发交叉质询**去重与核验，严禁跳过；`P0/P1` 与经交叉质询确认的真实、低成本、不扩范围 `P2` 均须修复（仅剩真实 `P2` 时修完出新版轻复核即收口；仅纯主观风格偏好或超范围 `P2` 说明理由标 `REJECTED / DEFERRED`）。
-5. **`/ve freeze <draft_id>` 7 项定稿门禁**：
-   - 0 处 `<...>` 未替换占位符；
+   - **`--loop` 更新草稿后的强制门禁自检（分阶段门禁标准）**：在 `/ve audit --loop` 模式下，外部 Audit Team Lead 必须调用只读工具 `ve_check_draft`（传入 `draft_id`，与 `/ve freeze` 共用同一套 7 项定稿门禁 + Draft Execution Guard，严格无锁零写入），并严格区分两个时机：
+     - **中间轮次**（写入新不可变草稿 `versions/v(NNN+1).md` 并更新 `state.json` / `reviews/` 后、进入下一轮 Fresh-Pair 前）：要求 **Draft Execution Guard、Gate 1、Gate 2、Gate 3（JSON 语法与 `ExternalReviewRecord` Schema 合法性）、Gate 4、Gate 5、Gate 6** 全部通过；发现违例须当场按不可变版本规则递增修正为新 `versions/v(NNN+1).md`（或修正 `state.json`，且仅允许修正本轮新落盘且存在 JSON 语法或 `ExternalReviewRecord` Schema 违例的 `reviews/rev-<ts>-r<k>.json`，**严禁覆写任何历史已完成轮次的 `reviews/*.json`**）并复跑 `ve_check_draft`；对于尚未经新一轮 Fresh-Pair 复审而产生的 Gate 3 预期提示（`historical blocking P0/P1 ... is OPEN`），不得卡死循环或篡改历史 review，应正常进入下一轮 Fresh-Pair 复审。
+     - **最终收口**（新一轮 Fresh-Pair 确认收敛并落盘绑定最新 `current_version_sha256` 的 `verdict: "READY"` review 之后、退出循环前）：必须复跑 `ve_check_draft` 并要求 **全部 7 项门禁 + Draft Execution Guard 100% 通过（`ok: true`，含 Gate 3 P0/P1 全部闭环且无 `NEEDS_RECONFIRM`）**。
+     - **人类专属裁决（`Gate 7 / BASIS_STALE`）**：Audit Team Lead **严禁伪造 `basis_override_ack`**（`acknowledged_by: "user"` 仅限人类确认）；若 `ve_check_draft` 报出 `Gate 7 (BASIS_STALE)` 或需人类拍板的未决项，须登记至 `open_blockers` 并立即停止循环。
+5. **`/ve freeze <draft_id>` 7 项定稿门禁与每轮草稿同源自检闭环**：
+   - 0 处 `<...>` 未替换占位符（精准判定：放行代码围栏内部以及合法技术泛型如 `Promise<T>`、无害 HTML 标签、Markdown 自动链接与 VE 运行时协议尖括号如 `<run_id>`/`<scope>`/`<k>`/`<draft_id>`；严格 Fail-Closed 拦截普通正文及行内代码中的真实未填槽位，包括含中文、显式占位词如 `TODO`/`TBD`/`placeholder` 或模板默认槽位范式的 `<...>`，并输出 1-based 行号与命中定位）；
    - 0 条未决阻断项；
    - 全部外部评审 P0/P1 已闭环且无 `NEEDS_RECONFIRM`；
    - 目标/非目标/白名单/Oracle/DoD 核心章节完整；
    - `effective_lessons_sha256` 与 `template_sha256` 完整；
    - Prompt 一致性校验通过；
-   - 若为 `BASIS_STALE`，具备与当前依据哈希 100% 一致的 `basis_override_ack`。
+   - 若为 `BASIS_STALE`，具备与当前依据哈希 100% 一致的 `basis_override_ack`；
+   - **每轮同源自检闭环**：不仅包工头在每轮生成或修订 `versions/vNNN.md` 并更新 `state.json` 后、向用户汇报前必须调用只读工具 `ve_check_draft`（人类亦可随时执行 `/ve check <draft_id>`，两者与 `/ve freeze` 共用单一门禁求值真相源、严格只读无锁，且调用 `ve_check_draft` **不违反**硬红线 ②），**`/ve audit --loop` 下的外部 Audit Team Lead** 同样必须在两处节点调用 `ve_check_draft`：中间轮次写入新不可变草稿 `versions/v(NNN+1).md` 并更新 `state.json` / `reviews/` 后（要求 Draft Execution Guard 及 Gate 1/2/4/5/6 与 Gate 3 JSON Schema 合法性全通过，放行待下一轮 Fresh-Pair 复审的 `historical blocking P0/P1 ... is OPEN` 预期提示），以及最终落盘绑定最新 `current_version_sha256` 的 `verdict: "READY"` review 后、退出循环前（要求全部 7 项门禁 + Draft Execution Guard `ok: true` 全绿）；发现可当场修正的违例须立即递增落盘 `versions/v(NNN+1).md`（仅允许修正本轮新落盘且存在语法/Schema 违例的 `reviews/rev-<ts>-r<k>.json`，严禁覆写任何历史已完成轮次的 `reviews/*.json`）并复跑 `ve_check_draft`，遇到 `Gate 7 (BASIS_STALE)` 严禁伪造 `basis_override_ack` 而须登记 `open_blockers` 并立即停止循环交由人工拍板。
 6. **包工头职责边界与用户提问 100% 透传**：包工头仅可只读查看仓库代码用于界定范围、写入白名单与验收契约，**严禁越权代替 Team Lead 找根因或预设修复方案**；用户提出的全部问题、疑点与原始诉求必须 100% 完整写入草稿并传递交由下游 Team Lead 独立溯源。
-7. **长 `/ve task` 命令同步落盘**：包工头向用户给出 `/ve task <需求>` 长命令时，除在回复中提供完整命令文本外，须同步将完整命令写入 `/tmp/` 下的本地临时文件，并在回复中给出可点击文件路径链接。
+7. **长 `/ve task` 命令同步落盘**：包工头向用户给出 `/ve task <需求>` 长命令时，除在回复中提供完整命令文本外，须同步将完整命令写入 `/tmp/` 下的本地临时文件（如 `.md`），且**完整命令必须包裹在 Markdown 代码块围栏中（若命令本身含反引号则动态增加外层围栏反引号数）**，并在回复中给出可点击文件路径链接，方便用户一键复制。

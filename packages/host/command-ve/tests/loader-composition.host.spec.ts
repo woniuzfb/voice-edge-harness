@@ -104,4 +104,112 @@ describe('command-ve real Loader composition & HMR disposal', () => {
     await Promise.all([...(veRuntime?.fibers ?? [])].map(fiber => fiber.dispose()))
     expect(context.commands.list(agent).some(cmd => cmd.name === 've')).toBe(false)
   })
+
+  it('registers concurrency-safe read-only ve_check_draft tool when optional tools service is provided and cleans up on dispose', async () => {
+    root = await mkdtemp(join(tmpdir(), 'dsh-command-ve-tools-'))
+    const vehHome = join(root, 'veh')
+    const workspace = join(root, 'workspace')
+    await mkdir(workspace, { recursive: true })
+
+    savedVehHome = process.env.VEH_HOME
+    savedCeiling = process.env.GIT_CEILING_DIRECTORIES
+    process.env.VEH_HOME = vehHome
+    process.env.GIT_CEILING_DIRECTORIES = root
+
+    const registeredTools = new Map<string, {
+      readonly name: string
+      readonly description: string
+      readonly parameters: Record<string, unknown>
+      readonly output: {
+        readonly schema: Record<string, unknown>
+        render(args: unknown, value: unknown): { type: 'text'; text: string }[]
+      }
+      isConcurrencySafe?(args: unknown): boolean
+      execute(args: unknown, exec?: unknown): Promise<unknown>
+    }>()
+
+    context = new Context()
+    await context.plugin(SessionStore)
+    await context.plugin(CommandRuntime)
+    context.provide('workingDirectory', { get: () => workspace } as never)
+    context.provide('tools', {
+      register(def: {
+        readonly name: string
+        readonly description: string
+        readonly parameters: Record<string, unknown>
+        readonly output: {
+          readonly schema: Record<string, unknown>
+          render(args: unknown, value: unknown): { type: 'text'; text: string }[]
+        }
+        isConcurrencySafe?(args: unknown): boolean
+        execute(args: unknown, exec?: unknown): Promise<unknown>
+      }) {
+        registeredTools.set(def.name, def)
+        return () => {
+          registeredTools.delete(def.name)
+        }
+      },
+    } as never)
+
+    await context.plugin(CommandVePlugin)
+
+    const tool = registeredTools.get('ve_check_draft')
+    expect(tool).toBeDefined()
+    expect(tool!.isConcurrencySafe?.({ draft_id: 'd-1' })).toBe(true)
+
+    // Missing draft fails cleanly without writing VEH_HOME or creating lock files
+    const missingRes = await tool!.execute({ draft_id: 'missing-draft', cwd: workspace }) as {
+      ok: boolean
+      draft_id: string
+      failures: string[]
+    }
+    expect(missingRes.ok).toBe(false)
+    expect(missingRes.draft_id).toBe('missing-draft')
+    expect(missingRes.failures.length).toBeGreaterThan(0)
+    const renderedMissing = tool!.output.render({ draft_id: 'missing-draft' }, missingRes)
+    expect(renderedMissing[0]?.type).toBe('text')
+    expect(renderedMissing[0]?.text).toContain('FAILED')
+
+    // Create a clean draft and verify ve_check_draft passes with identical SSOT gate result
+    const { createDraft } = await import('../src/drafts.ts')
+    const { sha256Hex } = await import('../src/path-safety.ts')
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Done',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- 1+1=2',
+      '## DoD\n- Green',
+    ].join('\n')
+    const draft = await createDraft(workspace, 'tool check task', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+    })
+
+    const passRes = await tool!.execute({ draft_id: draft.draft_id, cwd: workspace }) as {
+      ok: boolean
+      draft_id: string
+      status?: string
+      revision?: number
+      current_version_file?: string
+      failures: string[]
+    }
+    expect(passRes.ok).toBe(true)
+    expect(passRes.draft_id).toBe(draft.draft_id)
+    expect(passRes.status).toBe('DRAFTING')
+    expect(passRes.revision).toBe(1)
+    expect(passRes.current_version_file).toBe('versions/v001.md')
+    expect(passRes.failures).toEqual([])
+    const renderedPass = tool!.output.render({ draft_id: draft.draft_id }, passRes)
+    expect(renderedPass[0]?.text).toContain('PASSED')
+
+    // Invalid args reject cleanly
+    await expect(tool!.execute({ draft_id: '' })).rejects.toThrow('draft_id')
+
+    // Disposing plugin unregisters ve_check_draft cleanly
+    const veRuntime = context.registry.get(CommandVePlugin)
+    await Promise.all([...(veRuntime?.fibers ?? [])].map(fiber => fiber.dispose()))
+    expect(registeredTools.has('ve_check_draft')).toBe(false)
+  })
 })

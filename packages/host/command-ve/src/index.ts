@@ -8,7 +8,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import Schema from '@deepseek-ai/schemastery'
-import { executeVeCommand } from './handler.ts'
+import { resolveRepoRoot } from './broker.ts'
+import { checkDraftGates } from './drafts.ts'
+import { executeVeCommand, formatDraftGateCheckResult } from './handler.ts'
+import type { DraftGateCheckResult } from './types.ts'
 
 /** Cordis plugin name for `@deepseek-ai/dsh-command-ve`. */
 export const name = 'command-ve'
@@ -19,8 +22,70 @@ export const inject = ['commands']
 /** Plugin configuration schema (currently empty). */
 export const Config = Schema.object({})
 
+/** Minimal structural shape for optional `@deepseek-ai/dsh-tools` registration. */
+interface MinimalToolDefinition {
+  readonly name: string
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  readonly output: {
+    readonly schema: Record<string, unknown>
+    render(args: unknown, value: unknown): { type: 'text'; text: string }[]
+  }
+  isConcurrencySafe?(args: unknown): boolean
+  execute(args: unknown, exec?: unknown): Promise<unknown>
+}
+
+interface MinimalToolsService {
+  register(definition: MinimalToolDefinition): () => void
+}
+
+interface MinimalWorkingDirectoryService {
+  get?(session: unknown): string
+  current?(): string
+  readonly defaultDirectory?: string
+}
+
+/** Resolve the working directory for `ve_check_draft` without mutating state. */
+function resolveToolCwd(
+  inner: Context,
+  explicitCwd: string | undefined,
+  exec: unknown,
+): string {
+  if (explicitCwd !== undefined && explicitCwd.length > 0) {
+    return explicitCwd
+  }
+
+  const execRecord = typeof exec === 'object' && exec !== null
+    ? (exec as { agent?: { session?: { header?: { cwd?: unknown } } } })
+    : undefined
+  const session = execRecord?.agent?.session
+
+  const wdService = inner.get('workingDirectory') as MinimalWorkingDirectoryService | undefined
+  if (wdService !== undefined) {
+    if (session !== undefined && typeof wdService.get === 'function') {
+      const fromSession = wdService.get(session)
+      if (typeof fromSession === 'string' && fromSession.length > 0) return fromSession
+    }
+    if (typeof wdService.current === 'function') {
+      const fromCurrent = wdService.current()
+      if (typeof fromCurrent === 'string' && fromCurrent.length > 0) return fromCurrent
+    }
+    if (typeof wdService.defaultDirectory === 'string' && wdService.defaultDirectory.length > 0) {
+      return wdService.defaultDirectory
+    }
+  }
+
+  const fromHeader = session?.header?.cwd
+  if (typeof fromHeader === 'string' && fromHeader.length > 0) {
+    return fromHeader
+  }
+
+  return process.cwd()
+}
+
 /**
- * Register the `/ve` slash command on the Host command plane.
+ * Register the `/ve` slash command on the Host command plane and optionally
+ * expose the read-only `ve_check_draft` tool when the `tools` service is mounted.
  *
  * @param ctx - Active Cordis plugin context.
  */
@@ -31,5 +96,90 @@ export function apply(ctx: Context): void {
     description: 'Manage durable foreman drafts, prompt audits, and cross-repo backpropagation',
     input: { hint: '<subcommand> ...', attachments: true },
     handler: invocation => executeVeCommand(ctx, invocation),
+  })
+
+  // Optional Cordis service mount: keeps `inject = ['commands']` unchanged so
+  // minimal hosts without `tools` compose cleanly without extra dependencies.
+  ctx.inject(['tools'] as never, (inner: Context) => {
+    const toolsService = (inner as unknown as { readonly tools?: MinimalToolsService }).tools
+      ?? (inner.get('tools') as MinimalToolsService | undefined)
+    if (toolsService === undefined || typeof toolsService.register !== 'function') {
+      return
+    }
+
+    const dispose = toolsService.register({
+      name: 've_check_draft',
+      description: 'Read-only, lock-free pre-check of all 7 /ve freeze gates and the Draft Execution Guard for a foreman draft.',
+      parameters: {
+        type: 'object',
+        properties: {
+          draft_id: {
+            type: 'string',
+            description: 'Target foreman draft identifier under .memory/foreman/drafts/<draft_id>/.',
+          },
+          cwd: {
+            type: 'string',
+            description: 'Optional working directory or repository path used to locate the repo root.',
+          },
+        },
+        required: ['draft_id'],
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean', description: 'Whether all freeze gates passed.' },
+            draft_id: { type: 'string', description: 'Target draft identifier.' },
+            status: { type: 'string', description: 'Draft lifecycle status when state.json was loaded.' },
+            revision: { type: 'integer', description: 'Current draft revision number when state.json was loaded.' },
+            current_version_file: { type: 'string', description: 'Current version file relative path.' },
+            current_version_sha256: { type: 'string', description: 'Recorded SHA-256 of the current draft version.' },
+            failures: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'List of failed gate messages (empty when ok is true).',
+            },
+          },
+          required: ['ok', 'draft_id', 'failures'],
+          additionalProperties: false,
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: formatDraftGateCheckResult(value as DraftGateCheckResult) }]
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args: unknown, exec?: unknown) {
+        if (typeof args !== 'object' || args === null || Array.isArray(args)) {
+          throw new Error('ve_check_draft requires an object argument with a non-empty string "draft_id".')
+        }
+        const raw = args as { readonly draft_id?: unknown; readonly cwd?: unknown }
+        if (typeof raw.draft_id !== 'string' || raw.draft_id.trim().length === 0) {
+          throw new Error('ve_check_draft requires a non-empty string "draft_id".')
+        }
+        if (raw.cwd !== undefined && typeof raw.cwd !== 'string') {
+          throw new Error('ve_check_draft "cwd" must be a string when provided.')
+        }
+
+        const draftId = raw.draft_id.trim()
+        const effectiveCwd = resolveToolCwd(inner, raw.cwd?.trim(), exec)
+        const repoRoot = await resolveRepoRoot(effectiveCwd)
+        const result = await checkDraftGates(repoRoot, draftId)
+
+        return {
+          ok: result.ok,
+          draft_id: result.draft_id,
+          ...(result.status !== undefined ? { status: result.status } : {}),
+          ...(result.revision !== undefined ? { revision: result.revision } : {}),
+          ...(result.current_version_file !== undefined ? { current_version_file: result.current_version_file } : {}),
+          ...(result.current_version_sha256 !== undefined ? { current_version_sha256: result.current_version_sha256 } : {}),
+          failures: [...result.failures],
+        }
+      },
+    })
+
+    if (typeof dispose === 'function') {
+      inner.effect(() => dispose)
+    }
   })
 }
