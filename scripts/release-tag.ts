@@ -102,14 +102,44 @@ export function hasGhCli(): boolean {
   }
 }
 
+/** Dependencies injectable for testing {@link deleteReleaseAndTags}. */
+export interface DeleteReleaseDeps {
+  hasGhCli: () => boolean
+  execGh: (args: string[]) => void
+  git: (args: string[], options?: { stdio?: 'inherit' | 'pipe' }) => string
+}
+
+function remoteTagExists(
+  tag: string,
+  runGit: DeleteReleaseDeps['git'],
+): boolean {
+  try {
+    return runGit(['ls-remote', '--tags', 'origin', `refs/tags/${tag}`]).length > 0
+  } catch {
+    return false
+  }
+}
+
 /**
  * Delete a GitHub release and its associated remote and local tags.
+ * Falls back to `git push origin --delete` whenever the remote tag still exists
+ * (for example when no GitHub Release exists for an existing remote tag).
  * @param tag - Tag name to delete.
  * @param repo - Optional owner/repo repository identifier.
  * @param dryRun - Whether to perform a dry run.
+ * @param deps - Optional dependency overrides for tests.
  */
-export function deleteReleaseAndTags(tag: string, repo: string | null, dryRun = false): void {
-  if (hasGhCli()) {
+export function deleteReleaseAndTags(
+  tag: string,
+  repo: string | null,
+  dryRun = false,
+  deps: Partial<DeleteReleaseDeps> = {},
+): void {
+  const checkGh = deps.hasGhCli ?? hasGhCli
+  const runGh = deps.execGh ?? ((args: string[]) => { execFileSync('gh', args, { stdio: 'inherit' }) })
+  const runGit = deps.git ?? git
+
+  if (checkGh()) {
     const args = ['release', 'delete', tag, '-y', '--cleanup-tag']
     if (repo) {
       args.push('-R', repo)
@@ -119,7 +149,7 @@ export function deleteReleaseAndTags(tag: string, repo: string | null, dryRun = 
       console.log(`[dry-run] gh ${args.join(' ')}`)
     } else {
       try {
-        execFileSync('gh', args, { stdio: 'inherit' })
+        runGh(args)
         console.log(`Remote release and tag "${tag}" successfully cleaned up.`)
       } catch {
         console.log(`Note: Remote release "${tag}" was not found or already deleted on GitHub.`)
@@ -127,24 +157,27 @@ export function deleteReleaseAndTags(tag: string, repo: string | null, dryRun = 
     }
   } else {
     console.warn('Warning: GitHub CLI (gh) not found in PATH.')
-    console.log(`Falling back to deleting remote git tag via: git push origin --delete ${tag}...`)
-    if (!dryRun) {
-      try {
-        git(['push', 'origin', '--delete', tag], { stdio: 'inherit' })
-      } catch {
-        // remote tag may not exist
-      }
+  }
+
+  // Ensure orphan remote tags are also removed (e.g. when no GitHub Release existed or gh is unavailable).
+  if (remoteTagExists(tag, runGit)) {
+    console.log(`Deleting remote git tag via: git push origin --delete ${tag}...`)
+    if (dryRun) {
+      console.log(`[dry-run] git push origin --delete ${tag}`)
+    } else {
+      runGit(['push', 'origin', '--delete', tag], { stdio: 'inherit' })
+      console.log(`Remote tag "${tag}" deleted from origin.`)
     }
   }
 
   // Also remove local tag if present
   try {
-    git(['rev-parse', '-q', '--verify', `refs/tags/${tag}`])
+    runGit(['rev-parse', '-q', '--verify', `refs/tags/${tag}`])
     console.log(`Deleting local tag "${tag}"...`)
     if (dryRun) {
       console.log(`[dry-run] git tag -d ${tag}`)
     } else {
-      git(['tag', '-d', tag], { stdio: 'inherit' })
+      runGit(['tag', '-d', tag], { stdio: 'inherit' })
     }
   } catch {
     // local tag did not exist
