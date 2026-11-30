@@ -42,6 +42,7 @@ import type {
   ReviewSummary,
   StatusSnapshot,
   VeDecisionKind,
+  WorkspaceRegistryEntry,
   WorkspaceRegistryFile,
 } from './types.ts'
 
@@ -235,6 +236,107 @@ export async function registerWorkspace(
 ): Promise<WorkspaceRegistryFile> {
   const { registry } = await registerWorkspaceChecked(repoRoot, env, now)
   return registry
+}
+
+/** Result of pruning stale temporary test workspace entries from `workspaces.json`. */
+export type PruneWorkspacesResult =
+  | {
+    readonly ok: true
+    readonly modified: boolean
+    readonly removed: readonly WorkspaceRegistryEntry[]
+    readonly kept: readonly WorkspaceRegistryEntry[]
+  }
+  | {
+    readonly ok: false
+    readonly corrupt: true
+    readonly modified: false
+    readonly removed: readonly WorkspaceRegistryEntry[]
+    readonly kept: readonly WorkspaceRegistryEntry[]
+    readonly error: string
+  }
+
+const KNOWN_TEST_TEMP_WORKSPACE_PATTERNS: readonly RegExp[] = [
+  /^\/(?:private\/)?tmp\/ve-[^/]+(?:\/|$)/,
+  /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T\/ve-[^/]+(?:\/|$)/,
+]
+
+/**
+ * Determine whether an absolute path matches a known temporary VE test workspace
+ * under a system temp root (`ve-*`), rejecting relative paths, NUL bytes, and dot segments.
+ *
+ * @param repoRoot - Candidate repository root path.
+ * @returns `true` if `repoRoot` is a lexical absolute path under a known `ve-*` temp directory.
+ */
+export function isKnownTestTempWorkspacePath(repoRoot: string): boolean {
+  if (!repoRoot.startsWith('/') || repoRoot.includes('\0')) {
+    return false
+  }
+  const segments = repoRoot.split('/')
+  if (segments.some(segment => segment === '.' || segment === '..')) {
+    return false
+  }
+  return KNOWN_TEST_TEMP_WORKSPACE_PATTERNS.some(pattern => pattern.test(repoRoot))
+}
+
+/**
+ * Prune stale temporary test workspace entries from `$VEH_HOME/ve/workspaces.json`.
+ *
+ * Short-circuits before acquiring any lock when `workspaces.json` does not exist
+ * (zero directory creation, zero lock files, zero disk writes). Fails closed without
+ * overwriting when `workspaces.json` is corrupted. By default, removes only entries
+ * that both do not exist on disk and match {@link isKnownTestTempWorkspacePath}.
+ *
+ * @param options - Optional environment dictionary and custom prune predicate.
+ * @returns Outcome with removed and kept entries, modification flag, or corruption details.
+ */
+export async function pruneStaleTempWorkspaces(options?: {
+  readonly env?: NodeJS.ProcessEnv
+  readonly shouldPrune?: (entry: WorkspaceRegistryEntry) => boolean
+}): Promise<PruneWorkspacesResult> {
+  const veDir = getGlobalVeDir(options?.env ?? process.env)
+  const workspacesPath = join(veDir, 'workspaces.json')
+  if (!existsSync(workspacesPath)) {
+    return { ok: true, modified: false, removed: [], kept: [] }
+  }
+
+  const lockTarget = join(veDir, '.ve-workspaces')
+  const predicate = options?.shouldPrune
+    ?? ((entry: WorkspaceRegistryEntry) => !existsSync(entry.repo_root) && isKnownTestTempWorkspacePath(entry.repo_root))
+
+  return withFileLock(lockTarget, async (): Promise<PruneWorkspacesResult> => {
+    const checked = await readWorkspacesChecked(veDir)
+    if (!checked.ok) {
+      return {
+        ok: false,
+        corrupt: true,
+        modified: false,
+        removed: [],
+        kept: [],
+        error: checked.errors.join('; '),
+      }
+    }
+
+    const removed: WorkspaceRegistryEntry[] = []
+    const kept: WorkspaceRegistryEntry[] = []
+    for (const entry of checked.value.workspaces) {
+      if (predicate(entry)) {
+        removed.push(entry)
+      } else {
+        kept.push(entry)
+      }
+    }
+
+    if (removed.length === 0) {
+      return { ok: true, modified: false, removed: [], kept }
+    }
+
+    const next: WorkspaceRegistryFile = {
+      schema_version: 1,
+      workspaces: kept,
+    }
+    await writeFileAtomic(workspacesPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+    return { ok: true, modified: true, removed, kept }
+  })
 }
 
 /**

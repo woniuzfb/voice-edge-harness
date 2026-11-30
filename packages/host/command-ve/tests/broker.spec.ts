@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -10,9 +10,11 @@ import {
   decideProposal,
   getGlobalVeDir,
   getVeStatus,
+  isKnownTestTempWorkspacePath,
   MAX_INJECTED_BYTES,
   MAX_INJECTED_PROPOSALS,
   MAX_SCANNED_REPOS,
+  pruneStaleTempWorkspaces,
   readGlobalLessonStats,
   reconcileDecisionJournal,
   registerWorkspace,
@@ -166,7 +168,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
 
     // Case 2: initialized VEH_HOME + draft + proposal -> status preserves exact file list, mtimes, and SHA-256
     await ensureSeeds(getGlobalVeDir(env))
-    await createDraft(repo, 'readonly status test')
+    await createDraft(repo, 'readonly status test', { env })
     await mkdir(join(repo, '.memory', 'foreman', 'drafts', 'empty-dir'), { recursive: true })
     await writePendingProposals(repo, [{
       prop_id: 'PROP-RO',
@@ -541,7 +543,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     expect(defOther.ok).toBe(true)
 
     // Create a SUPERSEDED draft in repoB to verify getVeStatus skips terminal drafts
-    const d = await createDraft(repoB, 'terminal draft')
+    const d = await createDraft(repoB, 'terminal draft', { env })
     const statePath = join(repoB, '.memory', 'foreman', 'drafts', d.draft_id, 'state.json')
     await writeFile(statePath, JSON.stringify({ ...d, status: 'SUPERSEDED' }, null, 2))
     const statusSnap = await getVeStatus(repoB, env)
@@ -1022,5 +1024,165 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     )
     const status = await getVeStatus(repo, env)
     expect(status.activeDrafts).toEqual([])
+  })
+
+  it('isKnownTestTempWorkspacePath matches only lexical absolute ve-* temp paths and rejects traversal/NUL/real repos', () => {
+    expect(isKnownTestTempWorkspacePath('/tmp/ve-broker-edges-abc123/repo-b')).toBe(true)
+    expect(isKnownTestTempWorkspacePath('/private/tmp/ve-broker-edges-abc123')).toBe(true)
+    expect(isKnownTestTempWorkspacePath('/var/folders/q_/n5_s94257djc8ccp6hzs8f2r0000gp/T/ve-broker-edges-2uGaVU/repo-b')).toBe(true)
+    expect(isKnownTestTempWorkspacePath('/private/var/folders/ab/cd1234/T/ve-status-ro-xyz')).toBe(true)
+
+    // Reject real repos, non-ve temp paths, relative paths, dot segments, and NUL bytes
+    expect(isKnownTestTempWorkspacePath('/Users/mtimer/Documents/github/voiceedge-harness')).toBe(false)
+    expect(isKnownTestTempWorkspacePath('/tmp/other-project/repo')).toBe(false)
+    expect(isKnownTestTempWorkspacePath('/var/folders/q_/n5/T/other-prefix-123/repo')).toBe(false)
+    expect(isKnownTestTempWorkspacePath('tmp/ve-broker-edges-abc123/repo-b')).toBe(false)
+    expect(isKnownTestTempWorkspacePath('')).toBe(false)
+    expect(isKnownTestTempWorkspacePath('/tmp/ve-broker-edges-abc123/./repo-b')).toBe(false)
+    expect(isKnownTestTempWorkspacePath('/tmp/ve-broker-edges-abc123/../real-repo')).toBe(false)
+    expect(isKnownTestTempWorkspacePath('/tmp/ve-broker-edges-abc123\0/repo-b')).toBe(false)
+  })
+
+  it('pruneStaleTempWorkspaces handles missing/corrupt/clean/polluted registries, preserves permissions and schema v1, and supports custom predicates (Oracle 4)', async () => {
+    const ceiling = await makeTempDir('ve-prune-ws-')
+    const missingVehHome = join(ceiling, 'missing-veh')
+    const missingEnv: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: missingVehHome }
+
+    // 1. Missing workspaces.json -> short-circuits before lock with zero dir/lock/file creation
+    const missingRes = await pruneStaleTempWorkspaces({ env: missingEnv })
+    expect(missingRes).toEqual({ ok: true, modified: false, removed: [], kept: [] })
+    expect(existsSync(missingVehHome)).toBe(false)
+    expect(existsSync(join(missingVehHome, 've', '.ve-workspaces.lock'))).toBe(false)
+
+    // 2. Default options branch under strictly isolated temporary VEH_HOME
+    const savedVehHome = process.env.VEH_HOME
+    process.env.VEH_HOME = join(ceiling, 'default-env-veh')
+    try {
+      const defaultRes = await pruneStaleTempWorkspaces()
+      expect(defaultRes).toEqual({ ok: true, modified: false, removed: [], kept: [] })
+      expect(existsSync(join(ceiling, 'default-env-veh'))).toBe(false)
+    } finally {
+      if (savedVehHome === undefined) delete process.env.VEH_HOME
+      else process.env.VEH_HOME = savedVehHome
+    }
+
+    // 3. Corrupted workspaces.json -> Fail-Closed without overwriting on-disk content
+    const corruptVehHome = join(ceiling, 'corrupt-veh')
+    const corruptEnv: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: corruptVehHome }
+    const corruptVeDir = getGlobalVeDir(corruptEnv)
+    await mkdir(corruptVeDir, { recursive: true })
+    const corruptWsPath = join(corruptVeDir, 'workspaces.json')
+    const corruptRaw = '{not-valid-workspaces-json'
+    await writeFile(corruptWsPath, corruptRaw, 'utf8')
+    const corruptRes = await pruneStaleTempWorkspaces({ env: corruptEnv })
+    expect(corruptRes.ok).toBe(false)
+    if (!corruptRes.ok) {
+      expect(corruptRes.corrupt).toBe(true)
+      expect(corruptRes.modified).toBe(false)
+      expect(corruptRes.removed).toEqual([])
+      expect(corruptRes.kept).toEqual([])
+      expect(corruptRes.error.length).toBeGreaterThan(0)
+    }
+    expect(await readFile(corruptWsPath, 'utf8')).toBe(corruptRaw)
+
+    // 4. Clean registry (no stale temp entries) -> zero disk writes (exact mtime/sha preserved)
+    const cleanVehHome = join(ceiling, 'clean-veh')
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: cleanVehHome }
+    const cleanVeDir = getGlobalVeDir(cleanEnv)
+    await mkdir(cleanVeDir, { recursive: true })
+    const realRepo = join(ceiling, 'real-repo')
+    await mkdir(realRepo, { recursive: true })
+    const offlineRealRepo = '/Users/example/external-drive/offline-real-repo'
+    const cleanWsPath = join(cleanVeDir, 'workspaces.json')
+    await writeFile(
+      cleanWsPath,
+      `${JSON.stringify({
+        schema_version: 1,
+        workspaces: [
+          { repo_root: realRepo, last_seen_at: '2026-11-29T23:00:09.906Z' },
+          { repo_root: offlineRealRepo, last_seen_at: '2026-11-29T21:04:02.501Z' },
+        ],
+      }, null, 2)}\n`,
+      { encoding: 'utf8', mode: 0o600 },
+    )
+    const cleanBefore = await snapshotTree(cleanVeDir)
+    const cleanRes = await pruneStaleTempWorkspaces({ env: cleanEnv })
+    expect(cleanRes).toEqual({
+      ok: true,
+      modified: false,
+      removed: [],
+      kept: [
+        { repo_root: realRepo, last_seen_at: '2026-11-29T23:00:09.906Z' },
+        { repo_root: offlineRealRepo, last_seen_at: '2026-11-29T21:04:02.501Z' },
+      ],
+    })
+    expect(await snapshotTree(cleanVeDir)).toEqual(cleanBefore)
+
+    // 5. Polluted registry: removes only missing known ve-* temp paths while preserving
+    //    real repo, offline non-temp repo, and still-existing temp repo; enforces 0o600 & schema v1; idempotent on 2nd run
+    const pollutedVehHome = join(ceiling, 'polluted-veh')
+    const pollutedEnv: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: pollutedVehHome }
+    const pollutedVeDir = getGlobalVeDir(pollutedEnv)
+    await mkdir(pollutedVeDir, { recursive: true })
+    const existingTempRepo = await makeTempDir('ve-existing-temp-')
+    const staleMacTempEntry = {
+      repo_root: '/var/folders/q_/n5_s94257djc8ccp6hzs8f2r0000gp/T/ve-broker-edges-2uGaVU/repo-b',
+      last_seen_at: '2026-11-29T08:35:19.164Z',
+    }
+    const staleTmpEntry = {
+      repo_root: '/tmp/ve-broker-edges-Kgo4XR/repo-b',
+      last_seen_at: '2026-11-29T09:00:00.000Z',
+    }
+    const keptEntries = [
+      { repo_root: realRepo, last_seen_at: '2026-11-29T23:00:09.906Z' },
+      { repo_root: offlineRealRepo, last_seen_at: '2026-11-29T21:04:02.501Z' },
+      { repo_root: existingTempRepo, last_seen_at: '2026-11-29T22:00:00.000Z' },
+    ]
+    const pollutedWsPath = join(pollutedVeDir, 'workspaces.json')
+    await writeFile(
+      pollutedWsPath,
+      `${JSON.stringify({
+        schema_version: 1,
+        workspaces: [keptEntries[0]!, staleMacTempEntry, keptEntries[1]!, staleTmpEntry, keptEntries[2]!],
+      }, null, 2)}\n`,
+      'utf8',
+    )
+
+    const firstPrune = await pruneStaleTempWorkspaces({ env: pollutedEnv })
+    expect(firstPrune).toEqual({
+      ok: true,
+      modified: true,
+      removed: [staleMacTempEntry, staleTmpEntry],
+      kept: keptEntries,
+    })
+    const persisted = JSON.parse(await readFile(pollutedWsPath, 'utf8')) as {
+      schema_version: number
+      workspaces: typeof keptEntries
+    }
+    expect(persisted).toEqual({ schema_version: 1, workspaces: keptEntries })
+    expect((await stat(pollutedWsPath)).mode & 0o777).toBe(0o600)
+
+    // Second run is strictly idempotent with zero writes
+    const afterFirstSnap = await snapshotTree(pollutedVeDir)
+    const secondPrune = await pruneStaleTempWorkspaces({ env: pollutedEnv })
+    expect(secondPrune).toEqual({
+      ok: true,
+      modified: false,
+      removed: [],
+      kept: keptEntries,
+    })
+    expect(await snapshotTree(pollutedVeDir)).toEqual(afterFirstSnap)
+
+    // 6. Custom shouldPrune predicate removes only matching entries
+    const customPrune = await pruneStaleTempWorkspaces({
+      env: pollutedEnv,
+      shouldPrune: entry => entry.repo_root === offlineRealRepo,
+    })
+    expect(customPrune).toEqual({
+      ok: true,
+      modified: true,
+      removed: [keptEntries[1]!],
+      kept: [keptEntries[0]!, keptEntries[2]!],
+    })
   })
 })

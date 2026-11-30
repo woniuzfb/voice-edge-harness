@@ -64,6 +64,12 @@ async function makeRepo(): Promise<string> {
   return dir
 }
 
+async function makeIsolatedEnv(): Promise<NodeJS.ProcessEnv> {
+  const vehHome = await mkdtemp(join(tmpdir(), 've-drafts-home-'))
+  tempDirs.push(vehHome)
+  return { ...process.env, VEH_HOME: vehHome }
+}
+
 afterEach(async () => {
   while (tempDirs.length > 0) {
     await rm(tempDirs.pop()!, { recursive: true, force: true })
@@ -76,10 +82,11 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     expect(slugifyTask('中文需求')).toBe('task')
 
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const fixedNow = new Date('2026-11-28T12:00:00Z')
-    const d1 = await createDraft(repo, 'auth fix', { now: fixedNow })
-    const d2 = await createDraft(repo, 'auth fix', { now: fixedNow })
-    const d3 = await createDraft(repo, 'auth fix', { now: fixedNow })
+    const d1 = await createDraft(repo, 'auth fix', { now: fixedNow, env })
+    const d2 = await createDraft(repo, 'auth fix', { now: fixedNow, env })
+    const d3 = await createDraft(repo, 'auth fix', { now: fixedNow, env })
     expect(d1.draft_id).toBe('2026-11-28_1200_auth_fix')
     expect(d2.draft_id).toBe('2026-11-28_1200_auth_fix_a2')
     expect(d3.draft_id).toBe('2026-11-28_1200_auth_fix_a3')
@@ -116,10 +123,12 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
 
   it('generates single-round and --loop audit prompts for mutable drafts, and rejects --loop on terminal drafts', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'audit target', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
+      env,
     })
 
     // Single-round audit for mutable draft
@@ -149,7 +158,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     }
 
     // Freeze draft, then single-round audit succeeds while --loop is rejected
-    const frozen = await freezeDraft(repo, draft.draft_id)
+    const frozen = await freezeDraft(repo, draft.draft_id, { env })
     expect(frozen.ok).toBe(true)
 
     const frozenSingle = await generateAuditPrompt(repo, draft.draft_id)
@@ -167,15 +176,16 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
 
     // Terminal draft cannot be resumed or frozen again
     expect((await resumeDraft(repo, draft.draft_id)).ok).toBe(false)
-    expect((await freezeDraft(repo, draft.draft_id)).ok).toBe(false)
+    expect((await freezeDraft(repo, draft.draft_id, { env })).ok).toBe(false)
 
     // Missing draft fails audit and freeze
     expect((await generateAuditPrompt(repo, 'no-such-draft')).ok).toBe(false)
-    expect((await freezeDraft(repo, 'no-such-draft')).ok).toBe(false)
+    expect((await freezeDraft(repo, 'no-such-draft', { env })).ok).toBe(false)
   })
 
   it('enforces all 7 freeze gates including placeholders, P0/P1 findings, NEEDS_RECONFIRM, and basis_override_ack hash equality', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'freeze gate check', {
       initialContent: '# Incomplete <placeholder>',
       basisHashes: { 'AGENTS.md': HASH_A },
@@ -310,17 +320,19 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     }
 
     // Freeze fails cleanly when draft still has placeholders
-    const failFreeze = await freezeDraft(repo, draft.draft_id)
+    const failFreeze = await freezeDraft(repo, draft.draft_id, { env })
     expect(failFreeze.ok).toBe(false)
   })
 
   it('rejects PROMPT_HASH_MISMATCH and performs FROZEN -> SUPERSEDED archival and derivation on SUPERSEDE_AND_REVISE', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'supersede flow', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
       now: new Date('2026-11-28T13:00:00Z'),
+      env,
     })
 
     // Direct text revision on mutable draft
@@ -375,7 +387,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     }
 
     // Freeze the draft
-    const frozen = await freezeDraft(repo, draft.draft_id)
+    const frozen = await freezeDraft(repo, draft.draft_id, { env })
     expect(frozen.ok).toBe(true)
     const frozenState = (await readDraftState(repo, draft.draft_id))!
     const shortSha = frozenState.frozen_export_sha256!.slice(0, 8)
@@ -570,8 +582,10 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
 describe('Oracle-1: DRAFT_ONLY header injection & copy-paste heading normalization', () => {
   it('injects DRAFT_ONLY_HEADER on default and custom drafts, stays idempotent with BOM/blank/indent, and rewrites copy-paste ATX headings orthogonally', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const defaultDraft = await createDraft(repo, 'header check', {
       now: new Date('2026-11-28T14:00:00Z'),
+      env,
     })
     const defaultDir = getDraftDir(repo, defaultDraft.draft_id)
     const defaultV1 = await readFile(join(defaultDir, 'versions/v001.md'), 'utf8')
@@ -617,6 +631,7 @@ describe('Oracle-1: DRAFT_ONLY header injection & copy-paste heading normalizati
     const customDraft = await createDraft(repo, 'custom header check', {
       initialContent: preHeaderInput,
       now: new Date('2026-11-28T14:05:00Z'),
+      env,
     })
     const customDir = getDraftDir(repo, customDraft.draft_id)
     const customV1 = await readFile(join(customDir, 'versions/v001.md'), 'utf8')
@@ -652,6 +667,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
 
   it('produces non-self-referential FROZEN_PROOF, keeps vNNN.md immutable, validates schema, and re-freezes with a single proof block', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const bodyWithDocRef = [
       '# Draft: 2026-11-28_1500_proof_test',
       '',
@@ -678,13 +694,14 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
       now: new Date('2026-11-28T15:00:00Z'),
+      env,
     })
     const draftDir = getDraftDir(repo, draft.draft_id)
     const v1BeforeFreeze = await readFile(join(draftDir, 'versions/v001.md'), 'utf8')
 
     // Freeze
     const freezeTime = new Date('2026-11-28T15:05:00Z')
-    const frozen = await freezeDraft(repo, draft.draft_id, { now: freezeTime })
+    const frozen = await freezeDraft(repo, draft.draft_id, { now: freezeTime, env })
     expect(frozen.ok).toBe(true)
     if (!frozen.ok) return
 
@@ -782,6 +799,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
     // Re-freeze derived child draft -> exactly one FROZEN_PROOF block
     const refrozen = await freezeDraft(repo, supRes.state.draft_id, {
       now: new Date('2026-11-28T15:15:00Z'),
+      env,
     })
     expect(refrozen.ok).toBe(true)
     if (!refrozen.ok) return
@@ -793,11 +811,13 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
 
   it('handles legacy FROZEN fallback when frozen_export_sha256 is missing or frozen export file is deleted from disk', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'legacy fallback', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
       now: new Date('2026-11-28T16:00:00Z'),
+      env,
     })
 
     // Mutable draft -> current_version_sha256
@@ -981,11 +1001,13 @@ describe('Oracle-4 & Oracle-5: Gate 4 structured Markdown section heading valida
 describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict protection & terminal integrity', () => {
   it('Oracle-2 (BUG_REPRO): ingests mutable draft disk hash drift in single-round and --loop audit, and enforces version conflict & missing file guards', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'audit drift repro', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
       now: new Date('2026-11-29T01:00:00Z'),
+      env,
     })
     const draftDir = getDraftDir(repo, draft.draft_id)
 
@@ -1081,20 +1103,22 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     expect(missingReviewSync.ok).toBe(false)
     if (!missingReviewSync.ok) expect(missingReviewSync.error).toContain('versions/v003.md')
 
-    const missingFreeze = await freezeDraft(repo, draft.draft_id)
+    const missingFreeze = await freezeDraft(repo, draft.draft_id, { env })
     expect(missingFreeze.ok).toBe(false)
     if (!missingFreeze.ok) expect(missingFreeze.failures[0]).toContain('versions/v003.md')
   })
 
   it('Oracle-3 (BUG_REPRO & PRESERVATION): enforces terminal audit rejection, FROZEN disk integrity, legacy FROZEN fallback, and resumeDraft terminal guard', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'terminal audit checks', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
       now: new Date('2026-11-29T02:00:00Z'),
+      env,
     })
-    const frozen = await freezeDraft(repo, draft.draft_id)
+    const frozen = await freezeDraft(repo, draft.draft_id, { env })
     expect(frozen.ok).toBe(true)
     if (!frozen.ok) return
     const draftDir = getDraftDir(repo, draft.draft_id)
@@ -1202,10 +1226,12 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
 
   it('Oracle-4 (BUG_REPRO): --loop audit prompt locks full ExternalReviewRecord JSON Schema and embeds a schema-valid example', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'loop schema lock', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
+      env,
     })
 
     const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 5 })
@@ -1236,10 +1262,12 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
 
   it('Oracle-5 (BUG_REPRO & PRESERVATION): Gate 3 passes multi-round --loop closure when current version has valid READY, and blocks when current version is only FIX_BEFORE_FREEZE', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'multi round closure', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
+      env,
     })
     const draftDir = getDraftDir(repo, draft.draft_id)
     const v1Hash = draft.current_version_sha256
@@ -1291,7 +1319,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     const v2Hash = revised.state.current_version_sha256
 
     // Without a current-version READY review, historical unclosed P0/P1 MUST block freeze
-    const blockedNoReady = await freezeDraft(repo, draft.draft_id)
+    const blockedNoReady = await freezeDraft(repo, draft.draft_id, { env })
     expect(blockedNoReady.ok).toBe(false)
     if (!blockedNoReady.ok) {
       expect(blockedNoReady.failures.some(f => f.includes('historical blocking P0 finding F-01'))).toBe(true)
@@ -1307,7 +1335,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       findings: [],
     })
     await writeFile(join(draftDir, 'reviews', `${r2FixOnly.review_id}.json`), JSON.stringify(r2FixOnly, null, 2))
-    const blockedFixOnly = await freezeDraft(repo, draft.draft_id)
+    const blockedFixOnly = await freezeDraft(repo, draft.draft_id, { env })
     expect(blockedFixOnly.ok).toBe(false)
 
     // Add valid current-version READY review -> Gate 3 passes with zero false negatives
@@ -1331,7 +1359,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       ],
     })
     await writeFile(join(draftDir, 'reviews', `${r3Ready.review_id}.json`), JSON.stringify(r3Ready, null, 2))
-    const frozenOk = await freezeDraft(repo, draft.draft_id)
+    const frozenOk = await freezeDraft(repo, draft.draft_id, { env })
     expect(frozenOk.ok).toBe(true)
 
     // Preservation: historical review with FIXED/REJECTED P0/P1 and OPEN P2 does NOT block even without current READY
@@ -1382,10 +1410,12 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
 
   it('Oracle-6 (BUG_REPRO): enforces malformed JSON/Schema fail-fast, NEEDS_RECONFIRM persistence, current-version conservative union, and reviseDraft schema guards', async () => {
     const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'gate3 strict priority', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
+      env,
     })
     const draftDir = getDraftDir(repo, draft.draft_id)
     const v1Hash = draft.current_version_sha256
@@ -1533,7 +1563,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
         rationale: '',
       }],
     }), 'utf8')
-    const malformedFreeze = await freezeDraft(repo, draft.draft_id)
+    const malformedFreeze = await freezeDraft(repo, draft.draft_id, { env })
     expect(malformedFreeze.ok).toBe(false)
     if (!malformedFreeze.ok) {
       const joined = malformedFreeze.failures.join('\n')
@@ -1574,14 +1604,15 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
 
     // 6. freezeDraft succeeds cleanly when reviews/ directory is absent
     await rm(join(draftDir, 'reviews'), { recursive: true, force: true })
-    const freezeNoReviewsDir = await freezeDraft(repo, draft.draft_id)
+    const freezeNoReviewsDir = await freezeDraft(repo, draft.draft_id, { env })
     expect(freezeNoReviewsDir.ok).toBe(true)
   })
 
   it('BUG_REPRO & PRESERVATION (Oracle-1): Fail-Closes all 5 readDraftStateUnlocked callers and readDraftState/readDraftReviews on corrupted JSON/schema', async () => {
     const repo = await mkdtemp(join(tmpdir(), 've-draft-corrupt-state-'))
     tempDirs.push(repo)
-    const draft = await createDraft(repo, 'corrupt state defense')
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'corrupt state defense', { env })
     const draftDir = getDraftDir(repo, draft.draft_id)
     const statePath = join(draftDir, 'state.json')
 
@@ -1592,7 +1623,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect((await resumeDraft(repo, draft.draft_id)).ok).toBe(false)
     expect((await generateAuditPrompt(repo, draft.draft_id)).ok).toBe(false)
     expect((await reviseDraft(repo, draft.draft_id, 'fix')).ok).toBe(false)
-    expect((await freezeDraft(repo, draft.draft_id)).ok).toBe(false)
+    expect((await freezeDraft(repo, draft.draft_id, { env })).ok).toBe(false)
 
     // Schema-invalid state.json (missing/bad fields)
     await writeFile(statePath, JSON.stringify({ schema_version: 2, draft_id: draft.draft_id, status: 'UNKNOWN' }), 'utf8')
