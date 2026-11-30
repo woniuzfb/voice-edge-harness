@@ -44,7 +44,7 @@
 采用 **Lead + 2 位只读对比评审员（并发独立双审、强制并发交叉质询，共同绑定同一对 `a_attempt_id` / `b_attempt_id`）**；遇 `ambiguous relay routing` 不自动降级串行。因两位评审员职责维度互斥（维度 1–4 与维度 5–7 分工隔离），**本场景不适用同对象双审的零缺陷豁免条款**，即便双方各自 0 缺陷，仍必须强制执行 1 轮并发交叉质询（含抽查对方通过项与跨维度核验）：
 
 1. **`comparator-arch-correctness`（只读，并行唤醒）**：负责维度 1–4（冻结证据根因核验、通道/写入安全、架构与不变量深度、全链路未修改调用方边界与有界终态）。
-2. **`comparator-tests-ironrules`（只读，并行唤醒）**：负责维度 5–7（同构沙箱实跑静态检查与自测、分类交叉测试三分法定性、侵入度与目标仓库 `AGENTS.md` 基线合规）。
+2. **`comparator-tests-ironrules`（只读，并行唤醒）**：负责维度 5–7（同构沙箱实跑单元测试、类型检查与目标仓 Linter / pre-commit 等效只读静态检查、分类交叉测试三分法定性、侵入度与目标仓库 `AGENTS.md` 基线合规）。
 
 ---
 
@@ -59,7 +59,7 @@
    - 移植纪律：只复制测试与夹具，严禁夹带源实现辅助函数或削弱断言；
    - 所有 `BLACK_BOX_PORTABLE` 交叉失败项按 **`REAL_DEFECT` / `INCOMPATIBLE_TEST` / `CONTRACT_DIFF`** 三分法定性。
 6. **维度 6 — 工程侵入度与代码简洁性**（仅非 `BASE_MISMATCH` 时评判）。
-7. **维度 7 — 目标仓库 `AGENTS.md` 与基线合规性**（相对基线不新增 Error/Warning、不新增规避性抑制、零隐私/凭据/无关路径）。
+7. **维度 7 — 目标仓库 `AGENTS.md` 与基线合规性**：`comparator-tests-ironrules` 必须在同构沙箱中以只读方式显式实跑 `task_contract.frozen.md` 锁定的目标仓 Linter / 格式化校验与 pre-commit 等效只读静态检查（因安全红线严禁执行 `git commit`，绝不可依赖提交钩子兜底），核验相对基线 0 新增 Error/Warning、禁止新增规避性 lint 抑制注释、不得静默跳过，且零隐私/凭据/无关路径。
 8. **维度 8 — 最终裁决（严格五选一，显式绑定 Attempt ID）与阶段 5 执行指引**：
    - **`ADOPT_A`**：采纳 `a_attempt_id`（维度 2–7 为 0 未决 P0/P1；若 `evidence_gap: true` 则阶段 5 须补证据或人工豁免），阶段 5 保留其 `pre_pass_report` 签核进入授权终验；
    - **`ADOPT_B`**（**`BASE_MISMATCH` 时禁用**）：明确指定采纳 `b_attempt_id`（0 未决 P0/P1），阶段 5 由 Worker 按四层路径安全规则重放 **`attempts[attempt_id == b_attempt_id].changes[]`** 导入并登记新 `attempt_id`，原签核失效并重跑双审与本地门禁后再终验；

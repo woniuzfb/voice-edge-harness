@@ -677,4 +677,50 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       failures: [],
     })).toBe('VE Draft Gate Check PASSED for d-fmt [DRAFTING, v002, versions/v002.md]: all freeze gates passed.')
   })
+
+  it('BUG_REPRO & PRESERVATION: active draft prompt adds language-agnostic lint/pre-commit DoD guidance while standby omits it', () => {
+    const repo = '/tmp/ve-handler-lint-guidance-repo'
+    const globalVeDir = '/tmp/ve-handler-lint-guidance-veh/ve'
+
+    const activePrompt = buildForemanFollowupPrompt({
+      headline: 'Active draft d-lint',
+      repoRoot: repo,
+      globalVeDir,
+      draftId: 'd-lint',
+      draftDir: getDraftDir(repo, 'd-lint'),
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 0,
+    })
+
+    // BUG_REPRO: active draft prompt guides Foreman to extract concrete executable test/typecheck/lint/pre-commit commands
+    expect(activePrompt).toContain('Executable verification commands in DoD (language-agnostic)')
+    expect(activePrompt).toContain('AGENTS.md')
+    expect(activePrompt).toContain('Linter / pre-commit equivalent read-only static check commands')
+    expect(activePrompt).toContain('git commit')
+    expect(activePrompt).toContain('never rely on commit hooks as a fallback')
+
+    // Language-agnostic guardrail: no single-repo linter command hardcoding
+    for (const forbidden of ['oxlint', 'pnpm run lint', 'run-oxlint', '.oxlintrc']) {
+      expect(activePrompt.toLowerCase()).not.toContain(forbidden)
+    }
+
+    // PRESERVATION: 7 Hard Redlines, ve_check_draft loop, and /tmp/ fence remain intact
+    expect(activePrompt).toContain('7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):')
+    expect(activePrompt).toContain('ve_check_draft')
+    expect(activePrompt).toContain('Markdown fenced code block')
+
+    // PRESERVATION: standby intake mode omits active-draft-only DoD guidance while keeping redlines and /tmp/ fence
+    const standbyPrompt = buildForemanFollowupPrompt({
+      headline: 'Standby intake',
+      repoRoot: repo,
+      globalVeDir,
+      pendingProposalCount: 0,
+    })
+    expect(standbyPrompt).toContain('standby intake mode')
+    expect(standbyPrompt).not.toContain('Executable verification commands in DoD (language-agnostic)')
+    expect(standbyPrompt).not.toContain('Linter / pre-commit equivalent read-only static check commands')
+    expect(standbyPrompt).not.toContain('ve_check_draft')
+    expect(standbyPrompt).toContain('7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):')
+    expect(standbyPrompt).toContain('Markdown fenced code block')
+  })
 })

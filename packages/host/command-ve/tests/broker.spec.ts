@@ -182,7 +182,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     const beforeVeh = await snapshotTree(vehHome)
     const beforeRepo = await snapshotTree(repo)
     const snap = await getVeStatus(repo, env)
-    expect(snap.seedVersion).toBe('2.6.0')
+    expect(snap.seedVersion).toBe('2.7.0')
     expect(snap.activeDrafts.length).toBe(1)
     expect(snap.pendingProposalCount).toBe(1)
     expect(await snapshotTree(vehHome)).toEqual(beforeVeh)

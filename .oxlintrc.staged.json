@@ -9,6 +9,7 @@
     "**/node_modules/**",
     "**/.sessions/**",
     ".claude/**",
+    ".memory/**",
     "**/.doc-typecheck-*/**",
     "**/.node-next-types-*/**",
     "website/.generated/**",

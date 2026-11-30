@@ -48,7 +48,11 @@
    | **`PRESERVATION`** | **必须 PASS** | **必须继续 PASS** | 破坏既有保护机制的 Mutation 副本**必须 FAIL** |
    | **`<专项回归/哨兵>`** | 基线暴露缺口或 N/A | **全量 PASS（0 静默跳过）** | 覆盖真实边界与隐私/合规检查 |
 
-   - **静态检查与合规口径**：遵循目标仓库 `AGENTS.md`，相对阶段 0 基线不新增 Error/Warning、不新增规避性 lint/type 抑制注释、不引入真实隐私/凭据/无关路径；重型检查（如 `pyright`）严禁 `subprocess.run(..., timeout=...)` 套壳，通过 `/tmp/ve_pyright.lock` 互斥且缓存重定向至临时目录。
+   - **目标仓具体可执行检查命令（包工头须从目标仓 `AGENTS.md` / 构建与 hook 配置提取，不得仅写泛化口号）**：
+     - 单元测试：`<目标仓具体可执行单元测试命令>`
+     - 类型检查：`<目标仓具体可执行类型检查命令>`
+     - Linter / 格式化校验及 pre-commit 等效只读静态检查：`<目标仓具体可执行 Linter 与 pre-commit 等效只读静态检查命令>`
+   - **静态检查与合规口径（跨仓语言无关）**：遵循目标仓库 `AGENTS.md`；因安全红线严禁执行 `git commit`，绝不可依赖提交钩子兜底，凡涉及代码或配置改动，里程碑 B 结束前与阶段 3 本地门禁必须以只读方式显式执行上述目标仓测试、类型检查与 Linter / pre-commit 等效只读静态检查；严格要求相对阶段 0 基线 0 新增 Error/Warning、禁止新增规避性 lint/type 抑制注释、不得静默跳过、不引入真实隐私/凭据/无关路径；重型检查（如 `pyright`）严禁 `subprocess.run(..., timeout=...)` 套壳，通过 `/tmp/ve_pyright.lock` 互斥且缓存重定向至临时目录。
 6. **硬性红线（受 `CONSTITUTION.md` 保护）**：
    - **写入白名单**：仅允许修改 `<白名单路径>`；Lead 对源码与测试永久只读；严禁修改外部仓库、全局 `~/.veh/ve/` 或 `CONSTITUTION.md`。
    - **Git 与服务零污染**：未获明确授权严禁 `git add/stage/reset/restore/commit/push/checkout/clean/stash/worktree`；严禁暂存或提交 `.memory/`；严禁未经授权启停本地服务。
@@ -100,8 +104,8 @@
 - 按各自 ≤ 3 轮上限完成**并行独立双审**双 `APPROVE`：当两位审员审查同一对象、双方结论一致（均 `APPROVE`）且均无有效问题（0 个 P0/P1/P2 且无分歧/待证实项）时，免除无意义的交叉质询轮次直接收敛进入下一阶段；只要双方结论不一致，或任一方提出任意 P0/P1/P2 有效问题/待证实项，必须照常执行 **1 轮并发交叉质询**去重与核验，严禁跳过（`P0/P1` 与经交叉质询确认的真实、低成本、不扩范围 `P2` 均须修复；仅纯主观风格偏好或超范围 `P2` 说明理由标 `REJECTED / DEFERRED`）。
 
 #### 阶段 3：源码/测试只读本地门禁、最后阶段 Fresh-Pair 终验审查与 `PASS` 前不可变快照
-- 缓存重定向至 `/tmp` run 级缓存目录，核验工作树源码/测试 SHA-256 一致且相对 `Base A` 改动 100% 落入白名单（失败回流计入里程碑 B 熔断）；
-- **最后阶段 Fresh-Pair 终验审查（本地门禁全绿后、`02_team_pre_pass.md` 冻结前）**：Team Lead 派发 **2 个全新上下文、严格只读且禁止再派生子代理的审员**（`reviewer-arch-r<k>` + `reviewer-exec-r<k>`，必读只读已决决策账本 `01_milestone_a_design.md`）执行**并行独立审查**（上限 ≤ 3 轮）——若两位审员对同一对象均 `APPROVE` 且 0 个 P0/P1/P2、无分歧/待证实项则免除交叉质询直接通过，否则强制执行 **1 轮并发交叉质询**；查出 `P0/P1` 则回流 Worker 修复并重过本地门禁后再换新 Fresh-Pair 复验，查出经交叉质询确认的真实 `P2` 同样一并修复后轻复核收口（仅主观风格或超范围 `P2` 说明理由标 `REJECTED / DEFERRED`）；通过后落盘不可变快照 **`.memory/report/<run_id>/02_team_pre_pass.md`**，追加 `manifest.json -> attempts[]`（含独立 `attempt_id`、`candidate: "A"` 与 `tree_sha256`）。
+- 缓存重定向至 `/tmp` run 级缓存目录，核验工作树源码/测试 SHA-256 一致且相对 `Base A` 改动 100% 落入白名单；凡涉及代码或配置改动，**必须以只读方式显式执行 §1.5 锁定的目标仓单元测试、类型检查与 Linter / pre-commit 等效只读静态检查命令**（因安全红线严禁执行 `git commit`，绝不可依赖提交钩子兜底；相对阶段 0 基线 0 新增 Error/Warning、禁止新增规避性 lint 抑制注释、不得静默跳过；任一失败回流计入里程碑 B 熔断）；
+- **最后阶段 Fresh-Pair 终验审查（本地门禁全绿后、`02_team_pre_pass.md` 冻结前）**：Team Lead 派发 **2 个全新上下文、严格只读且禁止再派生子代理的审员**（`reviewer-arch-r<k>` + `reviewer-exec-r<k>`，必读只读已决决策账本 `01_milestone_a_design.md`）执行**并行独立审查**（上限 ≤ 3 轮），其中 `reviewer-exec-r<k>` 必须核验并按需实跑 §1.5 三类实测命令（含 Linter / pre-commit 等效只读静态检查）证据——若两位审员对同一对象均 `APPROVE` 且 0 个 P0/P1/P2、无分歧/待证实项则免除交叉质询直接通过，否则强制执行 **1 轮并发交叉质询**；查出 `P0/P1` 则回流 Worker 修复并重过本地门禁后再换新 Fresh-Pair 复验，查出经交叉质询确认的真实 `P2` 同样一并修复后轻复核收口（仅主观风格或超范围 `P2` 说明理由标 `REJECTED / DEFERRED`）；通过后落盘不可变快照 **`.memory/report/<run_id>/02_team_pre_pass.md`**（必须完整记录测试、类型检查与 Linter / pre-commit 等效只读静态检查三类实测命令与结果），追加 `manifest.json -> attempts[]`（含独立 `attempt_id`、`candidate: "A"` 与 `tree_sha256`）。
 
 #### 阶段 4：Collector 采集校验 B 与并行独立双审对比（只出裁决，禁改权重、禁读 `03`/`05`/`06`）
 1. 若 `degraded-solo` 失败或违规派生子代理：记 `comparison_status: "DEGRADED_FAILED" | "DEGRADED_PROTOCOL_VIOLATION"`、**`verdict: "SKIPPED"`、`selected_candidate: "A"`、`selected_attempt_id: "<a_attempt_id>"`**（**绝不记为 `ADOPT_A`**），跳过对比进入阶段 5；否则由 Lead Collector 按四层 `lstat` 路径安全规则并**排除 `.ve_input/`、`.degraded_out/` 与缓存目录**登记 B 的独立 Attempt（含唯一 `b_attempt_id`、`tree_sha256` 与 `changes[]`）采集入库，记录 `runtime_meta.agents[]` 并清理沙箱。

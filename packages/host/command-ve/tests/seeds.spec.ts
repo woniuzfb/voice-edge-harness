@@ -98,8 +98,8 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(report.actions['00-kickoff.md']).toBe('sidecar')
   })
 
-  it('defaults to SEED_VERSION 2.6.0 with bundled Oracle-1/3/4/5 seed contracts and upgrades 2.0.0 baselines without seedOverrides', async () => {
-    expect(SEED_VERSION).toBe('2.6.0')
+  it('defaults to SEED_VERSION 2.7.0 with bundled Oracle-1/3/4/5 seed contracts and upgrades 2.0.0 baselines without seedOverrides', async () => {
+    expect(SEED_VERSION).toBe('2.7.0')
 
     const assertBundledKickoffRedlines = (content: string): void => {
       expect(content).toContain('versions/vNNN.md')
@@ -128,14 +128,14 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
       expect(content).not.toContain('唯一允许的轻读取范围')
     }
 
-    // 1. Default zero-option ensureSeeds(targetDir) uses SEED_VERSION 2.6.0 and real bundled seeds
+    // 1. Default zero-option ensureSeeds(targetDir) uses SEED_VERSION 2.7.0 and real bundled seeds
     const freshDir = await mkdtemp(join(tmpdir(), 've-seeds-default-'))
     tempDirs.push(freshDir)
     const freshReport = await ensureSeeds(freshDir)
-    expect(freshReport.seedVersion).toBe('2.6.0')
+    expect(freshReport.seedVersion).toBe('2.7.0')
     expect(freshReport.sidecars).toEqual([])
     const freshMeta = await readSeedMeta(freshDir)
-    expect(freshMeta?.seed_version).toBe('2.6.0')
+    expect(freshMeta?.seed_version).toBe('2.7.0')
     expect(freshMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
 
     const freshKickoff = await readFile(join(freshDir, '00-kickoff.md'), 'utf8')
@@ -235,7 +235,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
       '',
     ].join('\n')
 
-    // 2. Unmodified 2.0.0 00-kickoff.md upgrades in place to 2.6.0 while CONSTITUTION.md is NEVER overwritten
+    // 2. Unmodified 2.0.0 00-kickoff.md upgrades in place to 2.7.0 while CONSTITUTION.md is NEVER overwritten
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v200-upgrade-'))
     tempDirs.push(upgradeDir)
     await ensureSeeds(upgradeDir)
@@ -257,18 +257,18 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const upgradeReport = await ensureSeeds(upgradeDir)
-    expect(upgradeReport.seedVersion).toBe('2.6.0')
+    expect(upgradeReport.seedVersion).toBe('2.7.0')
     expect(upgradeReport.actions['00-kickoff.md']).toBe('upgraded')
     const upgradedKickoff = await readFile(join(upgradeDir, '00-kickoff.md'), 'utf8')
     assertBundledKickoffRedlines(upgradedKickoff)
     expect(upgradeReport.actions[CONSTITUTION_FILE]).toBe('sidecar')
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
-    expect(existsSync(join(upgradeDir, 'CONSTITUTION.seed-v2.6.0.md'))).toBe(true)
+    expect(existsSync(join(upgradeDir, 'CONSTITUTION.seed-v2.7.0.md'))).toBe(true)
     const upgradedMeta = await readSeedMeta(upgradeDir)
-    expect(upgradedMeta?.seed_version).toBe('2.6.0')
+    expect(upgradedMeta?.seed_version).toBe('2.7.0')
     expect(upgradedMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
 
-    // 3. User-edited 2.0.0 00-kickoff.md is preserved and real bundled 2.6.0 is written to 00-kickoff.seed-v2.6.0.md
+    // 3. User-edited 2.0.0 00-kickoff.md is preserved and real bundled 2.7.0 is written to 00-kickoff.seed-v2.7.0.md
     const editedDir = await mkdtemp(join(tmpdir(), 've-seeds-v200-edited-'))
     tempDirs.push(editedDir)
     await ensureSeeds(editedDir)
@@ -289,11 +289,91 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const editedReport = await ensureSeeds(editedDir)
-    expect(editedReport.seedVersion).toBe('2.6.0')
+    expect(editedReport.seedVersion).toBe('2.7.0')
     expect(editedReport.actions['00-kickoff.md']).toBe('sidecar')
-    expect(editedReport.sidecars).toEqual(['00-kickoff.seed-v2.6.0.md'])
+    expect(editedReport.sidecars).toEqual(['00-kickoff.seed-v2.7.0.md'])
     expect(await readFile(join(editedDir, '00-kickoff.md'), 'utf8')).toBe(userEditedKickoff)
-    const sidecarKickoff = await readFile(join(editedDir, '00-kickoff.seed-v2.6.0.md'), 'utf8')
+    const sidecarKickoff = await readFile(join(editedDir, '00-kickoff.seed-v2.7.0.md'), 'utf8')
     assertBundledKickoffRedlines(sidecarKickoff)
+  })
+
+  it('BUG_REPRO & PRESERVATION: all 4 seeds/templates enforce language-agnostic lint/pre-commit gates without single-repo hardcoding', async () => {
+    const targetDir = await mkdtemp(join(tmpdir(), 've-seeds-lint-contract-'))
+    tempDirs.push(targetDir)
+
+    const report = await ensureSeeds(targetDir)
+    expect(report.seedVersion).toBe('2.7.0')
+
+    const fourSeedPaths = [
+      '01-prompt-spec.md',
+      '02-team-workflow.md',
+      'templates/team-task-prompt.template.md',
+      'templates/compare-team-vs-degraded.template.md',
+    ] as const
+
+    const forbiddenRepoHardcodes = [
+      'oxlint',
+      'pnpm run lint',
+      'run-oxlint',
+      '.oxlintrc',
+      'eslint',
+      'ruff',
+      'flake8',
+    ] as const
+
+    const contents: Record<(typeof fourSeedPaths)[number], string> = {
+      '01-prompt-spec.md': await readFile(join(targetDir, '01-prompt-spec.md'), 'utf8'),
+      '02-team-workflow.md': await readFile(join(targetDir, '02-team-workflow.md'), 'utf8'),
+      'templates/team-task-prompt.template.md': await readFile(
+        join(targetDir, 'templates/team-task-prompt.template.md'),
+        'utf8',
+      ),
+      'templates/compare-team-vs-degraded.template.md': await readFile(
+        join(targetDir, 'templates/compare-team-vs-degraded.template.md'),
+        'utf8',
+      ),
+    }
+
+    // BUG_REPRO (incl. P2-2): every one of the 4 seeds/templates explicitly enforces all 4 invariants
+    for (const relPath of fourSeedPaths) {
+      const text = contents[relPath]
+      expect(text, `${relPath} must mention forbidden git commit`).toContain('git commit')
+      expect(text, `${relPath} must require read-only Linter execution`).toContain('Linter')
+      expect(text, `${relPath} must require pre-commit equivalent check`).toContain('pre-commit')
+      expect(text, `${relPath} must require read-only mode`).toContain('只读')
+      expect(text, `${relPath} must enforce 0 new Error/Warning vs baseline`).toContain('0 新增 Error/Warning')
+      expect(text, `${relPath} must forbid evasive lint suppression comments`).toMatch(/禁止新增规避性 lint(?:\/type)? 抑制注释/u)
+      expect(text, `${relPath} must forbid silent skipping`).toContain('不得静默跳过')
+
+      const lower = text.toLowerCase()
+      for (const forbidden of forbiddenRepoHardcodes) {
+        expect(lower, `${relPath} must stay language-agnostic and omit ${forbidden}`).not.toContain(forbidden)
+      }
+    }
+
+    // Per-file role & artifact obligations
+    expect(contents['01-prompt-spec.md']).toContain('具体可执行的测试、类型检查与 Linter')
+    expect(contents['01-prompt-spec.md']).toContain('不得仅写泛化口号')
+
+    expect(contents['02-team-workflow.md']).toContain('reviewer-exec-r<k>')
+    expect(contents['02-team-workflow.md']).toContain('02_team_pre_pass.md')
+    expect(contents['02-team-workflow.md']).toContain('三类实测命令与结果')
+
+    expect(contents['templates/team-task-prompt.template.md']).toContain('目标仓具体可执行检查命令')
+    expect(contents['templates/team-task-prompt.template.md']).toContain('<目标仓具体可执行 Linter 与 pre-commit 等效只读静态检查命令>')
+    expect(contents['templates/team-task-prompt.template.md']).toContain('02_team_pre_pass.md')
+    expect(contents['templates/team-task-prompt.template.md']).toContain('三类实测命令与结果')
+
+    expect(contents['templates/compare-team-vs-degraded.template.md']).toContain('comparator-tests-ironrules')
+    expect(contents['templates/compare-team-vs-degraded.template.md']).toContain('维度 7')
+
+    // PRESERVATION: CONSTITUTION.md remains excluded from meta.json and untouched on re-run
+    const meta = await readSeedMeta(targetDir)
+    expect(meta?.files[CONSTITUTION_FILE]).toBeUndefined()
+    const customConstitution = '# Custom user constitution preserved across 2.7.0\n'
+    await writeFile(join(targetDir, CONSTITUTION_FILE), customConstitution, 'utf8')
+    const rerun = await ensureSeeds(targetDir)
+    expect(rerun.actions[CONSTITUTION_FILE]).toBe('sidecar')
+    expect(await readFile(join(targetDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
   })
 })

@@ -474,7 +474,7 @@ export function findUnresolvedPlaceholders(content: string): readonly Unresolved
               || isTemplateAsciiSlotPlaceholder(token)
             ) {
               lineHits.push({
-                pos: segment.start + (match.index ?? 0),
+                pos: segment.start + match.index,
                 hit: { line: lineIdx + 1, token, context },
               })
             }
@@ -492,7 +492,7 @@ export function findUnresolvedPlaceholders(content: string): readonly Unresolved
     const proseLine = proseParts.join('')
     for (const match of proseLine.matchAll(PROSE_ANGLE_TOKEN_PATTERN)) {
       const token = match[0]
-      const absStart = match.index ?? 0
+      const absStart = match.index
       const inner = token.slice(1, -1)
 
       if (SAFE_HTML_TAG_PATTERN.test(token)) continue

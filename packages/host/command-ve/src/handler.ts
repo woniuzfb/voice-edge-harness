@@ -137,6 +137,12 @@ export function buildForemanFollowupPrompt(params: {
       `  - Active draft directory: ${params.draftDir} (state.json, decisions.jsonl, ${params.versionFile})`,
       `  - Immutable draft versions (STRICT): NEVER edit or overwrite any existing \`versions/vNNN.md\` in place (including \`${params.versionFile}\`); any draft refinement or revision MUST create the next immutable version \`versions/v(NNN+1).md\` (preserving the \`DRAFT_ONLY\` header) and update \`state.json\` accordingly (or advance via \`/ve revise ${params.draftId} <instruction_or_review_path>\`).`,
       `  - Per-round gate self-check (MANDATORY): after generating or revising \`versions/vNNN.md\` and updating \`state.json\`, BEFORE reporting back to the user, you MUST call the read-only tool \`ve_check_draft\` (single source of truth shared with \`/ve freeze\`, passing \`draft_id: "${params.draftId}"\`) to validate all 7 freeze gates + Draft Execution Guard. Calling read-only \`ve_check_draft\` does NOT violate Hard Redline #2 (\`NEVER run tests or reproduction commands\`). If any fixable gate violation is reported, immediately write the next immutable \`versions/v(NNN+1).md\`, sync \`state.json\`, and re-run \`ve_check_draft\` until cleared before replying (record only genuine user-decision items in \`open_blockers\`).`,
+      [
+        '  - Executable verification commands in DoD (language-agnostic): after reading repo `AGENTS.md`,',
+        'build scripts, and hook configs read-only, write concrete executable test, typecheck, and',
+        'Linter / pre-commit equivalent read-only static check commands into the draft DoD',
+        '(since `git commit` is forbidden, never rely on commit hooks as a fallback).',
+      ].join(' '),
       `- ${proposalLine}`,
       `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve check ${params.draftId}\`, \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve revise ${params.draftId} <instruction_or_review_path>\`, or \`/ve freeze ${params.draftId}\`.`,
     ]

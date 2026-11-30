@@ -199,6 +199,7 @@ export const longProbe = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 +
       throw new Error('.oxlintrc.json must contain an overrides array')
     }
     expect(parsed.ignorePatterns).toEqual(expect.arrayContaining([
+      '.memory/**',
       'packages/typert/generator/tests/fixtures/type-model/**',
     ]))
     const stylisticOverride = parsed.overrides.find((value: unknown) =>
@@ -404,6 +405,7 @@ export function unrelatedRead(): void {
       extends: ['./.oxlintrc.json'],
       options: { typeAware: false },
     })
+    expect(stagedConfig.ignorePatterns).toEqual(expect.arrayContaining(['.memory/**']))
     expect(stagedConfig.ignorePatterns).not.toContain('packages/typert/generator/tests/fixtures/type-model/**')
 
     const suffix = randomUUID()
@@ -500,4 +502,104 @@ export function unrelatedRead(): void {
     },
     90_000,
   )
+
+  it('ignores .memory degraded-review snapshots in main and staged configs while failing if .memory/** is removed', async () => {
+    const suffix = randomUUID()
+    const snapshotPkgRoot = '.memory/DEGRADED_REVIEW/synthetic-snapshot/files/packages/host/fake-pkg'
+    const snapshotSrcDir = join(repositoryRoot, snapshotPkgRoot, 'src')
+    const snapshotTsPath = `${snapshotPkgRoot}/src/index.ts`
+    const snapshotTsxPath = `${snapshotPkgRoot}/src/view.tsx`
+    const mutatedMainConfig = `.oxlintrc.mutated-main-${suffix}.json`
+    const mutatedStagedConfig = `.oxlintrc.mutated-staged-${suffix}.json`
+
+    const readParsedConfig = async (filename: string): Promise<Record<string, unknown>> => {
+      const fullPath = join(repositoryRoot, filename)
+      const parsedResult = parseConfigFileTextToJson(fullPath, await readFile(fullPath, 'utf8'))
+      if (parsedResult.error !== undefined) {
+        throw new Error(flattenDiagnosticMessageText(parsedResult.error.messageText, '\n'))
+      }
+      const config: unknown = parsedResult.config
+      if (!isRecord(config) || !isUnknownArray(config.ignorePatterns)) {
+        throw new Error(`${filename} must contain an ignorePatterns array`)
+      }
+      return config
+    }
+
+    try {
+      await mkdir(snapshotSrcDir, { recursive: true })
+      await writeFile(join(repositoryRoot, snapshotPkgRoot, 'tsconfig.json'), JSON.stringify({
+        compilerOptions: { noEmit: true },
+        include: ['src/**/*.ts', 'src/**/*.tsx'],
+        references: [{ path: '../../../vendor/nonexistent-pkg' }],
+      }, null, 2))
+      await writeFile(
+        join(repositoryRoot, snapshotTsPath),
+        '// oxlint-disable-next-line no-console\nexport const snapshotValue = 1\n',
+      )
+      await writeFile(
+        join(repositoryRoot, snapshotTsxPath),
+        "// oxlint-disable-next-line no-console\nexport function SnapshotView(): string {\n  return 'snapshot'\n}\n",
+      )
+
+      const mainResult = runRepositoryOxlint([
+        '--format', 'unix', '--deny-warnings', '--no-error-on-unmatched-pattern',
+        '.memory', snapshotTsPath, snapshotTsxPath,
+      ])
+      const mainOutput = normalizedOutput(mainResult)
+      expect(mainResult.error).toBeUndefined()
+      expect(mainResult.status, mainOutput).toBe(0)
+      expect(mainOutput).not.toContain('tsconfig-error')
+      expect(mainOutput).not.toContain('Unused oxlint-disable directive')
+
+      const stagedResult = runRepositoryOxlint([
+        '--config', '.oxlintrc.staged.json', '--format', 'unix', '--deny-warnings', '--no-error-on-unmatched-pattern',
+        snapshotTsPath, snapshotTsxPath,
+      ])
+      const stagedOutput = normalizedOutput(stagedResult)
+      expect(stagedResult.error).toBeUndefined()
+      expect(stagedResult.status, stagedOutput).toBe(0)
+      expect(stagedOutput).not.toContain('Unused oxlint-disable directive')
+
+      const mainConfig = await readParsedConfig('.oxlintrc.json')
+      const mainIgnore = isUnknownArray(mainConfig.ignorePatterns)
+        ? mainConfig.ignorePatterns.filter(pattern => pattern !== '.memory/**')
+        : []
+      await writeFile(
+        join(repositoryRoot, mutatedMainConfig),
+        JSON.stringify({ ...mainConfig, ignorePatterns: mainIgnore }),
+      )
+
+      const mutatedMainResult = runRepositoryOxlint([
+        '--config', mutatedMainConfig, '--format', 'unix', snapshotTsPath,
+      ])
+      const mutatedMainOutput = normalizedOutput(mutatedMainResult)
+      expect(mutatedMainResult.error).toBeUndefined()
+      expect(mutatedMainResult.status, mutatedMainOutput).not.toBe(0)
+      expect(mutatedMainOutput).toContain('typescript(tsconfig-error)')
+
+      const stagedConfig = await readParsedConfig('.oxlintrc.staged.json')
+      const stagedIgnore = isUnknownArray(stagedConfig.ignorePatterns)
+        ? stagedConfig.ignorePatterns.filter(pattern => pattern !== '.memory/**')
+        : []
+      await writeFile(
+        join(repositoryRoot, mutatedStagedConfig),
+        JSON.stringify({ ...stagedConfig, ignorePatterns: stagedIgnore }),
+      )
+
+      const mutatedStagedResult = runRepositoryOxlint([
+        '--config', mutatedStagedConfig, '--format', 'unix', '--deny-warnings',
+        snapshotTsPath, snapshotTsxPath,
+      ])
+      const mutatedStagedOutput = normalizedOutput(mutatedStagedResult)
+      expect(mutatedStagedResult.error).toBeUndefined()
+      expect(mutatedStagedResult.status, mutatedStagedOutput).not.toBe(0)
+      expect(mutatedStagedOutput).toContain('Unused oxlint-disable directive')
+    } finally {
+      await Promise.all([
+        rm(join(repositoryRoot, '.memory'), { recursive: true, force: true }),
+        rm(join(repositoryRoot, mutatedMainConfig), { force: true }),
+        rm(join(repositoryRoot, mutatedStagedConfig), { force: true }),
+      ])
+    }
+  }, 90_000)
 })
