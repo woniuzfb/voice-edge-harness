@@ -51,6 +51,12 @@ kind: "package-reference"
 | `/ve review [--include-deferred]` | 扫描已注册仓库并汇总待审阅（及可选的已暂缓）回传提案 |
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | 记录持久化提案裁决；`deferred` 必须提供 `--next-review-at <ISO>` |
 
+**无冲突前缀短表达规则：**
+- 一级子命令与 `/ve decide` 决策枚举值均支持大小写不敏感的唯一无冲突前缀短表达（例如 `/ve d`、`/ve de` 解析为 `/ve decide`，`m`、`me`、`merge` 解析为 `merged_global`）。
+- 当输入前缀匹配多个候选时（例如 `r`、`re`、`rev`、`revi`），命令会立即拒绝执行并列出冲突候选项。
+- 所有 `--` 长选项标志（`--loop`、`--max-rounds`、`--include-deferred`、`--next-review-at`）以及动态参数（`draft_id`、`prop_id` 等）保持精确匹配。
+- 附件门禁基于解析后的规范子命令生效，歧义短表达或受限子命令的短表达携带附件时一律拒绝。
+
 ### 附件校验
 
 `/ve` 声明了 `input.attachments = true`，`parseVeCommand` 仅允许 `/ve task`、`/ve resume` 和 `/ve revise` 携带附件。单独的 `/ve` 以及 `audit`、`check`、`freeze`、`review`、`decide`、`status` 会在任何状态变更前立即拒绝附件。

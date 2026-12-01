@@ -84,6 +84,29 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       expect(res.kind).toBe('error')
       expect(followup).not.toHaveBeenCalled()
     }
+
+    for (const [raw, canonical] of [
+      ['s', 'status'],
+      ['revie', 'review'],
+      ['c d-1', 'check'],
+      ['f d-1', 'freeze'],
+      ['a d-1', 'audit'],
+      ['d PROP-1 me', 'decide'],
+    ] as const) {
+      const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
+      const res = await executeVeCommand(makeCtx(), invocation, env)
+      expect(res.kind).toBe('error')
+      expect(res.text).toContain(`/ve ${canonical}`)
+      expect(followup).not.toHaveBeenCalled()
+    }
+
+    for (const raw of ['r d-1', 'rev d-1']) {
+      const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
+      const res = await executeVeCommand(makeCtx(), invocation, env)
+      expect(res.kind).toBe('error')
+      expect(res.text).toContain('Ambiguous /ve subcommand')
+      expect(followup).not.toHaveBeenCalled()
+    }
   })
 
   it('executes bare /ve, status, task, resume, revise, audit, freeze, review, and decide end-to-end', async () => {
@@ -722,5 +745,73 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(standbyPrompt).not.toContain('ve_check_draft')
     expect(standbyPrompt).toContain('7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):')
     expect(standbyPrompt).toContain('Markdown fenced code block')
+  })
+
+  it('END_TO_END_HANDLER: executes unambiguous shorthand subcommands equivalently and fails closed on ambiguous prefixes', async () => {
+    const ceiling = await makeTempDir('ve-handler-shorthand-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    // 1. Ambiguous shorthand fails closed with zero followup and zero disk writes
+    const ambCall = makeInvocation('rev d-1')
+    const ambRes = await executeVeCommand(ctx, ambCall.invocation, env)
+    expect(ambRes.kind).toBe('error')
+    expect(ambRes.text).toBe('Ambiguous /ve subcommand "rev": matches revise, review.')
+    expect(ambCall.followup).not.toHaveBeenCalled()
+    expect(existsSync(vehHome)).toBe(false)
+
+    // 2. /ve s matches /ve status
+    const shortStatus = await executeVeCommand(ctx, makeInvocation('s').invocation, env)
+    const fullStatus = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+    expect(shortStatus.kind).toBe('success')
+    expect(shortStatus.text).toBe(fullStatus.text)
+    expect(shortStatus.text).toContain('VE Status (read-only)')
+
+    // 3. /ve c <draftId> matches /ve check <draftId>
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Done',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- 1+1=2',
+      '## DoD\n- Green',
+    ].join('\n')
+    const readyDraft = await createDraft(repo, 'shorthand check draft', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const shortCheckCall = makeInvocation(`c ${readyDraft.draft_id}`)
+    const shortCheck = await executeVeCommand(ctx, shortCheckCall.invocation, env)
+    const fullCheck = await executeVeCommand(ctx, makeInvocation(`check ${readyDraft.draft_id}`).invocation, env)
+    expect(shortCheck.kind).toBe('success')
+    expect(shortCheck.text).toBe(fullCheck.text)
+    expect(shortCheck.text).toContain(`VE Draft Gate Check PASSED for ${readyDraft.draft_id}`)
+    expect(shortCheckCall.followup).not.toHaveBeenCalled()
+
+    // 4. /ve d PROP-H1 me approved resolves both subcommand and decision enum end-to-end
+    const queueDir = join(repo, '.memory', 've')
+    await mkdir(queueDir, { recursive: true })
+    await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
+      prop_id: 'PROP-H1',
+      run_id: 'run-h1',
+      target_file: '03-lessons.md',
+      summary: 'Shorthand handler proposal',
+      patch: '- shorthand handler lesson',
+      status: 'unreviewed',
+    })}\n`)
+    const decideCall = makeInvocation('d PROP-H1 me approved')
+    const decideRes = await executeVeCommand(ctx, decideCall.invocation, env)
+    expect(decideRes.kind).toBe('success')
+    expect(decideRes.text).toContain('DEC-PROP-H1-r1')
+    expect(decideCall.followup).not.toHaveBeenCalled()
   })
 })

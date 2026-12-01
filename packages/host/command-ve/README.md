@@ -51,6 +51,12 @@ All 10 entry points resolve the target repository root from the session working 
 | `/ve review [--include-deferred]` | Scans registered repositories and aggregates pending (and optionally deferred) backpropagation proposals |
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | Records a durable proposal decision; `deferred` requires `--next-review-at <ISO>` |
 
+**Prefix shorthand rules:**
+- Top-level subcommands and `/ve decide` decision values accept case-insensitive, unambiguous prefixes (for example, `/ve d` or `/ve de` resolves to `/ve decide`, and `m`, `me`, or `merge` resolves to `merged_global`).
+- Ambiguous prefixes matching multiple candidates (such as `r`, `re`, `rev`, or `revi`) are rejected immediately with the list of conflicting candidates.
+- All `--` long option flags (`--loop`, `--max-rounds`, `--include-deferred`, `--next-review-at`) and dynamic arguments (`draft_id`, `prop_id`, etc.) require exact matching.
+- Attachment validation applies to the resolved canonical subcommand, so ambiguous or restricted shorthands carrying attachments are always rejected.
+
 ### Attachment validation
 
 `/ve` declares `input.attachments = true`, and `parseVeCommand` admits attachments only for `/ve task`, `/ve resume`, and `/ve revise`. Bare `/ve`, `audit`, `check`, `freeze`, `review`, `decide`, and `status` reject attachments immediately before mutating state.

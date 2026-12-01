@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-command-ve/cli
  */
 
-import type { VeCliParseResult, VeDecisionKind } from './types.ts'
+import type { VeCliParseResult, VeDecisionKind, VeSubcommandName } from './types.ts'
 
 /** Canonical usage summary rendered for bare `/ve` and invalid invocations. */
 export const VE_USAGE = [
@@ -24,9 +24,103 @@ export const VE_USAGE = [
 /** Default maximum rounds for `/ve audit <draft_id> --loop`. */
 export const DEFAULT_AUDIT_LOOP_MAX_ROUNDS = 5
 
-const ATTACHMENT_ALLOWED_COMMANDS: ReadonlySet<string> = new Set(['task', 'resume', 'revise'])
-const VALID_DECISIONS: ReadonlySet<string> = new Set(['merged_global', 'local_only', 'rejected', 'deferred'])
+/** Result of resolving a CLI token against a controlled candidate list by unique prefix. */
+export type PrefixResolution<T extends string> =
+  | { readonly kind: 'match'; readonly value: T }
+  | { readonly kind: 'ambiguous'; readonly matches: readonly T[] }
+  | { readonly kind: 'none' }
+
+const VE_SUBCOMMANDS: readonly VeSubcommandName[] = [
+  'task',
+  'resume',
+  'revise',
+  'audit',
+  'check',
+  'freeze',
+  'review',
+  'decide',
+  'status',
+]
+
+const VE_DECISION_KINDS: readonly VeDecisionKind[] = [
+  'merged_global',
+  'local_only',
+  'rejected',
+  'deferred',
+]
+
+const ATTACHMENT_ALLOWED_COMMANDS: ReadonlySet<VeSubcommandName> = new Set(['task', 'resume', 'revise'])
 const SAFE_DRAFT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u
+
+/**
+ * Resolve a raw CLI token against a controlled list of lowercase canonical candidates
+ * using case-insensitive exact-match precedence followed by unique prefix matching.
+ *
+ * @param rawInput - Raw user-supplied token.
+ * @param candidates - Controlled canonical candidate list in display order.
+ * @returns A `match` when exact or unique prefix hits, `ambiguous` when multiple prefixes hit, or `none`.
+ */
+export function resolveUniquePrefix<T extends string>(
+  rawInput: string,
+  candidates: readonly T[],
+): PrefixResolution<T> {
+  const normalized = rawInput.toLowerCase()
+  if (normalized.length === 0) {
+    return { kind: 'none' }
+  }
+  let matched: T | undefined
+  const ambiguousMatches: T[] = []
+  for (const candidate of candidates) {
+    if (candidate === normalized) {
+      return { kind: 'match', value: candidate }
+    }
+    if (candidate.startsWith(normalized)) {
+      if (matched === undefined) {
+        matched = candidate
+      } else {
+        if (ambiguousMatches.length === 0) {
+          ambiguousMatches.push(matched)
+        }
+        ambiguousMatches.push(candidate)
+      }
+    }
+  }
+  if (ambiguousMatches.length > 0) {
+    return { kind: 'ambiguous', matches: ambiguousMatches }
+  }
+  if (matched !== undefined) {
+    return { kind: 'match', value: matched }
+  }
+  return { kind: 'none' }
+}
+
+/**
+ * Resolve a raw token against a controlled candidate list and map ambiguity or misses to CLI errors.
+ *
+ * @param rawInput - Raw user-supplied token.
+ * @param candidates - Controlled canonical candidate list in display order.
+ * @param label - Static human-readable label for ambiguity errors.
+ * @param unknownError - Error message returned when no candidate matches.
+ * @returns Resolved canonical value or deterministic error result.
+ */
+function resolveControlledToken<T extends string>(
+  rawInput: string,
+  candidates: readonly T[],
+  label: string,
+  unknownError: string,
+): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string } {
+  const resolved = resolveUniquePrefix(rawInput, candidates)
+  if (resolved.kind === 'match') {
+    return { ok: true, value: resolved.value }
+  }
+  if (resolved.kind === 'ambiguous') {
+    return {
+      ok: false,
+      error: `Ambiguous ${label} "${rawInput}": matches ${resolved.matches.join(', ')}.`,
+    }
+  }
+  return { ok: false, error: unknownError }
+}
 
 /**
  * Check whether a `draft_id` token is strictly safe as a single directory name
@@ -131,13 +225,16 @@ function parseDecideArgs(rest: string): VeCliParseResult {
     return { ok: false, error: 'Missing <decision> for /ve decide.' }
   }
   const [decisionRaw, afterDecision] = splitFirstToken(afterProp)
-  if (!VALID_DECISIONS.has(decisionRaw)) {
-    return {
-      ok: false,
-      error: `Invalid decision "${decisionRaw}": expected merged_global, local_only, rejected, or deferred.`,
-    }
+  const resolvedDecision = resolveControlledToken(
+    decisionRaw,
+    VE_DECISION_KINDS,
+    'decision',
+    `Invalid decision "${decisionRaw}": expected merged_global, local_only, rejected, or deferred.`,
+  )
+  if (!resolvedDecision.ok) {
+    return resolvedDecision
   }
-  const decision = decisionRaw as VeDecisionKind
+  const decision = resolvedDecision.value
   let nextReviewAt: string | undefined
   let noteRemainder = afterDecision
 
@@ -198,7 +295,16 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
   }
 
   const [head, rest] = splitFirstToken(trimmed)
-  const subcommand = head.toLowerCase()
+  const resolvedSubcommand = resolveControlledToken(
+    head,
+    VE_SUBCOMMANDS,
+    '/ve subcommand',
+    `Unknown /ve subcommand "${head}".\n${VE_USAGE}`,
+  )
+  if (!resolvedSubcommand.ok) {
+    return resolvedSubcommand
+  }
+  const subcommand = resolvedSubcommand.value
 
   if (hasAttachments && !ATTACHMENT_ALLOWED_COMMANDS.has(subcommand)) {
     return {
@@ -284,7 +390,5 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
       }
       return { ok: true, command: { kind: 'status' } }
     }
-    default:
-      return { ok: false, error: `Unknown /ve subcommand "${head}".\n${VE_USAGE}` }
   }
 }

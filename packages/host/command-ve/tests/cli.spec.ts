@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { resolvePackageRoot } from '../src/asset-root.ts'
-import { DEFAULT_AUDIT_LOOP_MAX_ROUNDS, isSafeDraftId, parseVeCommand, VE_USAGE } from '../src/cli.ts'
+import { DEFAULT_AUDIT_LOOP_MAX_ROUNDS, isSafeDraftId, parseVeCommand, resolveUniquePrefix, VE_USAGE } from '../src/cli.ts'
 
 const tempDirs: string[] = []
 
@@ -190,5 +190,201 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
         }
       }
     }
+  })
+})
+
+describe('unambiguous prefix shorthand resolution', () => {
+  it('BUG_REPRO: resolveUniquePrefix handles empty input, exact-match precedence, unique prefixes, ambiguity, and misses', () => {
+    expect(resolveUniquePrefix('', ['check', 'check_all'])).toEqual({ kind: 'none' })
+    expect(resolveUniquePrefix('check', ['check', 'check_all'])).toEqual({ kind: 'match', value: 'check' })
+    expect(resolveUniquePrefix('CHECK', ['check', 'check_all'])).toEqual({ kind: 'match', value: 'check' })
+    expect(resolveUniquePrefix('DE', ['decide', 'status'])).toEqual({ kind: 'match', value: 'decide' })
+    expect(resolveUniquePrefix('re', ['resume', 'revise', 'review'])).toEqual({
+      kind: 'ambiguous',
+      matches: ['resume', 'revise', 'review'],
+    })
+    expect(resolveUniquePrefix('xyz', ['task', 'status'])).toEqual({ kind: 'none' })
+  })
+
+  it('BUG_REPRO: resolves unambiguous level-1 subcommand prefixes case-insensitively', () => {
+    expect(parseVeCommand('d PROP-01 merged_global')).toEqual({
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'merged_global' },
+    })
+    expect(parseVeCommand('de PROP-01 merged_global')).toEqual({
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'merged_global' },
+    })
+    expect(parseVeCommand('DE PROP-01 merged_global')).toEqual({
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'merged_global' },
+    })
+    expect(parseVeCommand('t fix login')).toEqual({
+      ok: true,
+      command: { kind: 'task', requirement: 'fix login' },
+    })
+    expect(parseVeCommand('t')).toEqual({
+      ok: true,
+      command: { kind: 'task' },
+    })
+    expect(parseVeCommand('a d-1')).toEqual({
+      ok: true,
+      command: { kind: 'audit', draftId: 'd-1', loop: false, maxRounds: DEFAULT_AUDIT_LOOP_MAX_ROUNDS },
+    })
+    expect(parseVeCommand('a d-1 --loop --max-rounds 2')).toEqual({
+      ok: true,
+      command: { kind: 'audit', draftId: 'd-1', loop: true, maxRounds: 2 },
+    })
+    expect(parseVeCommand('c d-1')).toEqual({ ok: true, command: { kind: 'check', draftId: 'd-1' } })
+    expect(parseVeCommand('f d-1')).toEqual({ ok: true, command: { kind: 'freeze', draftId: 'd-1' } })
+    expect(parseVeCommand('s')).toEqual({ ok: true, command: { kind: 'status' } })
+    expect(parseVeCommand('res d-1')).toEqual({ ok: true, command: { kind: 'resume', draftId: 'd-1' } })
+    expect(parseVeCommand('revis d-1 note')).toEqual({
+      ok: true,
+      command: { kind: 'revise', draftId: 'd-1', target: 'note' },
+    })
+    expect(parseVeCommand('revie')).toEqual({
+      ok: true,
+      command: { kind: 'review', includeDeferred: false },
+    })
+    expect(parseVeCommand('revie --include-deferred')).toEqual({
+      ok: true,
+      command: { kind: 'review', includeDeferred: true },
+    })
+  })
+
+  it('BUG_REPRO: fails closed on ambiguous level-1 subcommand prefixes and lists all conflicting candidates', () => {
+    for (const [input, expected] of [
+      ['r', 'Ambiguous /ve subcommand "r": matches resume, revise, review.'],
+      ['re', 'Ambiguous /ve subcommand "re": matches resume, revise, review.'],
+      ['RE', 'Ambiguous /ve subcommand "RE": matches resume, revise, review.'],
+      ['rev d-1', 'Ambiguous /ve subcommand "rev": matches revise, review.'],
+      ['revi d-1', 'Ambiguous /ve subcommand "revi": matches revise, review.'],
+    ] as const) {
+      expect(parseVeCommand(input)).toEqual({ ok: false, error: expected })
+    }
+  })
+
+  it('BUG_REPRO: resolves unambiguous level-2 decision enum prefixes case-insensitively including combined shorthands', () => {
+    const expectedMerged = {
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'merged_global', note: 'approved' },
+    }
+    expect(parseVeCommand('decide PROP-01 me approved')).toEqual(expectedMerged)
+    expect(parseVeCommand('decide PROP-01 merge approved')).toEqual(expectedMerged)
+    expect(parseVeCommand('d PROP-01 m approved')).toEqual(expectedMerged)
+    expect(parseVeCommand('de PROP-01 ME approved')).toEqual(expectedMerged)
+    expect(parseVeCommand('de PROP-01 Me approved')).toEqual(expectedMerged)
+
+    expect(parseVeCommand('d PROP-01 l')).toEqual({
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'local_only' },
+    })
+    expect(parseVeCommand('d PROP-01 lo')).toEqual({
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'local_only' },
+    })
+    expect(parseVeCommand('d PROP-01 r')).toEqual({
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'rejected' },
+    })
+    expect(parseVeCommand('d PROP-01 rej')).toEqual({
+      ok: true,
+      command: { kind: 'decide', propId: 'PROP-01', decision: 'rejected' },
+    })
+    expect(parseVeCommand('d PROP-01 d --next-review-at 2026-12-10T00:00:00Z later')).toEqual({
+      ok: true,
+      command: {
+        kind: 'decide',
+        propId: 'PROP-01',
+        decision: 'deferred',
+        nextReviewAt: '2026-12-10T00:00:00Z',
+        note: 'later',
+      },
+    })
+    expect(parseVeCommand('d PROP-01 def --next-review-at 2026-12-10T00:00:00Z')).toEqual({
+      ok: true,
+      command: {
+        kind: 'decide',
+        propId: 'PROP-01',
+        decision: 'deferred',
+        nextReviewAt: '2026-12-10T00:00:00Z',
+      },
+    })
+    expect(parseVeCommand('d PROP-01 xyz')).toEqual({
+      ok: false,
+      error: 'Invalid decision "xyz": expected merged_global, local_only, rejected, or deferred.',
+    })
+  })
+
+  it('BUG_REPRO: enforces attachment gate using canonical subcommand names and rejects ambiguous/unknown commands with attachments', () => {
+    expect(parseVeCommand('t review auth middleware', true)).toEqual({
+      ok: true,
+      command: { kind: 'task', requirement: 'review auth middleware' },
+    })
+    expect(parseVeCommand('res d-1', true)).toEqual({
+      ok: true,
+      command: { kind: 'resume', draftId: 'd-1' },
+    })
+    expect(parseVeCommand('revis d-1 note', true)).toEqual({
+      ok: true,
+      command: { kind: 'revise', draftId: 'd-1', target: 'note' },
+    })
+
+    for (const [input, canonical] of [
+      ['d PROP-01 me', 'decide'],
+      ['s', 'status'],
+      ['f d-1', 'freeze'],
+      ['c d-1', 'check'],
+      ['a d-1', 'audit'],
+      ['revie', 'review'],
+    ] as const) {
+      expect(parseVeCommand(input, true)).toEqual({
+        ok: false,
+        error: `Attachments are not allowed for /ve ${canonical}. Only /ve task, /ve resume, and /ve revise accept attachments.`,
+      })
+    }
+
+    expect(parseVeCommand('r d-1', true)).toEqual({
+      ok: false,
+      error: 'Ambiguous /ve subcommand "r": matches resume, revise, review.',
+    })
+    expect(parseVeCommand('rev d-1', true)).toEqual({
+      ok: false,
+      error: 'Ambiguous /ve subcommand "rev": matches revise, review.',
+    })
+    const unknownWithAtt = parseVeCommand('unknown-cmd', true)
+    expect(unknownWithAtt.ok).toBe(false)
+    if (!unknownWithAtt.ok) {
+      expect(unknownWithAtt.error).toContain('Unknown /ve subcommand "unknown-cmd".')
+    }
+  })
+
+  it('PRESERVATION: rejects unsafe draft_id and keeps exact --flag matching under shorthand subcommands', () => {
+    for (const cmd of [
+      'res ../escape',
+      'revis ../escape note',
+      'a ../escape',
+      'c ../escape',
+      'f ../escape',
+    ]) {
+      const res = parseVeCommand(cmd)
+      expect(res.ok).toBe(false)
+      if (!res.ok) {
+        expect(res.error).toContain('Invalid draft_id:')
+      }
+    }
+
+    expect(parseVeCommand('d PROP-01 lo --next-review-at-foo keep as note')).toEqual({
+      ok: true,
+      command: {
+        kind: 'decide',
+        propId: 'PROP-01',
+        decision: 'local_only',
+        note: '--next-review-at-foo keep as note',
+      },
+    })
+    expect(parseVeCommand('a d-1 --lo').ok).toBe(false)
+    expect(parseVeCommand('revie --inc').ok).toBe(false)
   })
 })
