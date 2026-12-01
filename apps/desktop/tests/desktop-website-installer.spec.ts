@@ -118,3 +118,56 @@ it('rejects an unsupported source ref even when route and manifest agree', async
   const manifest = { ...f.manifest, source: { ...f.manifest.source, sourceRef: route.sourceRef } }
   await expect(prepareWebsiteInstaller(f.directory, manifest, route, 'owner/repo', 'production-123')).rejects.toThrow('identity or production qualification mismatch')
 })
+
+it.each(['mac-arm64', 'win-x64'] as const)('selects the veh-* %s website installer when the VEH build plugin environment is supplied', async (target) => {
+  const directory = await mkdtemp(join(tmpdir(), 'website-installer-veh-'))
+  roots.push(directory)
+  const bytes = Buffer.from('final veh installer bytes')
+  const route: DesktopPublishRoute = {
+    runId: '15',
+    attempt: '1',
+    commit: 'a'.repeat(40),
+    sourceRef: 'master',
+    channel: 'nightly',
+    runnerName: 'mini',
+    runnerLabel: 'dsh-mini',
+    target,
+    preset: 'production',
+  }
+  const filename = `veh-0.2.2-rc.5-${target}.${target === 'win-x64' ? 'exe' : 'dmg'}`
+  await writeFile(join(directory, filename), bytes)
+  const manifest: DesktopRetainedManifest = {
+    schemaVersion: 1,
+    source: {
+      runId: route.runId,
+      attempt: route.attempt,
+      commit: route.commit,
+      sourceRef: route.sourceRef,
+      channel: route.channel,
+      runnerName: route.runnerName,
+      target: route.target,
+      preset: route.preset,
+      repository: 'owner/repo',
+      workflowCommit: route.commit,
+      productVersion: '0.2.2',
+      version: '0.2.2-rc.5',
+      testReleaseId: null,
+      qualification: target === 'win-x64' ? 'signed' : 'notarized',
+    },
+    files: [{ name: filename, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }],
+  }
+  const installer = await prepareWebsiteInstaller(
+    directory,
+    manifest,
+    route,
+    'owner/repo',
+    'production-123',
+    { DSH_DESKTOP_BUILD_PLUGIN: 'veh' },
+  )
+  try {
+    expect(installer.plan.artifacts[0]?.filename).toBe(filename)
+    expect(installer.contentDisposition).toBe(`attachment; filename="${filename}"`)
+  } finally {
+    await installer.handle.close()
+  }
+})

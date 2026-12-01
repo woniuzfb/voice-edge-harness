@@ -218,17 +218,27 @@ jobs:
           ls -la release-binaries/
 
           if [[ "${{ github.event_name }}" == "push" || "${{ inputs.target }}" == "all" || "${{ inputs.target }}" == "win-x64" ]]; then
-            win_count=$(find release-binaries -maxdepth 1 -name "*.exe" | wc -l)
+            win_count=$(find release-binaries -maxdepth 1 -name "veh-*.exe" | wc -l)
             if [ "$win_count" -eq 0 ]; then
-              echo "::error::Missing Windows installer (*.exe) in release binaries!" >&2
+              echo "::error::Missing VoiceEdge Harness Windows installer (veh-*.exe) in release binaries!" >&2
+              exit 1
+            fi
+            legacy_win_count=$(find release-binaries -maxdepth 1 -name "deepseek-harness-*.exe" | wc -l)
+            if [ "$legacy_win_count" -ne 0 ]; then
+              echo "::error::Unexpected default-branded Windows installer (deepseek-harness-*.exe) in release binaries!" >&2
               exit 1
             fi
           fi
 
           if [[ "${{ github.event_name }}" == "push" || "${{ inputs.target }}" == "all" || "${{ inputs.target }}" == "mac-arm64" ]]; then
-            mac_count=$(find release-binaries -maxdepth 1 -name "*.dmg" | wc -l)
+            mac_count=$(find release-binaries -maxdepth 1 -name "veh-*.dmg" | wc -l)
             if [ "$mac_count" -eq 0 ]; then
-              echo "::error::Missing macOS artifact (*.dmg) in release binaries!" >&2
+              echo "::error::Missing VoiceEdge Harness macOS artifact (veh-*.dmg) in release binaries!" >&2
+              exit 1
+            fi
+            legacy_mac_count=$(find release-binaries -maxdepth 1 -name "deepseek-harness-*.dmg" | wc -l)
+            if [ "$legacy_mac_count" -ne 0 ]; then
+              echo "::error::Unexpected default-branded macOS artifact (deepseek-harness-*.dmg) in release binaries!" >&2
               exit 1
             fi
           fi

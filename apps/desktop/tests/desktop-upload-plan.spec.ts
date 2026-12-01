@@ -356,4 +356,50 @@ describe('desktop upload plan', () => {
     })}\n`)
     await expect(createDesktopUploadPlan('mac-arm64', paths)).rejects.toThrow(/mac-arm64\.zip/u)
   })
+
+  it('validates veh-* artifacts when the VEH build plugin is active', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-desktop-upload-veh-'))
+    temporaryDirectories.push(root)
+    const repositoryRoot = join(root, 'repository')
+    const appRoot = join(repositoryRoot, 'apps', 'desktop')
+    const artifactsRoot = join(appRoot, '.desktop-build', 'artifacts')
+    await mkdir(artifactsRoot, { recursive: true })
+    await writeFile(join(repositoryRoot, 'package.json'), '{"version":"1.2.3"}\n')
+    await writeFile(join(appRoot, 'package.json'), '{"version":"1.2.3"}\n')
+    const base = 'veh-1.2.3-mac-arm64'
+    const zip = 'signed veh macOS ZIP fixture'
+    await writeFile(join(artifactsRoot, `${base}.zip`), zip)
+    await writeFile(join(artifactsRoot, `${base}.zip.blockmap`), 'blockmap')
+    await writeFile(join(artifactsRoot, `${base}.dmg`), 'notarized veh DMG fixture')
+    await writeFile(join(artifactsRoot, 'mac-arm64-release.json'), `${JSON.stringify({
+      schemaVersion: 1,
+      channel: 'nightly',
+      target: 'mac-arm64',
+      version: '1.2.3',
+      environment: 'test',
+      publicUrl: `${TEST_ORIGIN}/dsh-desk/${RELEASE_ID}/feeds/mac-arm64/`,
+    })}\n`)
+    await writeFile(join(artifactsRoot, desktopUpdateMetadataFilename('1.2.3', 'darwin', 'nightly')), `${JSON.stringify({
+      version: '1.2.3',
+      path: `${base}.zip`,
+      files: [{ url: `${base}.zip`, size: Buffer.byteLength(zip), sha512: digest(zip) }],
+    })}\n`)
+    const environment: NodeJS.ProcessEnv = {
+      DSH_DESKTOP_BUILD_PLUGIN: 'veh',
+      DSH_DESKTOP_UPDATE_CHANNEL: 'nightly',
+      DSH_DESKTOP_AUTO_UPDATE_ENV: 'test',
+      DOWNLOAD_TEST_ORIGIN: TEST_ORIGIN,
+      DOWNLOAD_TEST_RELEASE_ID: RELEASE_ID,
+      DOWNLOAD_TEST_COS_BUCKET: TEST_BUCKET,
+    }
+    const plan = await createDesktopUploadPlan('mac-arm64', { repositoryRoot, appRoot, artifactsRoot, environment })
+    expect(plan.artifacts.map(artifact => artifact.filename)).toEqual([
+      'veh-1.2.3-mac-arm64.dmg',
+      'veh-1.2.3-mac-arm64.zip',
+      'veh-1.2.3-mac-arm64.zip.blockmap',
+      'nightly-mac.yml',
+    ])
+    const latest = await createDesktopUploadPlan('mac-arm64', { repositoryRoot, appRoot, artifactsRoot, environment, latest: true })
+    expect(latest.artifacts[0]?.contentDisposition).toBe('attachment; filename="veh-1.2.3-mac-arm64.dmg"')
+  })
 })

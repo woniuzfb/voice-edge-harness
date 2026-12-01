@@ -206,4 +206,46 @@ describe('parallel macOS artifacts', () => {
       ])
     }
   })
+
+  it('locates VoiceEdge Harness.app and promotes veh-* artifacts when the VEH build plugin is active', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'desktop-parallel-notarization-veh-'))
+    try {
+      const artifactsRoot = join(root, 'artifacts')
+      const appPath = join(artifactsRoot, 'mac-arm64', 'VoiceEdge Harness.app')
+      await mkdir(join(appPath, 'Contents', 'Resources'), { recursive: true })
+      await writeFile(join(appPath, 'payload'), 'veh signed content')
+      await writeMacOSAppUpdateConfig(join(appPath, 'Contents', 'Resources'), {
+        publicUrl: 'https://desktop-updates.example.com/dsh-desk/0123456789abcdef0123456789abcdef/feeds/mac-arm64/',
+      }, 'veh-updater')
+      const version = '0.2.2-rc.5'
+      const base = `veh-${version}-mac-arm64`
+      await packageMacOSArtifacts({
+        arch: 'arm64',
+        artifactsRoot,
+        version,
+        environment: { ...environment, DSH_DESKTOP_BUILD_PLUGIN: 'veh' },
+      }, async (artifact) => {
+        expect(artifact.appPath.endsWith('VoiceEdge Harness.app')).toBe(true)
+        await mkdir(artifact.output, { recursive: true })
+        await writeFile(join(artifact.output, `${base}.${artifact.format}`), 'veh artifact')
+        if (artifact.format === 'zip') {
+          await writeFile(join(artifact.output, `${base}.zip.blockmap`), 'blockmap')
+          await writeFile(join(artifact.output, 'nightly-mac.yml'), 'update metadata')
+        }
+      }, {
+        copyApp: async (source, destination) => {
+          await cp(source, destination, { recursive: true, verbatimSymlinks: true })
+        },
+        notarize: async ({ appPath: path }) => { await writeFile(join(path, 'ticket'), 'accepted') },
+        verifySignature: vi.fn(),
+        verifyNotarization: vi.fn(),
+      })
+      expect(existsSync(join(artifactsRoot, `${base}.dmg`))).toBe(true)
+      expect(existsSync(join(artifactsRoot, `${base}.zip`))).toBe(true)
+      expect(existsSync(join(artifactsRoot, `${base}.zip.blockmap`))).toBe(true)
+      expect(existsSync(join(artifactsRoot, 'nightly-mac.yml'))).toBe(true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

@@ -130,6 +130,55 @@ it('rejects changed retained YAML before reading remote metadata', async () => {
   } finally { await rm(f.root, { recursive: true, force: true }) }
 })
 
+it('accepts veh-* retained payloads in rollout preparation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'desktop-rollout-veh-'))
+  try {
+    const directory = join(root, 'releases', '43', '1')
+    await mkdir(directory, { recursive: true })
+    const version = '0.2.2-rc.5'
+    const payload = `veh-${version}-mac-arm64.zip`
+    const contents = dump({
+      version,
+      files: [{ url: payload, ...digest('veh-installer') }],
+      path: payload,
+      sha512: digest('veh-installer').sha512,
+      releaseDate: '2026-11-04T00:00:00.000Z',
+    })
+    const manifest: DesktopRetainedManifest = {
+      schemaVersion: 1,
+      source: {
+        repository: 'owner/repo',
+        runId: '43',
+        attempt: '1',
+        commit: 'a'.repeat(40),
+        workflowCommit: 'b'.repeat(40),
+        sourceRef: 'dsh-v0.2.2-rc.5',
+        runnerName: 'runner',
+        target: 'mac-arm64',
+        preset: 'test',
+        channel: 'nightly',
+        productVersion: version,
+        version,
+        testReleaseId: 'a'.repeat(32),
+        qualification: 'notarized',
+      },
+      files: [{ name: 'nightly-mac.yml', ...digest(contents) }, { name: payload, ...digest('veh-installer') }],
+    }
+    await writeFile(join(directory, 'nightly-mac.yml'), contents)
+    await writeFile(join(directory, 'manifest.json'), JSON.stringify(manifest))
+    const plan = await prepareDesktopRollout(directory, manifest, {
+      DSH_DESKTOP_BUILD_PLUGIN: 'veh',
+      DSH_DESKTOP_AUTO_UPDATE_ENV: 'test',
+      DOWNLOAD_TEST_ORIGIN: 'https://test.example.com',
+      DOWNLOAD_TEST_COS_BUCKET: 'test-123',
+      DOWNLOAD_TEST_RELEASE_ID: 'a'.repeat(32),
+    })
+    expect(plan.expected).toContain(`/bin/mac-arm64/${payload}`)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('requires initial publication evidence and prepares approval without installer or credential files', async () => {
   const f = await fixture()
   try {

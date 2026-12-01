@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { DesktopRetainedManifest } from './desktop-release-store.ts'
 import type { DesktopPublishConfig } from './desktop-publish-config.ts'
 import { verifyMacOSDiskImage, verifyMacOSNotarizedApplication } from './verify-macos-signature.mjs'
+import { resolveDesktopProductName } from './desktop-build-plugin.mjs'
 
 /**
  * Verify Windows Authenticode or macOS DMG and archived app notarization on the original platform.
@@ -34,11 +35,18 @@ export async function verifyRetainedDesktopSignatures(
   if (!dmg || !zip) throw new Error('desktop publish: DMG and ZIP are required')
   verifyMacOSDiskImage(join(directory, dmg.name), config.macOS)
   const zipPath = join(directory, zip.name)
-  const listing = run('/usr/bin/unzip', ['-Z1', zipPath]).trim().split('\n')
+  const listing = run('/usr/bin/unzip', ['-Z1', zipPath]).trim().split('\n').filter(Boolean)
   if (listing.some(name => name.startsWith('/') || name.includes('\\') || name.split('/').includes('..'))) throw new Error('desktop publish: unsafe ZIP path')
+  const topLevelApps = [...new Set(listing
+    .map(entry => entry.split('/')[0])
+    .filter((name): name is string => name !== undefined && name.endsWith('.app')))]
+  if (topLevelApps.length > 1) {
+    throw new Error(`desktop publish: expected a single top-level .app bundle in ZIP, found ${topLevelApps.join(', ')}`)
+  }
+  const appBundleName = topLevelApps[0] ?? `${resolveDesktopProductName(process.env)}.app`
   const extracted = await mkdtemp(join(tmpdir(), 'desktop-publish-verify-'))
   try {
     run('/usr/bin/ditto', ['-x', '-k', zipPath, extracted])
-    verifyMacOSNotarizedApplication(join(extracted, 'DeepSeek Harness.app'), config.macOS)
+    verifyMacOSNotarizedApplication(join(extracted, appBundleName), config.macOS)
   } finally { await rm(extracted, { recursive: true, force: true }) }
 }

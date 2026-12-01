@@ -388,3 +388,22 @@ it.each(['', '0', '9', 'invalid'])('rejects unsupported workflow ZIP choice %j',
       .toThrow('workflow ZIP compression must be 3 or 7')
   })
 })
+
+it('preserves VEH plugin selection while stripping ambient signing credentials in localMacOSPackageEnvironment', () => {
+  const parent = {
+    PATH: 'build-tools',
+    DSH_DESKTOP_BUILD_PLUGIN: 'veh',
+    DSH_DESKTOP_APP_ID: 'com.deepseek.harness',
+    CSC_LINK: 'release.p12',
+    APPLE_ID: 'release@example.com',
+    DOWNLOAD_PROD_COS_SECRET_KEY: 'unused-secret',
+  }
+  const local = localMacOSPackageEnvironment(parent)
+  expect(local).toEqual({
+    PATH: 'build-tools',
+    DSH_DESKTOP_BUILD_PLUGIN: 'veh',
+    DSH_DESKTOP_APP_ID: 'com.voiceedge.harness',
+    DSH_DESKTOP_UNSIGNED: '1',
+  })
+  expect(parent.DSH_DESKTOP_APP_ID).toBe('com.deepseek.harness')
+})

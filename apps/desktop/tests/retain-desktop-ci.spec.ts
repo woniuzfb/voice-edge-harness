@@ -124,3 +124,47 @@ it('rejects missing or ambiguous archival routing before packaging starts', () =
     dedicated: { label: 'dsh-shared', target: 'mac-arm64' }, other: { label: 'dsh-shared', target: 'mac-arm64' },
   }) })).toThrow('unique artifact routing label')
 })
+
+it('retains veh-* artifacts when preset settings or environment activate the VEH build plugin', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'retain-ci-veh-'))
+  roots.push(root)
+  const appRoot = join(root, 'checkout')
+  const config = join(root, 'packaging')
+  const artifacts = join(appRoot, '.desktop-build', 'targets', 'mac-arm64', 'artifacts')
+  await mkdir(artifacts, { recursive: true })
+  await mkdir(join(config, 'presets'), { recursive: true })
+  await writeFile(join(appRoot, 'package.json'), '{"version":"1.0.0"}')
+  await writeFile(
+    join(config, 'presets/test.env'),
+    `DSH_DESKTOP_APP_ID=com.voiceedge.harness\nDSH_DESKTOP_AUTO_UPDATE_ENV=test\nDOWNLOAD_TEST_RELEASE_ID=${'a'.repeat(32)}\n`,
+  )
+  const names = [
+    'veh-1.0.0-mac-arm64.dmg',
+    'veh-1.0.0-mac-arm64.zip',
+    'veh-1.0.0-mac-arm64.zip.blockmap',
+    'mac-arm64-release.json',
+    'nightly-mac.yml',
+  ]
+  await Promise.all(names.map(name => writeFile(join(artifacts, name), 'fixture')))
+  const env: NodeJS.ProcessEnv = {
+    DSH_DESKTOP_RELEASES_DIR: '',
+    DSH_PACKAGING_CONFIG_DIR: config,
+    DSH_PACKAGING_PRESET: 'test',
+    DSH_DESKTOP_TARGET_PLATFORM: 'darwin',
+    DSH_DESKTOP_TARGET_ARCH: 'arm64',
+    PACKAGE_SOURCE_REF: 'master',
+    PACKAGE_SOURCE_SHA: 'b'.repeat(40),
+    PACKAGE_VERSION: '1.0.0',
+    PACKAGE_SKIP_NOTARIZATION: 'false',
+    GITHUB_RUN_ID: '124',
+    GITHUB_RUN_ATTEMPT: '1',
+    GITHUB_STEP_SUMMARY: join(root, 'summary.md'),
+    DESKTOP_PUBLISH_RUNNERS: JSON.stringify({ dedicated: { label: 'dsh-dedicated', target: ['mac-arm64'] } }),
+    GITHUB_REPOSITORY: 'owner/repository',
+    GITHUB_SHA: 'b'.repeat(40),
+    RUNNER_NAME: 'dedicated',
+  }
+  await retainDesktopCi(env, appRoot)
+  const manifest = await verifyRetainedDesktopRelease(desktopReleasesRoot(env), '124', '1')
+  expect(manifest.files.map(file => file.name)).toEqual(names)
+})

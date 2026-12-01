@@ -12,6 +12,7 @@ import { desktopPublishCos } from './desktop-publish-cos.ts'
 import { withDesktopChannelLock } from './desktop-publish-record.ts'
 import { recoverDesktopPurge, type DesktopPurgeRecord } from './desktop-purge-recovery.ts'
 import { desktopPublicationFailure } from './desktop-publication-failure.ts'
+import { pickDesktopBuildPluginEnv } from './desktop-build-plugin.mjs'
 
 const routeSchema = z.object({ runId: z.string().regex(/^[1-9]\d*$/u), attempt: z.string().regex(/^[1-9]\d*$/u),
   commit: z.string().regex(/^[a-f0-9]{40}$/u), runnerName: z.string(), runnerLabel: z.string(), sourceRef: z.string(),
@@ -66,7 +67,7 @@ export async function publishWebsiteCi(mode: 'upload' | 'purge', env: NodeJS.Pro
   const credentials = await readDesktopUploadCredentials(config)
   if (mode === 'upload') {
     const installer = await prepareWebsiteInstaller(retainedDesktopPath(root, route.runId, route.attempt), manifest, route,
-      env.GITHUB_REPOSITORY || '', config.bucket)
+      env.GITHUB_REPOSITORY || '', config.bucket, pickDesktopBuildPluginEnv(env))
     try {
       const outcome = await withDesktopChannelLock(join(dirname(root), 'publish-locks'), `${config.bucket}/${installer.plan.artifacts[0]!.key}`, async () => {
         const previouslyUploaded = state.uploadConfirmed === true || state.upload === 'uploaded'

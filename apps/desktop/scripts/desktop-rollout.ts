@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { dump, load } from 'js-yaml'
 import { z } from 'zod'
 import { desktopUpdateMetadataFilename, resolveDesktopUploadConfig } from './desktop-auto-update-environment.mjs'
+import { resolveDesktopArtifactBaseName } from './desktop-build-plugin.mjs'
 import type { DesktopRetainedManifest } from './desktop-release-store.ts'
 import type { DesktopUploadPlan } from './desktop-upload-plan.ts'
 import { desktopArtifactDigest, type DesktopPublishOperations, type DesktopRemoteObject } from './desktop-publish.ts'
@@ -54,7 +55,7 @@ export async function prepareDesktopRollout(directory: string, manifest: Desktop
     throw new Error('desktop rollout: retained update metadata differs from manifest')
   }
   const parsed = metadata(contents)
-  const payload = `deepseek-harness-${source.version}-${source.target}.${windows ? 'exe' : 'zip'}`
+  const payload = `${resolveDesktopArtifactBaseName(source.version, source.target, environment)}.${windows ? 'exe' : 'zip'}`
   const file = manifest.files.find(entry => entry.name === payload)
   const entry = parsed.files[0]!
   if (parsed.version !== source.version || entry.url !== payload || !file

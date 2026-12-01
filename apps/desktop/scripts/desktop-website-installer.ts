@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type { DesktopRetainedManifest } from './desktop-release-store.ts'
 import type { DesktopPublishRoute } from './desktop-publish-route.ts'
 import { desktopLatestInstallerFilename, desktopWebsiteInstallerUrl } from './desktop-auto-update-environment.mjs'
+import { resolveDesktopArtifactBaseName } from './desktop-build-plugin.mjs'
 import { createDesktopCos, DESKTOP_COS_REGION, type DesktopCosCredentials } from './desktop-cos.ts'
 import { cosOperation } from './cos-operation.ts'
 import type { DesktopObjectDigest, DesktopPublishTransport } from './desktop-publish.ts'
@@ -27,10 +28,12 @@ export interface DesktopWebsiteInstaller {
  * @param route Pinned build identity from the credential-free routing job.
  * @param repository Repository expected by the workflow.
  * @param bucket Approved production COS bucket.
+ * @param environment Optional environment selecting the active build plugin.
  * @returns An open verified installer; callers must close its handle in finally.
  */
 export async function prepareWebsiteInstaller(directory: string, manifest: DesktopRetainedManifest,
-  route: DesktopPublishRoute, repository: string, bucket: string): Promise<DesktopWebsiteInstaller> {
+  route: DesktopPublishRoute, repository: string, bucket: string,
+  environment: NodeJS.ProcessEnv = process.env): Promise<DesktopWebsiteInstaller> {
   const source = manifest.source
   if (route.preset !== 'production' || source.preset !== 'production'
     || source.repository !== repository || source.runId !== route.runId || source.attempt !== route.attempt
@@ -41,7 +44,7 @@ export async function prepareWebsiteInstaller(directory: string, manifest: Deskt
     throw new Error('website installer: build identity or production qualification mismatch')
   }
   const windows = route.target === 'win-x64'
-  const filename = `deepseek-harness-${source.version}-${route.target}.${windows ? 'exe' : 'dmg'}`
+  const filename = `${resolveDesktopArtifactBaseName(source.version, windows ? 'win-x64' : source.target, environment)}.${windows ? 'exe' : 'dmg'}`
   const file = manifest.files.find(item => item.name === filename)
   if (!file) throw new Error('website installer: selected installer is absent from build manifest')
   const path = join(directory, file.name)

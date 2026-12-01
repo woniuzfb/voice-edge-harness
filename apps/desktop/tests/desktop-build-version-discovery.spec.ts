@@ -89,4 +89,18 @@ describe('desktop build version discovery', () => {
     await expect(suggestDesktopBuildVersion({ productVersion: PRERELEASE, target: 'win-x64', environment: {}, date: DATE, artifactsRoot }))
       .resolves.toBe(`${PRERELEASE}.${DATE}.3`)
   })
+
+  it('numbers veh-* local artifacts and ignores deepseek-harness-* files when the VEH build plugin is active', async () => {
+    const artifactsRoot = await artifactsWith([
+      `veh-${PRERELEASE}.${DATE}.3-mac-arm64-unsigned.dmg`,
+      `deepseek-harness-${PRERELEASE}.${DATE}.9-mac-arm64-unsigned.dmg`,
+    ])
+    await expect(suggestDesktopBuildVersion({
+      productVersion: PRERELEASE,
+      target: 'mac-arm64',
+      environment: { DSH_DESKTOP_BUILD_PLUGIN: 'veh' },
+      date: DATE,
+      artifactsRoot,
+    })).resolves.toBe(`${PRERELEASE}.${DATE}.4`)
+  })
 })
