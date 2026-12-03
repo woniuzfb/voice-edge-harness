@@ -6,15 +6,23 @@
  */
 
 import type {
+  CandidateKind,
+  ComparisonStatus,
   DecisionJournalEntry,
   DeferredProposalEntry,
   DraftState,
   ExternalReviewRecord,
+  FinalOutcome,
+  ImplementationStatus,
+  LessonOutcome,
   LessonStatsFile,
+  ManifestAppliedLesson,
   ProposalRecord,
   ReviewedProposalEntry,
   RunManifest,
   SeedMetaFile,
+  ValidatedRunManifest,
+  VerificationStatus,
   WorkspaceRegistryFile,
 } from './types.ts'
 
@@ -108,9 +116,92 @@ const VALID_FINDING_STATUSES: ReadonlySet<unknown> = new Set([
   'NEEDS_RECONFIRM',
 ])
 
+const VALID_IMPLEMENTATION_STATUSES: ReadonlySet<unknown> = new Set([
+  'IN_PROGRESS',
+  'TEAM_MODE_REQUIRED',
+  'LOCAL_PASS',
+  'BLOCKED',
+  'HUMAN_DECISION_REQUIRED',
+])
+const VALID_VERIFICATION_STATUSES: ReadonlySet<unknown> = new Set([
+  'NOT_REQUESTED',
+  'PENDING',
+  'PASS',
+  'FAIL',
+])
+const VALID_COMPARISON_STATUSES: ReadonlySet<unknown> = new Set([
+  'NOT_RUN',
+  'VALID',
+  'BASE_MISMATCH',
+  'EVIDENCE_UNAVAILABLE',
+  'DEGRADED_FAILED',
+  'DEGRADED_PROTOCOL_VIOLATION',
+])
+const VALID_FINAL_OUTCOMES: ReadonlySet<unknown> = new Set([
+  'TEAM_MODE_REQUIRED',
+  'BLOCKED',
+  'HUMAN_DECISION_REQUIRED',
+  'LOCAL_PASS_ONLY',
+  'PASS',
+  'FUSION_C_PASS',
+  'PASS_WITH_BASE_MISMATCH',
+  'PASS_WITHOUT_DEGRADED',
+  'PASS_WITH_EVIDENCE_WAIVER',
+  'FUSION_C_PASS_WITH_EVIDENCE_WAIVER',
+])
+const VALID_CANDIDATE_KINDS: ReadonlySet<unknown> = new Set(['PENDING', 'A', 'B', "A'", "B'", 'C'])
+
+const BASE_TREE_HASH_ALGORITHM = 'sha256-sorted-relpath-type-mode-hash' as const
+
 const PROPOSAL_REQUIRED_STRINGS = ['prop_id', 'run_id', 'target_file', 'summary', 'patch'] as const
 const PROPOSAL_OPTIONAL_STRINGS = ['decision_id', 'source_repo'] as const
 const LESSON_REQUIRED_STRINGS = ['namespaced_id', 'ring', 'origin_sha256'] as const
+const LESSON_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'namespaced_id',
+  'ring',
+  'origin_sha256',
+  'outcome',
+])
+const MANIFEST_REQUIRED_STRINGS = [
+  'run_id',
+  'repo_root',
+  'draft_id',
+  'task_prompt',
+  'base_head',
+  'stage0_tmp_dir',
+] as const
+const MANIFEST_STATUS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'implementation_status',
+  'runtime_verification',
+  'ci_verification',
+  'comparison_status',
+])
+const MANIFEST_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'schema_version',
+  'run_id',
+  'repo_root',
+  'draft_id',
+  'task_prompt',
+  'task_prompt_sha256',
+  'lifecycle_state',
+  'status',
+  'final_outcome',
+  'selected_candidate',
+  'selected_attempt_id',
+  'evidence_waiver_signed',
+  'base_head',
+  'stage0_tmp_dir',
+  'base_tree_hash_algorithm',
+  'base_a_tree_manifest_sha256',
+  'base_b_tree_manifest_sha256',
+  'frozen_contracts',
+  'runtime_meta',
+  'attempts',
+  'comparisons',
+  'verifications',
+  'applied_lessons',
+  'new_proposal_ids',
+])
 const JOURNAL_REQUIRED_STRINGS = ['decision_id', 'prop_id', 'expected_patch_sha256', 'target_file', 'timestamp'] as const
 const JOURNAL_OPTIONAL_STRINGS = ['next_review_at', 'note'] as const
 const REVIEWED_REQUIRED_STRINGS = ['decision_id', 'prop_id', 'timestamp'] as const
@@ -285,6 +376,36 @@ export function validateProposalRecord(
     : { ok: true, value: raw as unknown as ProposalRecord }
 }
 
+function validateAppliedLessonEntry(
+  item: unknown,
+  prefix: string,
+  errors: string[],
+): ManifestAppliedLesson | null {
+  if (!isPlainRecord(item)) {
+    errors.push(`${prefix} must be an object.`)
+    return null
+  }
+  const startLen = errors.length
+  for (const key of Object.keys(item)) {
+    if (!LESSON_ALLOWED_KEYS.has(key)) {
+      errors.push(`${prefix}: unexpected property "${key}".`)
+    }
+  }
+  checkNonEmptyStrings(item, LESSON_REQUIRED_STRINGS, prefix, errors)
+  if (!VALID_LESSON_OUTCOMES.has(item.outcome)) {
+    errors.push(`${prefix}: field "outcome" must be NOT_APPLICABLE | EFFECTIVE | INEFFECTIVE | HARMFUL.`)
+  }
+  if (errors.length > startLen) {
+    return null
+  }
+  return {
+    namespaced_id: item.namespaced_id as string,
+    ring: item.ring as string,
+    origin_sha256: item.origin_sha256 as string,
+    outcome: item.outcome as LessonOutcome,
+  }
+}
+
 /**
  * Validate a `manifest.json` payload for global lesson stats aggregation.
  *
@@ -313,21 +434,18 @@ export function validateManifestForStats(
   if (!VALID_LIFECYCLE_STATES.has(raw.lifecycle_state)) {
     errors.push(`${sourceLabel}: field "lifecycle_state" must be active | finalized.`)
   }
+  const appliedLessons: ManifestAppliedLesson[] = []
   if (raw.lifecycle_state === 'finalized') {
     if (!Array.isArray(raw.applied_lessons)) {
       errors.push(`${sourceLabel}: field "applied_lessons" must be an array.`)
     } else {
       for (let i = 0; i < raw.applied_lessons.length; i += 1) {
-        const item: unknown = raw.applied_lessons[i]
-        const prefix = `${sourceLabel}: applied_lessons[${i}]`
-        if (!isPlainRecord(item)) {
-          errors.push(`${prefix} must be an object.`)
-          continue
-        }
-        checkNonEmptyStrings(item, LESSON_REQUIRED_STRINGS, prefix, errors)
-        if (!VALID_LESSON_OUTCOMES.has(item.outcome)) {
-          errors.push(`${prefix}: field "outcome" must be NOT_APPLICABLE | EFFECTIVE | INEFFECTIVE | HARMFUL.`)
-        }
+        const entry = validateAppliedLessonEntry(
+          raw.applied_lessons[i],
+          `${sourceLabel}: applied_lessons[${i}]`,
+          errors,
+        )
+        if (entry !== null) appliedLessons.push(entry)
       }
     }
   }
@@ -340,9 +458,161 @@ export function validateManifestForStats(
       schema_version: 2,
       run_id: raw.run_id as string,
       lifecycle_state: raw.lifecycle_state as 'active' | 'finalized',
-      applied_lessons: raw.lifecycle_state === 'finalized'
-        ? (raw.applied_lessons as RunManifest['applied_lessons'])
-        : [],
+      applied_lessons: appliedLessons,
+    },
+  }
+}
+
+/**
+ * Validate a full Schema v2 `manifest.json` payload matching `manifest.schema.json`.
+ *
+ * Enforces `additionalProperties: false` on the top-level object, `status`, and each
+ * `applied_lessons[]` entry, requires all 23 mandatory fields plus optional boolean
+ * `evidence_waiver_signed`, and validates `applied_lessons` for both `active` and
+ * `finalized` runs.
+ *
+ * @param raw - Parsed JSON value.
+ * @param sourceLabel - Source manifest path label.
+ * @returns Validated `ValidatedRunManifest` or field-level errors.
+ */
+export function validateRunManifest(
+  raw: unknown,
+  sourceLabel: string,
+): ValidationResult<ValidatedRunManifest> {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, errors: [`${sourceLabel}: manifest must be a JSON object.`] }
+  }
+  const errors: string[] = []
+  for (const key of Object.keys(raw)) {
+    if (!MANIFEST_ALLOWED_KEYS.has(key)) {
+      errors.push(`${sourceLabel}: unexpected property "${key}".`)
+    }
+  }
+  if (raw.schema_version !== 2) {
+    errors.push(`${sourceLabel}: field "schema_version" must be 2.`)
+  }
+  checkNonEmptyStrings(raw, MANIFEST_REQUIRED_STRINGS, sourceLabel, errors)
+  if (typeof raw.task_prompt_sha256 !== 'string' || !SHA256_PATTERN.test(raw.task_prompt_sha256)) {
+    errors.push(`${sourceLabel}: field "task_prompt_sha256" must be a 64-char lowercase hex SHA-256.`)
+  }
+  if (!VALID_LIFECYCLE_STATES.has(raw.lifecycle_state)) {
+    errors.push(`${sourceLabel}: field "lifecycle_state" must be active | finalized.`)
+  }
+
+  if (!isPlainRecord(raw.status)) {
+    errors.push(`${sourceLabel}: field "status" must be an object.`)
+  } else {
+    const statusPrefix = `${sourceLabel}: status`
+    for (const key of Object.keys(raw.status)) {
+      if (!MANIFEST_STATUS_ALLOWED_KEYS.has(key)) {
+        errors.push(`${statusPrefix}: unexpected property "${key}".`)
+      }
+    }
+    if (!VALID_IMPLEMENTATION_STATUSES.has(raw.status.implementation_status)) {
+      errors.push(`${statusPrefix}.implementation_status must be a valid implementation status.`)
+    }
+    if (!VALID_VERIFICATION_STATUSES.has(raw.status.runtime_verification)) {
+      errors.push(`${statusPrefix}.runtime_verification must be NOT_REQUESTED | PENDING | PASS | FAIL.`)
+    }
+    if (!VALID_VERIFICATION_STATUSES.has(raw.status.ci_verification)) {
+      errors.push(`${statusPrefix}.ci_verification must be NOT_REQUESTED | PENDING | PASS | FAIL.`)
+    }
+    if (!VALID_COMPARISON_STATUSES.has(raw.status.comparison_status)) {
+      errors.push(`${statusPrefix}.comparison_status must be a valid comparison status.`)
+    }
+  }
+
+  if (!VALID_FINAL_OUTCOMES.has(raw.final_outcome)) {
+    errors.push(`${sourceLabel}: field "final_outcome" must be a valid terminal outcome.`)
+  }
+  if (!VALID_CANDIDATE_KINDS.has(raw.selected_candidate)) {
+    errors.push(`${sourceLabel}: field "selected_candidate" must be PENDING | A | B | A' | B' | C.`)
+  }
+  if (raw.selected_attempt_id !== null && typeof raw.selected_attempt_id !== 'string') {
+    errors.push(`${sourceLabel}: field "selected_attempt_id" must be a string or null.`)
+  }
+  if (raw.evidence_waiver_signed !== undefined && typeof raw.evidence_waiver_signed !== 'boolean') {
+    errors.push(`${sourceLabel}: field "evidence_waiver_signed" must be a boolean when present.`)
+  }
+  if (raw.base_tree_hash_algorithm !== BASE_TREE_HASH_ALGORITHM) {
+    errors.push(`${sourceLabel}: field "base_tree_hash_algorithm" must be "${BASE_TREE_HASH_ALGORITHM}".`)
+  }
+  if (typeof raw.base_a_tree_manifest_sha256 !== 'string' || !SHA256_PATTERN.test(raw.base_a_tree_manifest_sha256)) {
+    errors.push(`${sourceLabel}: field "base_a_tree_manifest_sha256" must be a 64-char lowercase hex SHA-256.`)
+  }
+  if (raw.base_b_tree_manifest_sha256 !== null && typeof raw.base_b_tree_manifest_sha256 !== 'string') {
+    errors.push(`${sourceLabel}: field "base_b_tree_manifest_sha256" must be a string or null.`)
+  }
+  if (!isPlainRecord(raw.frozen_contracts)) {
+    errors.push(`${sourceLabel}: field "frozen_contracts" must be an object.`)
+  }
+  if (!isPlainRecord(raw.runtime_meta)) {
+    errors.push(`${sourceLabel}: field "runtime_meta" must be an object.`)
+  }
+  if (!Array.isArray(raw.attempts)) {
+    errors.push(`${sourceLabel}: field "attempts" must be an array.`)
+  }
+  if (!Array.isArray(raw.comparisons)) {
+    errors.push(`${sourceLabel}: field "comparisons" must be an array.`)
+  }
+  if (!Array.isArray(raw.verifications)) {
+    errors.push(`${sourceLabel}: field "verifications" must be an array.`)
+  }
+  const appliedLessons: ManifestAppliedLesson[] = []
+  if (!Array.isArray(raw.applied_lessons)) {
+    errors.push(`${sourceLabel}: field "applied_lessons" must be an array.`)
+  } else {
+    for (let i = 0; i < raw.applied_lessons.length; i += 1) {
+      const entry = validateAppliedLessonEntry(
+        raw.applied_lessons[i],
+        `${sourceLabel}: applied_lessons[${i}]`,
+        errors,
+      )
+      if (entry !== null) appliedLessons.push(entry)
+    }
+  }
+  if (!isStringArray(raw.new_proposal_ids)) {
+    errors.push(`${sourceLabel}: field "new_proposal_ids" must be an array of strings.`)
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors }
+  }
+  const statusObj = raw.status as Record<string, unknown>
+  return {
+    ok: true,
+    value: {
+      schema_version: 2,
+      run_id: raw.run_id as string,
+      repo_root: raw.repo_root as string,
+      draft_id: raw.draft_id as string,
+      task_prompt: raw.task_prompt as string,
+      task_prompt_sha256: raw.task_prompt_sha256 as string,
+      lifecycle_state: raw.lifecycle_state as 'active' | 'finalized',
+      status: {
+        implementation_status: statusObj.implementation_status as ImplementationStatus,
+        runtime_verification: statusObj.runtime_verification as VerificationStatus,
+        ci_verification: statusObj.ci_verification as VerificationStatus,
+        comparison_status: statusObj.comparison_status as ComparisonStatus,
+      },
+      final_outcome: raw.final_outcome as FinalOutcome,
+      selected_candidate: raw.selected_candidate as CandidateKind,
+      selected_attempt_id: raw.selected_attempt_id as string | null,
+      ...(typeof raw.evidence_waiver_signed === 'boolean'
+        ? { evidence_waiver_signed: raw.evidence_waiver_signed }
+        : {}),
+      base_head: raw.base_head as string,
+      stage0_tmp_dir: raw.stage0_tmp_dir as string,
+      base_tree_hash_algorithm: BASE_TREE_HASH_ALGORITHM,
+      base_a_tree_manifest_sha256: raw.base_a_tree_manifest_sha256 as string,
+      base_b_tree_manifest_sha256: raw.base_b_tree_manifest_sha256 as string | null,
+      frozen_contracts: raw.frozen_contracts as Readonly<Record<string, unknown>>,
+      runtime_meta: raw.runtime_meta as Readonly<Record<string, unknown>>,
+      attempts: raw.attempts as readonly unknown[],
+      comparisons: raw.comparisons as readonly unknown[],
+      verifications: raw.verifications as readonly unknown[],
+      applied_lessons: appliedLessons,
+      new_proposal_ids: raw.new_proposal_ids as readonly string[],
     },
   }
 }

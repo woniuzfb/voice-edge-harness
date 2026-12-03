@@ -12,6 +12,7 @@ import {
   validateManifestForStats,
   validateProposalRecord,
   validateReviewedProposalEntry,
+  validateRunManifest,
   validateSeedMetaFile,
   validateWorkspaceRegistry,
 } from '../src/schemas.ts'
@@ -418,5 +419,150 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     if (okRev.ok) {
       expect(okRev.record.review_id).toBe('rev-1')
     }
+  })
+
+  it('VALIDATION_AUDIT_REGRESSION: validateRunManifest enforces manifest.schema.json strictly and shares validateAppliedLessonEntry', () => {
+    const validManifest = {
+      schema_version: 2,
+      run_id: '2026-12-03_0001_demo',
+      repo_root: '/tmp/demo',
+      draft_id: '2026-12-03_0001_draft',
+      task_prompt: '.memory/prompt/2026-12-03_0001_draft.md',
+      task_prompt_sha256: SHA,
+      lifecycle_state: 'finalized',
+      status: {
+        implementation_status: 'LOCAL_PASS',
+        runtime_verification: 'PASS',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'VALID',
+      },
+      final_outcome: 'PASS',
+      selected_candidate: 'A',
+      selected_attempt_id: 'att-a1',
+      base_head: 'deadbeef',
+      stage0_tmp_dir: '/tmp/stage0',
+      base_tree_hash_algorithm: 'sha256-sorted-relpath-type-mode-hash',
+      base_a_tree_manifest_sha256: SHA,
+      base_b_tree_manifest_sha256: null,
+      frozen_contracts: {},
+      runtime_meta: { agents: [] },
+      attempts: [],
+      comparisons: [],
+      verifications: [],
+      applied_lessons: [
+        {
+          namespaced_id: 'global:L-001',
+          ring: '02',
+          origin_sha256: SHA,
+          outcome: 'EFFECTIVE',
+        },
+      ],
+      new_proposal_ids: ['PROP-1'],
+    }
+
+    // Valid finalized manifest (without optional evidence_waiver_signed)
+    const okFinalized = validateRunManifest(validManifest, 'm')
+    expect(okFinalized.ok).toBe(true)
+    if (okFinalized.ok) {
+      expect(okFinalized.value.evidence_waiver_signed).toBeUndefined()
+      expect(okFinalized.value.applied_lessons).toHaveLength(1)
+    }
+
+    // Valid active manifest with optional evidence_waiver_signed: true
+    const okActive = validateRunManifest({
+      ...validManifest,
+      lifecycle_state: 'active',
+      selected_attempt_id: null,
+      evidence_waiver_signed: true,
+      applied_lessons: [],
+    }, 'm')
+    expect(okActive.ok).toBe(true)
+    if (okActive.ok) {
+      expect(okActive.value.evidence_waiver_signed).toBe(true)
+    }
+
+    // Non-object root
+    expect(validateRunManifest('not-obj', 'm').ok).toBe(false)
+
+    // Rejects string schema_version "2.0", unknown top-level key, bad status object, and all field type violations
+    const badAll = validateRunManifest({
+      schema_version: '2.0',
+      run_id: '',
+      repo_root: '',
+      draft_id: '',
+      task_prompt: '',
+      task_prompt_sha256: 'short',
+      lifecycle_state: 'draft',
+      status: 'not-object',
+      final_outcome: 'BOGUS',
+      selected_candidate: 'Z',
+      selected_attempt_id: 123,
+      evidence_waiver_signed: 'yes',
+      base_head: '',
+      stage0_tmp_dir: '',
+      base_tree_hash_algorithm: 'md5',
+      base_a_tree_manifest_sha256: 'UPPER',
+      base_b_tree_manifest_sha256: 456,
+      frozen_contracts: null,
+      runtime_meta: [],
+      attempts: 'bad',
+      comparisons: 'bad',
+      verifications: 'bad',
+      applied_lessons: 'bad',
+      new_proposal_ids: [123],
+      extra_field: 'forbidden',
+    }, 'm')
+    expect(badAll.ok).toBe(false)
+    if (!badAll.ok) {
+      expect(badAll.errors.some(e => e.includes('unexpected property "extra_field"'))).toBe(true)
+      expect(badAll.errors.some(e => e.includes('"schema_version"'))).toBe(true)
+      expect(badAll.errors.some(e => e.includes('"status"'))).toBe(true)
+      expect(badAll.errors.some(e => e.includes('"evidence_waiver_signed"'))).toBe(true)
+    }
+
+    // Rejects bad status inner enums, unexpected status key, and invalid applied_lessons items (including additionalProperties)
+    const badNested = validateRunManifest({
+      ...validManifest,
+      lifecycle_state: 'active',
+      status: {
+        implementation_status: 'BAD',
+        runtime_verification: 'BAD',
+        ci_verification: 'BAD',
+        comparison_status: 'BAD',
+        extra_status_key: 1,
+      },
+      applied_lessons: [
+        'not-an-object',
+        {
+          namespaced_id: 'global:L-001',
+          ring: '02',
+          origin_sha256: SHA,
+          outcome: 'EFFECTIVE',
+          extra_lesson_key: true,
+        },
+      ],
+    }, 'm')
+    expect(badNested.ok).toBe(false)
+    if (!badNested.ok) {
+      expect(badNested.errors.some(e => e.includes('status: unexpected property "extra_status_key"'))).toBe(true)
+      expect(badNested.errors.some(e => e.includes('applied_lessons[1]: unexpected property "extra_lesson_key"'))).toBe(true)
+    }
+
+    // Shared helper also rejects unexpected keys on validateManifestForStats finalized entries
+    const badStatsExtra = validateManifestForStats({
+      schema_version: 2,
+      run_id: 'run-extra',
+      lifecycle_state: 'finalized',
+      applied_lessons: [
+        {
+          namespaced_id: 'global:L-001',
+          ring: '02',
+          origin_sha256: SHA,
+          outcome: 'EFFECTIVE',
+          unknown_key: 1,
+        },
+      ],
+    }, 'm')
+    expect(badStatsExtra.ok).toBe(false)
   })
 })

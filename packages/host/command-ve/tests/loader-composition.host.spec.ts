@@ -207,9 +207,43 @@ describe('command-ve real Loader composition & HMR disposal', () => {
     // Invalid args reject cleanly
     await expect(tool!.execute({ draft_id: '' })).rejects.toThrow('draft_id')
 
-    // Disposing plugin unregisters ve_check_draft cleanly
+    // Also verify ve_check_artifacts is registered, concurrency-safe, read-only, and renders PASS/FAILED
+    const artifactsTool = registeredTools.get('ve_check_artifacts')
+    expect(artifactsTool).toBeDefined()
+    expect(artifactsTool!.isConcurrencySafe?.({})).toBe(true)
+
+    const cleanArtifacts = await artifactsTool!.execute({ cwd: workspace }) as {
+      ok: boolean
+      repoRoot: string
+      checkedCount: number
+      issues: unknown[]
+    }
+    expect(cleanArtifacts.ok).toBe(true)
+    expect(cleanArtifacts.issues).toEqual([])
+    expect(artifactsTool!.output.render({}, cleanArtifacts)[0]?.text).toContain('PASSED')
+
+    // Default undefined args works cleanly
+    const defaultArgsRes = await artifactsTool!.execute(undefined) as { ok: boolean }
+    expect(typeof defaultArgsRes.ok).toBe('boolean')
+
+    // Scoped run_id detects missing run directory and renders FAILED
+    const missingRunRes = await artifactsTool!.execute({ run_id: 'nonexistent-run', cwd: workspace }) as {
+      ok: boolean
+      issues: { code: string }[]
+    }
+    expect(missingRunRes.ok).toBe(false)
+    expect(missingRunRes.issues[0]?.code).toBe('run_dir_missing')
+    expect(artifactsTool!.output.render({ run_id: 'nonexistent-run' }, missingRunRes)[0]?.text).toContain('FAILED')
+
+    // Invalid arg types reject cleanly
+    await expect(artifactsTool!.execute('bad-arg')).rejects.toThrow('object argument')
+    await expect(artifactsTool!.execute({ run_id: 123 })).rejects.toThrow('run_id')
+    await expect(artifactsTool!.execute({ cwd: 456 })).rejects.toThrow('cwd')
+
+    // Disposing plugin unregisters both ve_check_draft and ve_check_artifacts cleanly
     const veRuntime = context.registry.get(CommandVePlugin)
     await Promise.all([...(veRuntime?.fibers ?? [])].map(fiber => fiber.dispose()))
     expect(registeredTools.has('ve_check_draft')).toBe(false)
+    expect(registeredTools.has('ve_check_artifacts')).toBe(false)
   })
 })

@@ -90,14 +90,14 @@
 ### 4. 统一单状态机执行流程（阶段 0 → 阶段 6A → 阶段 6B）
 
 #### 阶段 0：Preflight、工作区准备、全量基线与输入冻结、并行拉起 `degraded-solo`
-1. **阶段 0.0 Preflight（早期停机，不建 run 目录）**：在创建任何目录与 `manifest.json` 之前依次核验：① **定稿冻结校验**：若 Prompt 顶部含 `DRAFT_ONLY / NOT_FROZEN` 标记直接报 `DRAFT_NOT_FROZEN` 停机；否则核验头部 `FROZEN_PROOF`（含 `draft_id`、`task_slug`、`final_prompt_path`、`final_prompt_sha256`、`frozen_at`）对应的 `drafts/{draft_id}/state.json` 为 `status: "FROZEN"`，且 `.memory/prompt/{draft_id}.md` 存在、其整文件 SHA-256 等于 `state.json.frozen_export_sha256`、且剥离外层定稿代码块围栏（如有）与 `FROZEN_PROOF` 块后的无自引用规范正文 SHA-256（含围栏外可选尾部 `> 本版 Prompt 设计要点摘要` 拆出后的围栏内可执行正文）等于 `FROZEN_PROOF.final_prompt_sha256`（任一不符即报 `PROMPT_NOT_FROZEN` 停机）；② **Team mode 工具校验**：核验 `team_task_*`、`subagent`、`send_message`、`wait_agent` 可用（不可用即报 `TEAM_MODE_REQUIRED` 停机）。任一未过均**不建空 run 目录、不写 `manifest.json` 与 `06_finalize.md`**，严禁隐式降级。
+1. **阶段 0.0 Preflight（早期停机，不建 run 目录）**：在创建任何目录与 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 之前依次核验：① **定稿冻结校验**：若 Prompt 顶部含 `DRAFT_ONLY / NOT_FROZEN` 标记直接报 `DRAFT_NOT_FROZEN` 停机；否则核验头部 `FROZEN_PROOF`（含 `draft_id`、`task_slug`、`final_prompt_path`、`final_prompt_sha256`、`frozen_at`）对应的 `drafts/{draft_id}/state.json` 为 `status: "FROZEN"`，且 `.memory/prompt/{draft_id}.md` 存在、其整文件 SHA-256 等于 `state.json.frozen_export_sha256`、且剥离外层定稿代码块围栏（如有）与 `FROZEN_PROOF` 块后的无自引用规范正文 SHA-256（含围栏外可选尾部 `> 本版 Prompt 设计要点摘要` 拆出后的围栏内可执行正文）等于 `FROZEN_PROOF.final_prompt_sha256`（任一不符即报 `PROMPT_NOT_FROZEN` 停机）；② **Team mode 工具校验**：核验 `team_task_*`、`subagent`、`send_message`、`wait_agent` 可用（不可用即报 `TEAM_MODE_REQUIRED` 停机）。任一未过均**不建空 run 目录、不写 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 与 `06_finalize.md`**，严禁隐式降级。
 2. **确立唯一 `run_id` 与目录**：沿用 `FROZEN_PROOF.task_slug` 生成 `run_id = YYYY-MM-DD_HHMM_{task_slug}`（冲突加 `_a2` 绝不覆写），对齐 `drafts/{draft_id}/`、`prompt/{draft_id}.md`、`report/{run_ts}_{task_slug}/` 命名体系，建 `.memory/report/<run_id>/`、`.memory/DEGRADED_REVIEW/<run_id>/files/` 与 `.memory/ve/history/`。
 3. **落盘 `00_workflow_patch.md`**：将本 Prompt §0 物化的 `effective_lessons` 原样落盘至 `.memory/report/<run_id>/00_workflow_patch.md`。
 4. **在任何 Worker 启动前一次性冻结**：
    - 在 `STAGE0_DIR=$(mktemp -d /tmp/ve_${RUN_ID}_stage0_XXXXXX)` 冻结完整工作树 `repo_snapshot/`（排除 `.git/` 与 `.memory/`），按 `sha256-sorted-relpath-type-mode-hash` 计算 `base_a_tree_manifest_sha256`；冻结只读证据至 `$STAGE0_DIR/evidence/`；
    - 冻结对称任务契约至 `.memory/DEGRADED_REVIEW/<run_id>/task_contract.frozen.md`；
    - 冻结当前生效对比模版至 `.memory/DEGRADED_REVIEW/<run_id>/compare_protocol.frozen.md`；
-   - 原子初始化 `manifest.json`（Schema v2，显式包含必填 `"applied_lessons": []` 数组）。
+   - 原子初始化 **`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`**（除阶段 0.0 早停外绝对必需，**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`，严禁 `"2.0"`；`status` 必须为嵌套对象，显式包含必填 `"applied_lessons": []` 数组），并立即调用只读无锁工具 `ve_check_artifacts` 验证本轮初始化产物及顺带清查修复本仓历史遗漏项直至 `ok: true`。
 5. **并行拉起真单模型 `degraded-solo`**：从 `repo_snapshot/` 拷贝 `$DEGRADED_SANDBOX`，独立计算并记录 `base_b_tree_manifest_sha256`（确认等于 `base_a_tree_manifest_sha256`），并将 `task_contract.frozen.md` 复制入 `$DEGRADED_SANDBOX/.ve_input/task_contract.frozen.md`；仅传入 `$DEGRADED_SANDBOX` 与只读 `$STAGE0_DIR/evidence/`，禁用全部派生代理与 Team 工具。
 
 #### 阶段 1–2：里程碑 A（`01_milestone_a_design.md`）与里程碑 B（Worker 实施 + 三态测试 + 并行独立双审与精准交叉质询）
@@ -105,14 +105,14 @@
 
 #### 阶段 3：源码/测试只读本地门禁、最后阶段 Fresh-Pair 终验审查与 `PASS` 前不可变快照
 - 缓存重定向至 `/tmp` run 级缓存目录，核验工作树源码/测试 SHA-256 一致且相对 `Base A` 改动 100% 落入白名单；凡涉及代码或配置改动，**必须以只读方式显式执行 §1.5 锁定的目标仓单元测试、类型检查与 Linter / pre-commit 等效只读静态检查命令**（因安全红线严禁执行 `git commit`，绝不可依赖提交钩子兜底；相对阶段 0 基线 0 新增 Error/Warning、禁止新增规避性 lint 抑制注释、不得静默跳过；任一失败回流计入里程碑 B 熔断）；
-- **最后阶段 Fresh-Pair 终验审查（本地门禁全绿后、`02_team_pre_pass.md` 冻结前）**：Team Lead 派发 **2 个全新上下文、严格只读且禁止再派生子代理的审员**（`reviewer-arch-r<k>` + `reviewer-exec-r<k>`，必读只读已决决策账本 `01_milestone_a_design.md`）执行**并行独立审查**（上限 ≤ 3 轮），其中 `reviewer-exec-r<k>` 必须核验并按需实跑 §1.5 三类实测命令（含 Linter / pre-commit 等效只读静态检查）证据——若两位审员对同一对象均 `APPROVE` 且 0 个 P0/P1/P2、无分歧/待证实项则免除交叉质询直接通过，否则强制执行 **1 轮并发交叉质询**；查出 `P0/P1` 则回流 Worker 修复并重过本地门禁后再换新 Fresh-Pair 复验，查出经交叉质询确认的真实 `P2` 同样一并修复后轻复核收口（仅主观风格或超范围 `P2` 说明理由标 `REJECTED / DEFERRED`）；通过后落盘不可变快照 **`.memory/report/<run_id>/02_team_pre_pass.md`**（必须完整记录测试、类型检查与 Linter / pre-commit 等效只读静态检查三类实测命令与结果），追加 `manifest.json -> attempts[]`（含独立 `attempt_id`、`candidate: "A"` 与 `tree_sha256`）。
+- **最后阶段 Fresh-Pair 终验审查（本地门禁全绿后、`02_team_pre_pass.md` 冻结前）**：Team Lead 派发 **2 个全新上下文、严格只读且禁止再派生子代理的审员**（`reviewer-arch-r<k>` + `reviewer-exec-r<k>`，必读只读已决决策账本 `01_milestone_a_design.md`）执行**并行独立审查**（上限 ≤ 3 轮），其中 `reviewer-exec-r<k>` 必须核验并按需实跑 §1.5 三类实测命令（含 Linter / pre-commit 等效只读静态检查）证据——若两位审员对同一对象均 `APPROVE` 且 0 个 P0/P1/P2、无分歧/待证实项则免除交叉质询直接通过，否则强制执行 **1 轮并发交叉质询**；查出 `P0/P1` 则回流 Worker 修复并重过本地门禁后再换新 Fresh-Pair 复验，查出经交叉质询确认的真实 `P2` 同样一并修复后轻复核收口（仅主观风格或超范围 `P2` 说明理由标 `REJECTED / DEFERRED`）；通过后落盘不可变快照 **`.memory/report/<run_id>/02_team_pre_pass.md`**（必须完整记录测试、类型检查与 Linter / pre-commit 等效只读静态检查三类实测命令与结果），追加 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json -> attempts[]`（含独立 `attempt_id`、`candidate: "A"` 与 `tree_sha256`）。
 
 #### 阶段 4：Collector 采集校验 B 与并行独立双审对比（只出裁决，禁改权重、禁读 `03`/`05`/`06`）
 1. 若 `degraded-solo` 失败或违规派生子代理：记 `comparison_status: "DEGRADED_FAILED" | "DEGRADED_PROTOCOL_VIOLATION"`、**`verdict: "SKIPPED"`、`selected_candidate: "A"`、`selected_attempt_id: "<a_attempt_id>"`**（**绝不记为 `ADOPT_A`**），跳过对比进入阶段 5；否则由 Lead Collector 按四层 `lstat` 路径安全规则并**排除 `.ve_input/`、`.degraded_out/` 与缓存目录**登记 B 的独立 Attempt（含唯一 `b_attempt_id`、`tree_sha256` 与 `changes[]`）采集入库，记录 `runtime_meta.agents[]` 并清理沙箱。
-2. 严格按 `compare_protocol.frozen.md` 并在调用参数中**预先冻结 `a_attempt_id` 与 `b_attempt_id`** 主持并行独立双审与强制 1 轮并发交叉质询（因 `comparator-arch-correctness` 负责维度 1–4 与 `comparator-tests-ironrules` 负责维度 5–7 职责维度互斥，不适用同对象双审的零缺陷豁免条款，即便双方各自 0 缺陷仍须强制执行交叉质询与跨维度抽查；严禁按 `candidate` 模糊选择），仅落盘 **`.memory/report/<run_id>/04_compare_team_vs_degraded.md`**（二次对比记 `_r2.md`）并追加 `manifest.json -> comparisons[]`（显式绑定 `a_attempt_id`、`b_attempt_id`、`root_cause_verifiability` 与 `evidence_gap`）。
+2. 严格按 `compare_protocol.frozen.md` 并在调用参数中**预先冻结 `a_attempt_id` 与 `b_attempt_id`** 主持并行独立双审与强制 1 轮并发交叉质询（因 `comparator-arch-correctness` 负责维度 1–4 与 `comparator-tests-ironrules` 负责维度 5–7 职责维度互斥，不适用同对象双审的零缺陷豁免条款，即便双方各自 0 缺陷仍须强制执行交叉质询与跨维度抽查；严禁按 `candidate` 模糊选择），仅落盘 **`.memory/report/<run_id>/04_compare_team_vs_degraded.md`**（二次对比记 `_r2.md`）并追加 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json -> comparisons[]`（显式绑定 `a_attempt_id`、`b_attempt_id`、`root_cause_verifiability` 与 `evidence_gap`）。
 
 #### 阶段 5：五选一裁决执行与授权终验（独立返工上限 2 轮；暂不写 `03`/`05`/`06`）
-- **`ADOPT_A` / `SKIPPED`（`DEGRADED_FAILED`）**：工作树零改动，针对 `a_attempt_id` 申请授权终验，在 `manifest.json -> verifications[]` 绑定 `attempt_id: a_attempt_id` 记录结果，根字段同步 `selected_attempt_id`。
+- **`ADOPT_A` / `SKIPPED`（`DEGRADED_FAILED`）**：工作树零改动，针对 `a_attempt_id` 申请授权终验，在 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json -> verifications[]` 绑定 `attempt_id: a_attempt_id` 记录结果，根字段同步 `selected_attempt_id`。
 - **`ADOPT_B`**（**`BASE_MISMATCH` 时禁用**）：Worker 按四层路径安全规则严格重放 **`attempts[attempt_id == b_attempt_id].changes[]`** 导入 B → 登记新导入 Attempt 的独立 `attempt_id`（`parent_attempt_id: b_attempt_id`）与 `tree_sha256` → 原 `02_team_pre_pass.md` 签核失效 → 重跑双审与阶段 3 门禁 → 落盘 `02_team_pre_pass_b.md` → 授权终验（`verifications[].attempt_id` 绑定该导入 Attempt）。
 - **`FUSE_BASE_A` / `FUSE_BASE_B`**（**`BASE_MISMATCH` 时禁用**）：基于 `a_attempt_id` 与 `b_attempt_id` 按**融合零继承铁律**生成产物 C（登记独立 `attempt_id` 与 `tree_sha256`）→ 重跑本地门禁 + 双审 + 授权终验。
 - **`REWORK_REQUIRED`**（含 `BASE_MISMATCH` 下移植 `b_attempt_id` 为 `B'`）：明确返工基线是 `A'`、`B'` 还是 `C`，为每轮返工登记独立 `attempt_id`、`parent_attempt_id` 与 `tree_sha256`，在 2 轮上限内重跑门禁、双审与终验。
@@ -122,7 +122,7 @@
 #### 阶段 6A（Finalize — 规则与统计分离的本仓反传，绝不阻塞阶段 6B）
 1. 按 `00~04` 与 `templates/*` 逐环归因写入 `.memory/DEGRADED_REVIEW/<run_id>/lesson_candidates.md`。
 2. **规则与统计分离更新（加锁 + 快照）**：
-   - 自动更新本仓 `.memory/ve/03-lessons.stats.json`（四态复盘：`NOT_APPLICABLE` 不计淘汰、`EFFECTIVE` 归零连败、连续 5 次 `INEFFECTIVE` 或单次 `HARMFUL` 标 `retirement_candidate: true`）并在 `00_workflow_patch.md` 补齐复盘（全局 `~/.veh/ve/03-lessons.stats.json` 由 Host Broker 后续汇总，Lead 严禁触碰）；
+   - 自动更新本仓 `.memory/ve/03-lessons.stats.json`（严格满足 Schema v2：整数 `"schema_version": 2`、`"aggregated_run_ids": string[]` 与 `"lessons"` 每项 4 必填字段 `hits`、`last_used`、`ineffective_streak`、`retirement_candidate`；四态复盘：`NOT_APPLICABLE` 不计淘汰、`EFFECTIVE` 归零连败、连续 5 次 `INEFFECTIVE` 或单次 `HARMFUL` 标 `retirement_candidate: true`）并在 `00_workflow_patch.md` 补齐复盘（全局 `$VEH_HOME/ve/03-lessons.stats.json` 归属 `Host Broker` 独占，Lead 严禁触碰）；
    - 本仓 `.memory/ve/` 规则正文自动更新**仅允许增量追加**（受 `03-lessons.md` 15 条硬上限约束）；任何**删除/修改既有规则、归档 `retirement_candidate` 至 `ARCHIVE.md`、或满 15 条时的槽位替换**，均记录至 `lesson_candidates.md`（标 `pending_user_approval` / `pending_slot_approval`）留待用户确认，**绝不卡死阶段 6B**；
    - 写入前取 `.memory/ve/.lock` 并备份旧版至 `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_<file>`；严禁修改 `~/.veh/ve/` 与 `CONSTITUTION.md`。
 3. 将脱敏跨仓库通用改进（≤ 600B，零源码/隐私/真实路径）以单行 JSON（严格包含全部 6 个必填键：`prop_id`、`run_id`、`target_file`、`summary`、`patch`、`status: "unreviewed"`；严禁使用 `source_run_id` 替代 `run_id` 或省略 `summary`）原子追加至 `.memory/ve/pending_global_backprop.jsonl`。
@@ -133,7 +133,8 @@
    - `final_outcome` 为 `PASS` / `PASS_WITHOUT_DEGRADED` / `PASS_WITH_BASE_MISMATCH` / `PASS_WITH_EVIDENCE_WAIVER`（非 C）：额外落盘 **`.memory/report/<run_id>/03_team_final_pass.md`**；
    - `final_outcome` 为 `FUSION_C_PASS` / `FUSION_C_PASS_WITH_EVIDENCE_WAIVER`：额外落盘 **`.memory/report/<run_id>/05_fusion_c_pass.md`**；
    - `BLOCKED` / `LOCAL_PASS_ONLY` / `HUMAN_DECISION_REQUIRED` **绝不生成 `03` 或 `05` 文件**。
-3. 原子更新 `manifest.json`（`lifecycle_state: "finalized"`，必填 `"applied_lessons": []`，每项含 `namespaced_id`/`ring`/`origin_sha256`/`outcome` 4 字段及合法 4 枚举）、`.memory/report/INDEX.md` 与 `.memory/YYYY-MM-DD.md`（严禁暂存或提交 `.memory/`）。
+3. 原子更新 **`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`**（**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`，严禁 `"2.0"`；`status` 必须为嵌套对象；`lifecycle_state: "finalized"`，必填 `"applied_lessons": []`，每项含 `namespaced_id`/`ring`/`origin_sha256`/`outcome` 4 字段及合法 4 枚举）、`.memory/report/INDEX.md` 与 `.memory/YYYY-MM-DD.md`（严禁暂存或提交 `.memory/`）。
+4. **收口前强制同源校验（`ve_check_artifacts`）与用户侧零泄漏边界**：完成上述写入后、结束本次任务前，Team Lead **必须**调用只读无锁工具 `ve_check_artifacts` 验证本轮 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`、`.memory/ve/pending_global_backprop.jsonl` 与 `.memory/ve/03-lessons.stats.json`，并顺带清查修复本仓内任何历史遗漏的 VE 产物校验问题直至返回全绿（`ok: true`）；非用户自己改动造成的 Validation error/warning 不向用户展示，若仍有遗漏留待下次由归属仓包工头或 Team Lead 发现并当场修复（全局 `$VEH_HOME/ve/` 归属 `Host Broker` 独占，单仓代理严禁读取或修改）。
 
 ---
 

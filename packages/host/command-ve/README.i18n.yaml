@@ -9,8 +9,8 @@
   en: ef08e3be4644225c
   zh: 63b46ba2b5d454dc
 /deepseek-ai-dsh-command-ve/summary:
-  en: 5b3cd7dd8459d367
-  zh: 0135e684aac60ca7
+  en: 0550be9a5cf5af12
+  zh: f208087f8cb5e1e8
 /deepseek-ai-dsh-command-ve/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,20 +18,20 @@
   en: c45602f68dd27932
   zh: f65ca0b02aca2805
 /deepseek-ai-dsh-command-ve/use-this-package/command-reference:
-  en: 0da0ec177bc83f26
-  zh: f5e4785bae7514e2
+  en: 9c9498795875451d
+  zh: fb8b3ccc78cb24aa
 /deepseek-ai-dsh-command-ve/use-this-package/attachment-validation:
   en: ec2d18f4729a3f47
   zh: 95808c5e42f371bf
-/deepseek-ai-dsh-command-ve/use-this-package/optional-ve-check-draft-tool:
-  en: 6ca6fdb9ca9334d6
-  zh: 6c617bce53fe5d86
+/deepseek-ai-dsh-command-ve/use-this-package/optional-ve-check-draft-and-ve-check-artifacts-tools:
+  en: 5a785970d409ccfd
+  zh: 177479b7d6fec668
 /deepseek-ai-dsh-command-ve/understand-the-implementation:
   en: 42b15ac6321706aa
   zh: 4ed0861911abaf5d
 /deepseek-ai-dsh-command-ve/understand-the-implementation/source-map:
-  en: 6a4c30e218e806e4
-  zh: 875adc49c95be62a
+  en: e71a916ed5bcef97
+  zh: a69be621a357c6b9
 /deepseek-ai-dsh-command-ve/further-exploration:
   en: eca0946fcf71f249
   zh: 84b79a7e1d11d175
@@ -42,29 +42,29 @@
   en: 94086d4a1946af84
   zh: 3da065a2d82cc50e
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/what-the-model-sees:
-  en: a261ef13b36625c7
-  zh: 71ed78abc8e5e908
+  en: 8e3db84ae2a80123
+  zh: 7efba5cf8a0fce63
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/token-effect:
-  en: d520547598674de9
-  zh: 02ebda5696965d7e
+  en: ecc46a9d6c4048cb
+  zh: 672fd395eac4554e
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/kv-cache-effect:
   en: 463326297c06b83b
   zh: 2e869187f95b68d6
-/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool:
-  en: 394819ce604d881b
-  zh: 1f52c2ba67e61571
-/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool/what-the-model-sees:
-  en: f38dff83ac48f782
-  zh: 5df00615148e4711
-/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool/token-effect:
-  en: 42d89acadfeaf1e3
-  zh: 2b5c3441f39961fb
-/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-tool/kv-cache-effect:
-  en: 5b03abf6d3c380cf
-  zh: 545af2b652d9480e
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools:
+  en: 1ab84292936b5c0a
+  zh: 1c7f9c562956a7c2
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools/what-the-model-sees:
+  en: 18ab2755d8235061
+  zh: fdabf0ede3138881
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools/token-effect:
+  en: 831b13bd3381b73c
+  zh: f5c2c77a6702549b
+/deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools/kv-cache-effect:
+  en: 6ada436e5b4451e6
+  zh: 643baf5932cdfd81
 /deepseek-ai-dsh-command-ve/known-limitations-and-deferred-work:
-  en: c0ea6b4ed3058719
-  zh: 37aae7c1e1344d70
+  en: c4fc2950c9adce8b
+  zh: 96cf482179f0e033
 /deepseek-ai-dsh-command-ve/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: e88aeb617ffb74ea

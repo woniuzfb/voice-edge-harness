@@ -534,7 +534,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(driftLoop.text).toContain('(manual edit captured into new version)')
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle-1 & Oracle-5): surfaces /ve review validation warnings without undefined and enforces Foreman root-cause boundary', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle-1 & Oracle-5): hides non-user /ve review validation warnings from users while preserving valid proposals and Foreman boundaries', async () => {
     const ceiling = await makeTempDir('ve-handler-oracle15-')
     const repo = join(ceiling, 'repo')
     await mkdir(join(repo, '.memory', 've'), { recursive: true })
@@ -546,10 +546,10 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     }
     const ctx = makeCtx(repo)
 
-    // Corrupted manifest missing applied_lessons + proposal missing summary (and using source_run_id)
+    // AIOS-style corrupted manifest ("schema_version": "2.0" + missing fields) + proposal missing summary
     await writeFile(
       join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_bad_manifest', 'manifest.json'),
-      JSON.stringify({ schema_version: 2, run_id: 'run-bad-manifest', lifecycle_state: 'finalized' }),
+      JSON.stringify({ schema_version: '2.0', run_id: 'run-bad-manifest', lifecycle_state: 'finalized' }),
       'utf8',
     )
     await writeFile(
@@ -564,14 +564,16 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       'utf8',
     )
 
-    // Case 1: 0 valid proposals + warnings -> clean message with Validation warnings and zero "undefined"
+    // Case 1: 0 valid proposals + corrupt files -> clean user output with ZERO Validation warnings leaked
     const emptyWithWarnings = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
     expect(emptyWithWarnings.kind).toBe('success')
     expect(emptyWithWarnings.text).toContain('No proposals to review')
-    expect(emptyWithWarnings.text).toContain('Validation warnings')
+    expect(emptyWithWarnings.text).not.toContain('Validation warnings')
+    expect(emptyWithWarnings.text).not.toContain('manifest.json')
+    expect(emptyWithWarnings.text).not.toContain('pending_global_backprop.jsonl')
     expect(emptyWithWarnings.text).not.toContain('undefined')
 
-    // Case 2: Valid proposal alongside malformed proposal -> lists valid proposal + Validation warnings, zero "undefined"
+    // Case 2: Valid proposal alongside malformed proposal -> lists valid proposal cleanly with ZERO Validation warnings leaked
     await writeFile(
       join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
       [
@@ -596,7 +598,8 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     const validWithWarnings = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
     expect(validWithWarnings.kind).toBe('success')
     expect(validWithWarnings.text).toContain('PROP-GOOD-1 [03-lessons.md]: Valid summary text')
-    expect(validWithWarnings.text).toContain('Validation warnings')
+    expect(validWithWarnings.text).not.toContain('Validation warnings')
+    expect(validWithWarnings.text).not.toContain('manifest.json')
     expect(validWithWarnings.text).not.toContain('undefined')
 
     // Oracle-5 (BUG_REPRO & PRESERVATION): Foreman boundary, 7 Hard Redlines & /tmp/ long /ve task delivery
@@ -813,5 +816,131 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(decideRes.kind).toBe('success')
     expect(decideRes.text).toContain('DEC-PROP-H1-r1')
     expect(decideCall.followup).not.toHaveBeenCalled()
+  })
+
+  it('BUG_REPRO & VALIDATION_AUDIT_REGRESSION: injects repo artifact backlog only into internal Foreman agent.followup (never user CommandResult.text) across all 4 entry points and truncates >5 issues', async () => {
+    const ceiling = await makeTempDir('ve-handler-backlog-')
+    const repo = join(ceiling, 'repo')
+    const runId = '2026-12-03_0001_bad_manifest'
+    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', runId), { recursive: true })
+    await writeFile(
+      join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'),
+      JSON.stringify({ schema_version: '2.0', run_id: runId, lifecycle_state: 'finalized' }),
+      'utf8',
+    )
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+    const getFollowupText = (followup: ReturnType<typeof vi.fn>): string => {
+      const msg = followup.mock.calls[0]?.[0] as { content?: { type: string; text?: string }[] }
+      return msg.content?.find(c => c.type === 'text')?.text ?? ''
+    }
+
+    // 1. /ve task (standby)
+    const standbyCall = makeInvocation('task')
+    const standbyRes = await executeVeCommand(ctx, standbyCall.invocation, env)
+    expect(standbyRes.kind).toBe('success')
+    expect(standbyRes.text).not.toContain('Validation')
+    expect(standbyRes.text).not.toContain('manifest.json')
+    const standbyFollowup = getFollowupText(standbyCall.followup)
+    expect(standbyFollowup).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
+    expect(standbyFollowup).toContain('ve_check_artifacts')
+    expect(standbyFollowup).toContain(`.memory/DEGRADED_REVIEW/${runId}/manifest.json`)
+
+    // 2. /ve task <requirement>
+    const createCall = makeInvocation('task fix backlog')
+    const createRes = await executeVeCommand(ctx, createCall.invocation, env)
+    expect(createRes.kind).toBe('success')
+    expect(createRes.text).not.toContain('manifest.json')
+    const draftId = /Created draft (\S+)/u.exec(createRes.text ?? '')![1]!
+    expect(getFollowupText(createCall.followup)).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
+
+    // 3. /ve resume <draft_id>
+    const resumeCall = makeInvocation(`resume ${draftId}`)
+    const resumeRes = await executeVeCommand(ctx, resumeCall.invocation, env)
+    expect(resumeRes.kind).toBe('success')
+    expect(resumeRes.text).not.toContain('manifest.json')
+    expect(getFollowupText(resumeCall.followup)).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
+
+    // 4. /ve revise <draft_id> <instruction>
+    const reviseCall = makeInvocation(`revise ${draftId} tighten scope`)
+    const reviseRes = await executeVeCommand(ctx, reviseCall.invocation, env)
+    expect(reviseRes.kind).toBe('success')
+    expect(reviseRes.text).not.toContain('manifest.json')
+    expect(getFollowupText(reviseCall.followup)).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
+
+    // 5. After repairing manifest.json, checkRepoArtifacts clears to 0 issues
+    const sha = 'a'.repeat(64)
+    await writeFile(
+      join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'),
+      JSON.stringify({
+        schema_version: 2,
+        run_id: runId,
+        repo_root: repo,
+        draft_id: draftId,
+        task_prompt: `.memory/prompt/${draftId}.md`,
+        task_prompt_sha256: sha,
+        lifecycle_state: 'finalized',
+        status: {
+          implementation_status: 'LOCAL_PASS',
+          runtime_verification: 'PASS',
+          ci_verification: 'NOT_REQUESTED',
+          comparison_status: 'VALID',
+        },
+        final_outcome: 'PASS',
+        selected_candidate: 'A',
+        selected_attempt_id: 'att-a1',
+        base_head: 'deadbeef',
+        stage0_tmp_dir: '/tmp/stage0',
+        base_tree_hash_algorithm: 'sha256-sorted-relpath-type-mode-hash',
+        base_a_tree_manifest_sha256: sha,
+        base_b_tree_manifest_sha256: sha,
+        frozen_contracts: {},
+        runtime_meta: { agents: [] },
+        attempts: [],
+        comparisons: [],
+        verifications: [],
+        applied_lessons: [],
+        new_proposal_ids: [],
+      }),
+      'utf8',
+    )
+    const { checkRepoArtifacts } = await import('../src/artifacts.ts')
+    expect((await checkRepoArtifacts(repo)).ok).toBe(true)
+
+    // 6. buildForemanFollowupPrompt truncates >5 issues and includes line number when present
+    const manyIssues = Array.from({ length: 7 }, (_, i) => ({
+      kind: 'proposal_queue' as const,
+      owner: 'team_lead' as const,
+      file: '.memory/ve/pending_global_backprop.jsonl',
+      code: 'schema_invalid',
+      message: `Issue ${i + 1}`,
+      ...(i === 0 ? { line: 3 } : {}),
+    }))
+    const truncated = buildForemanFollowupPrompt({
+      headline: 'Standby',
+      repoRoot: repo,
+      globalVeDir: join(ceiling, 'veh', 've'),
+      pendingProposalCount: 0,
+      repoArtifactIssues: manyIssues,
+    })
+    expect(truncated).toContain('.memory/ve/pending_global_backprop.jsonl:3: Issue 1')
+    expect(truncated).toContain('Issue 5')
+    expect(truncated).not.toContain('Issue 6')
+    expect(truncated).toContain('... and 2 more issue(s); call `ve_check_artifacts` to inspect the full list.')
+
+    // 7. <= 5 issues omits truncation footer
+    const fewIssues = buildForemanFollowupPrompt({
+      headline: 'Standby',
+      repoRoot: repo,
+      globalVeDir: join(ceiling, 'veh', 've'),
+      pendingProposalCount: 0,
+      repoArtifactIssues: manyIssues.slice(0, 2),
+    })
+    expect(fewIssues).toContain('Issue 2')
+    expect(fewIssues).not.toContain('more issue(s)')
   })
 })

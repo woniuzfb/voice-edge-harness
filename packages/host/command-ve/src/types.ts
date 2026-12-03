@@ -280,6 +280,81 @@ export interface RunManifest {
   readonly new_proposal_ids: readonly string[]
 }
 
+/** Validated Schema v2 run manifest structure matching `manifest.schema.json` granularity. */
+export interface ValidatedRunManifest {
+  /** Manifest schema version (fixed at 2). */
+  readonly schema_version: 2
+  /** Unique run identifier. */
+  readonly run_id: string
+  /** Absolute repository root path. */
+  readonly repo_root: string
+  /** Source foreman draft identifier. */
+  readonly draft_id: string
+  /** Frozen prompt relative path. */
+  readonly task_prompt: string
+  /** Frozen prompt SHA-256 hash. */
+  readonly task_prompt_sha256: string
+  /** Lifecycle state of this run. */
+  readonly lifecycle_state: 'active' | 'finalized'
+  /** Four orthogonal status dimensions. */
+  readonly status: {
+    /** Implementation dimension. */
+    readonly implementation_status: ImplementationStatus
+    /** Runtime verification dimension. */
+    readonly runtime_verification: VerificationStatus
+    /** CI verification dimension. */
+    readonly ci_verification: VerificationStatus
+    /** Comparison dimension. */
+    readonly comparison_status: ComparisonStatus
+  }
+  /** Deterministic final outcome. */
+  readonly final_outcome: FinalOutcome
+  /** Selected candidate label. */
+  readonly selected_candidate: CandidateKind
+  /** Selected attempt identifier, if any. */
+  readonly selected_attempt_id: string | null
+  /** Explicit human waiver flag when `evidence_gap` is true. */
+  readonly evidence_waiver_signed?: boolean
+  /** Base git HEAD SHA. */
+  readonly base_head: string
+  /** Stage 0 temporary directory path. */
+  readonly stage0_tmp_dir: string
+  /** Tree hash algorithm identifier. */
+  readonly base_tree_hash_algorithm: 'sha256-sorted-relpath-type-mode-hash'
+  /** Tree manifest hash for Base A. */
+  readonly base_a_tree_manifest_sha256: string
+  /** Tree manifest hash for Base B. */
+  readonly base_b_tree_manifest_sha256: string | null
+  /** Frozen contract hashes object. */
+  readonly frozen_contracts: Readonly<Record<string, unknown>>
+  /** Runtime agent metadata object. */
+  readonly runtime_meta: Readonly<Record<string, unknown>>
+  /** Recorded attempts array. */
+  readonly attempts: readonly unknown[]
+  /** Recorded comparisons array. */
+  readonly comparisons: readonly unknown[]
+  /** Recorded verifications array. */
+  readonly verifications: readonly unknown[]
+  /** Applied lessons evaluated in Stage 6A. */
+  readonly applied_lessons: readonly ManifestAppliedLesson[]
+  /** Proposal identifiers emitted during Stage 6A. */
+  readonly new_proposal_ids: readonly string[]
+}
+
+/** Minimal structural manifest subset required by `validateManifestTransition`. */
+export type ManifestTransitionInput = Pick<
+  RunManifest,
+  'status' | 'selected_candidate' | 'final_outcome' | 'evidence_waiver_signed'
+> & {
+  /** Comparison records carrying optional `evidence_gap` and `verdict` fields. */
+  readonly comparisons: readonly {
+    /** Whether a required accident evidence gap remains. */
+    readonly evidence_gap?: boolean
+    /** Five-way verdict or `SKIPPED`. */
+    readonly verdict?: ComparisonVerdict
+  }[]
+}
+
 /** Input parameters for deterministic final outcome resolution. */
 export interface StateMachineInput {
   /** Implementation status dimension. */
@@ -754,4 +829,55 @@ export interface StatusSnapshot {
   readonly pendingProposalCount: number
   /** Count of active deferred proposals. */
   readonly deferredProposalCount: number
+}
+
+/** Category of a repo-local VE artifact checked by `checkRepoArtifacts`. */
+export type ArtifactKind =
+  | 'run_manifest'
+  | 'proposal_queue'
+  | 'lesson_stats'
+  | 'draft_state'
+  | 'external_review'
+
+/** Owning agent role responsible for fixing a repo-local VE artifact issue in place. */
+export type ArtifactOwnerRole = 'team_lead' | 'foreman' | 'audit_team_lead'
+
+/** One structured validation issue discovered in a repo-local VE artifact. */
+export interface ArtifactValidationIssue {
+  /** Artifact category where the issue occurred. */
+  readonly kind: ArtifactKind
+  /** Role responsible for remediating this artifact in place. */
+  readonly owner: ArtifactOwnerRole
+  /** Repository-relative POSIX path of the offending artifact. */
+  readonly file: string
+  /** Concise machine-readable issue code. */
+  readonly code: string
+  /** Human-readable description of the validation error. */
+  readonly message: string
+  /** Optional 1-based line number for JSONL files. */
+  readonly line?: number
+  /** Actionable in-place remediation guidance. */
+  readonly hint?: string
+}
+
+/** Options for strictly read-only, lock-free repo-local artifact validation. */
+export interface CheckRepoArtifactsOptions {
+  /** Optional single-segment run ID under `.memory/DEGRADED_REVIEW/<runId>/` to scope the check. */
+  readonly runId?: string
+  /** When `runId` is specified, also include `.memory/ve/pending_global_backprop.jsonl`. */
+  readonly includeProposals?: boolean
+}
+
+/** Structured result returned by `checkRepoArtifacts`. */
+export interface RepoArtifactsCheckResult {
+  /** Whether all inspected repo-local VE artifacts passed validation. */
+  readonly ok: boolean
+  /** Resolved repository root path. */
+  readonly repoRoot: string
+  /** Scoped run identifier when `options.runId` was provided. */
+  readonly runId?: string
+  /** Total number of repo-local artifacts inspected. */
+  readonly checkedCount: number
+  /** Structured validation issues (empty when `ok === true`). */
+  readonly issues: readonly ArtifactValidationIssue[]
 }

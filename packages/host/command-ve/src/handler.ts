@@ -10,6 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-working-directory'
+import { checkRepoArtifacts } from './artifacts.ts'
 import {
   decideProposal,
   getGlobalVeDir,
@@ -31,7 +32,9 @@ import {
 } from './drafts.ts'
 import { sha256Hex } from './path-safety.ts'
 import { ensureSeeds } from './seeds.ts'
-import type { DraftGateCheckResult, StatusSnapshot } from './types.ts'
+import type { ArtifactValidationIssue, DraftGateCheckResult, StatusSnapshot } from './types.ts'
+
+const MAX_INLINE_ARTIFACT_ISSUES = 5
 
 /**
  * Resolve the effective working directory for a `/ve` invocation following
@@ -125,6 +128,7 @@ export function buildForemanFollowupPrompt(params: {
   readonly draftDir?: string
   readonly versionFile?: string
   readonly pendingProposalCount: number
+  readonly repoArtifactIssues?: readonly ArtifactValidationIssue[]
 }): string {
   const proposalLine = params.pendingProposalCount > 0
     ? `Pending unreviewed global backprop proposals: ${params.pendingProposalCount} (remind the user to run \`/ve review\` before finalizing).`
@@ -152,6 +156,23 @@ export function buildForemanFollowupPrompt(params: {
       '- Ask the user what bug/feature they want to plan (clarifying goals, non-goals, constraints, and acceptance criteria only), and once the requirement is clear provide an exact copy-pasteable `/ve task <refined_requirement>` command to initialize the draft.',
     ]
 
+  const artifactIssues = params.repoArtifactIssues ?? []
+  const artifactLines = artifactIssues.length > 0
+    ? [
+      '',
+      '[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]',
+      `- Detected ${artifactIssues.length} unresolved repo-local VE artifact validation issue(s) under ${join(params.repoRoot, '.memory')}.`,
+      '- You are authorized and required to call read-only `ve_check_artifacts` and repair these repo-local VE artifacts in place under `.memory/` (e.g. `.memory/DEGRADED_REVIEW/*/manifest.json`, `.memory/ve/pending_global_backprop.jsonl`, `.memory/ve/03-lessons.stats.json`, `.memory/foreman/drafts/**`) until `ve_check_artifacts` returns `ok: true`, while strictly obeying all 7 Hard Redlines (NEVER touch production source/tests, `.memory/prompt/`, other repositories, `$VEH_HOME/ve/`, or `CONSTITUTION.md`).',
+      ...artifactIssues.slice(0, MAX_INLINE_ARTIFACT_ISSUES).map((issue) => {
+        const loc = issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file
+        return `  - [${issue.code}] ${loc}: ${issue.message}`
+      }),
+      ...(artifactIssues.length > MAX_INLINE_ARTIFACT_ISSUES
+        ? [`  - ... and ${artifactIssues.length - MAX_INLINE_ARTIFACT_ISSUES} more issue(s); call \`ve_check_artifacts\` to inspect the full list.`]
+        : []),
+    ]
+    : []
+
   return [
     params.headline,
     '',
@@ -172,6 +193,7 @@ export function buildForemanFollowupPrompt(params: {
     '  7. NEVER modify `CONSTITUTION.md`.',
     '- Long `/ve task` command delivery: whenever providing a long `/ve task <refined_requirement>` command to the user, in addition to providing the full command text in your reply, also write the full command to a local temporary file under `/tmp/` (e.g. `.md`) wrapped inside a Markdown fenced code block (dynamically increasing the outer backtick count if the command itself contains backticks) for one-click copy, and include a clickable file path link in your reply.',
     ...draftLines,
+    ...artifactLines,
   ].join('\n')
 }
 
@@ -216,6 +238,7 @@ export async function executeVeCommand(
       await registerWorkspace(repoRoot, env)
       if (command.requirement === undefined) {
         const status = await getVeStatus(repoRoot, env)
+        const artifactCheck = await checkRepoArtifacts(repoRoot)
         invocation.agent.followup(createUserMessage({
           content: [
             ...invocation.attachments,
@@ -226,6 +249,7 @@ export async function executeVeCommand(
                 repoRoot,
                 globalVeDir,
                 pendingProposalCount: status.pendingProposalCount,
+                repoArtifactIssues: artifactCheck.issues,
               }),
             },
           ],
@@ -241,6 +265,7 @@ export async function executeVeCommand(
         env,
       })
       const status = await getVeStatus(repoRoot, env)
+      const artifactCheck = await checkRepoArtifacts(repoRoot)
       invocation.agent.followup(createUserMessage({
         content: [
           ...invocation.attachments,
@@ -254,6 +279,7 @@ export async function executeVeCommand(
               draftDir: getDraftDir(repoRoot, draft.draft_id),
               versionFile: draft.current_version_file,
               pendingProposalCount: status.pendingProposalCount,
+              repoArtifactIssues: artifactCheck.issues,
             }),
           },
         ],
@@ -276,6 +302,7 @@ export async function executeVeCommand(
       const noteText = command.note === undefined ? '' : ` Note: ${command.note}`
       const editText = resumed.capturedManualEdit ? ' (manual edit captured into new version)' : ''
       const status = await getVeStatus(repoRoot, env)
+      const artifactCheck = await checkRepoArtifacts(repoRoot)
       invocation.agent.followup(createUserMessage({
         content: [
           ...invocation.attachments,
@@ -289,6 +316,7 @@ export async function executeVeCommand(
               draftDir: getDraftDir(repoRoot, resumed.state.draft_id),
               versionFile: resumed.state.current_version_file,
               pendingProposalCount: status.pendingProposalCount,
+              repoArtifactIssues: artifactCheck.issues,
             }),
           },
         ],
@@ -312,6 +340,7 @@ export async function executeVeCommand(
         ? `Superseded ${revised.supersededFrom} -> new draft ${revised.state.draft_id} (archived ${revised.archivedExportPath}).`
         : `Revised draft ${revised.state.draft_id} -> ${revised.state.current_version_file}.`
       const status = await getVeStatus(repoRoot, env)
+      const artifactCheck = await checkRepoArtifacts(repoRoot)
       invocation.agent.followup(createUserMessage({
         content: [
           ...invocation.attachments,
@@ -325,6 +354,7 @@ export async function executeVeCommand(
               draftDir: getDraftDir(repoRoot, revised.state.draft_id),
               versionFile: revised.state.current_version_file,
               pendingProposalCount: status.pendingProposalCount,
+              repoArtifactIssues: artifactCheck.issues,
             }),
           },
         ],
@@ -378,20 +408,10 @@ export async function executeVeCommand(
         includeDeferred: command.includeDeferred,
         env,
       })
-      const warningLines = summary.warnings !== undefined && summary.warnings.length > 0
-        ? [
-          '',
-          `Validation warnings (${summary.warnings.length}):`,
-          ...summary.warnings.map(w => `- ${w}`),
-        ]
-        : []
       if (summary.proposals.length === 0) {
         return {
           kind: 'success',
-          text: [
-            `No proposals to review (scanned ${summary.scannedRepos} repo(s), aggregated ${summary.aggregatedRuns} run(s)).`,
-            ...warningLines,
-          ].join('\n'),
+          text: `No proposals to review (scanned ${summary.scannedRepos} repo(s), aggregated ${summary.aggregatedRuns} run(s)).`,
         }
       }
       const lines = summary.proposals.map(
@@ -402,7 +422,6 @@ export async function executeVeCommand(
         text: [
           `Proposals (${summary.proposals.length}, ${summary.totalBytes} bytes across ${summary.scannedRepos} repo(s)):`,
           ...lines,
-          ...warningLines,
         ].join('\n'),
       }
     }

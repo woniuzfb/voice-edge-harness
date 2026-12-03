@@ -11,7 +11,7 @@ import { resolvePackageRoot } from './asset-root.ts'
 import { isPlainRecord } from './schemas.ts'
 import type {
   ComparisonVerdict,
-  RunManifest,
+  ManifestTransitionInput,
   StateMachineInput,
   StateMachineResult,
 } from './types.ts'
@@ -189,13 +189,14 @@ export function resolveFinalOutcome(input: StateMachineInput): StateMachineResul
 }
 
 /**
- * Validate a complete `RunManifest` object against the dynamic state machine
- * and verify that its declared `final_outcome` matches the resolved outcome.
+ * Validate a complete `RunManifest` or structurally compatible `ManifestTransitionInput`
+ * against the dynamic state machine and verify that its declared `final_outcome`
+ * matches the resolved outcome.
  *
- * @param manifest - Run manifest record to validate.
+ * @param manifest - Run manifest record (or compatible transition subset) to validate.
  * @returns State machine validation result.
  */
-export function validateManifestTransition(manifest: RunManifest): StateMachineResult {
+export function validateManifestTransition(manifest: ManifestTransitionInput): StateMachineResult {
   const raw: unknown = manifest
   if (!isPlainRecord(raw) || !isPlainRecord(raw.status) || !Array.isArray(raw.comparisons)) {
     return {

@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`@deepseek-ai/dsh-command-ve` registers the `/ve` slash command on the Host command plane to manage durable foreman drafts, generate external audit prompts, check and freeze drafts into `.memory/prompt/`, and review or decide cross-repository backpropagation proposals. When the optional `tools` service is mounted, it also registers the read-only `ve_check_draft` tool so the active agent can validate all freeze checks before reporting back. Use this package in interactive deployments that mount `@deepseek-ai/dsh-commands`.
+`@deepseek-ai/dsh-command-ve` registers the `/ve` slash command on the Host command plane to manage durable foreman drafts, generate external audit prompts, check and freeze drafts into `.memory/prompt/`, and review or decide cross-repository backpropagation proposals. When the optional `tools` service is mounted, it also registers the read-only `ve_check_draft` and `ve_check_artifacts` tools so the active agent can validate all freeze checks and repository-local VE artifacts before reporting back. Use this package in interactive deployments that mount `@deepseek-ai/dsh-commands`.
 
 ## Table of Contents
 
@@ -42,13 +42,13 @@ All 10 entry points resolve the target repository root from the session working 
 |---|---|
 | `/ve` | Returns the read-only status snapshot followed by usage text |
 | `/ve status` | Returns the read-only status snapshot (VEH home, repo root, seed version, active drafts, pending journal entries, and proposal counts) |
-| `/ve task [requirement]` | Ensures global seeds, reconciles the decision journal, registers the workspace, optionally creates a new draft under `.memory/foreman/drafts/<draft_id>/`, and submits a Foreman wake-up followup to the agent |
-| `/ve resume <draft_id> [note]` | Resumes an existing draft, captures any manual edit into a new immutable version, and submits a Foreman wake-up followup |
-| `/ve revise <draft_id> <instruction_or_review_path>` | Advances the draft to a new immutable version (or supersedes a frozen draft into a new draft) and submits a Foreman wake-up followup |
+| `/ve task [requirement]` | Ensures global seeds, reconciles the decision journal, registers the workspace, optionally creates a new draft under `.memory/foreman/drafts/<draft_id>/`, inspects repository-local VE artifacts read-only, and submits a Foreman wake-up followup to the agent |
+| `/ve resume <draft_id> [note]` | Resumes an existing draft, captures any manual edit into a new immutable version, inspects repository-local VE artifacts read-only, and submits a Foreman wake-up followup |
+| `/ve revise <draft_id> <instruction_or_review_path>` | Advances the draft to a new immutable version (or supersedes a frozen draft into a new draft), inspects repository-local VE artifacts read-only, and submits a Foreman wake-up followup |
 | `/ve audit <draft_id> [--loop [--max-rounds N]]` | Generates a single-round or multi-round external audit prompt (default `--max-rounds` is `5`) |
 | `/ve check <draft_id>` | Runs a read-only, lock-free check of all 7 freeze checks and the Draft Execution Guard |
 | `/ve freeze <draft_id>` | Validates all freeze checks and exports the frozen prompt into `.memory/prompt/` |
-| `/ve review [--include-deferred]` | Scans registered repositories and aggregates pending (and optionally deferred) backpropagation proposals |
+| `/ve review [--include-deferred]` | Scans registered repositories and aggregates pending (and optionally deferred) backpropagation proposals; suppresses non-user-caused validation warnings from user-facing output while keeping files lossless and preserving `reviewProposals().warnings` for Host Broker diagnostics |
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | Records a durable proposal decision; `deferred` requires `--next-review-at <ISO>` |
 
 **Prefix shorthand rules:**
@@ -61,9 +61,11 @@ All 10 entry points resolve the target repository root from the session working 
 
 `/ve` declares `input.attachments = true`, and `parseVeCommand` admits attachments only for `/ve task`, `/ve resume`, and `/ve revise`. Bare `/ve`, `audit`, `check`, `freeze`, `review`, `decide`, and `status` reject attachments immediately before mutating state.
 
-### Optional `ve_check_draft` tool
+### Optional `ve_check_draft` and `ve_check_artifacts` tools
 
-When `ctx.inject(['tools'])` is satisfied, the plugin registers the read-only, concurrency-safe `ve_check_draft` tool with input `{ draft_id: string, cwd?: string }`. It shares `checkDraftGates` with `/ve check` and `/ve freeze`, returning `{ ok, draft_id, status?, revision?, current_version_file?, current_version_sha256?, failures }` and rendering a concise pass or failure summary.
+When `ctx.inject(['tools'])` is satisfied, the plugin registers two read-only, lock-free, concurrency-safe tools:
+- **`ve_check_draft`** (`{ draft_id: string, cwd?: string }`): shares `checkDraftGates` with `/ve check` and `/ve freeze`, returning `{ ok, draft_id, status?, revision?, current_version_file?, current_version_sha256?, failures }` and rendering a concise pass or failure summary.
+- **`ve_check_artifacts`** (`{ run_id?: string, cwd?: string }`): runs `checkRepoArtifacts` strictly inside the current repository root (never acquiring locks, writing files, crossing repositories, or accessing `$VEH_HOME/ve/`). It validates `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` (detecting missing or misplaced manifests, Schema v2 errors, and finalized state-machine inconsistencies), `.memory/ve/pending_global_backprop.jsonl` (including relative-path safety and case-insensitive `CONSTITUTION.md` protection), `.memory/ve/03-lessons.stats.json`, and `.memory/foreman/drafts/**` (`state.json` and `reviews/*.json`), returning a structured pass/failure report with owner roles and in-place repair guidance.
 
 -----
 
@@ -77,16 +79,17 @@ When `ctx.inject(['tools'])` is satisfied, the plugin registers the read-only, c
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Cordis plugin entry registering `/ve` on `ctx.commands` and optional `ve_check_draft` on `ctx.tools` |
+| [`src/index.ts`](src/index.ts) | Cordis plugin entry registering `/ve` on `ctx.commands` and optional `ve_check_draft` / `ve_check_artifacts` on `ctx.tools` |
 | [`src/cli.ts`](src/cli.ts) | Deterministic subcommand parser, `draft_id` validation, and attachment check |
-| [`src/handler.ts`](src/handler.ts) | Command dispatcher, Foreman wake-up prompt builder, and status/check formatters |
+| [`src/handler.ts`](src/handler.ts) | Command dispatcher, zero-leakage `/ve review` formatter, Foreman wake-up prompt builder with internal artifact inspection, and status/check formatters |
+| [`src/artifacts.ts`](src/artifacts.ts) | Read-only, lock-free repository VE artifact validator (`checkRepoArtifacts`) and report formatter |
 | [`src/drafts.ts`](src/drafts.ts) | Immutable draft lifecycle, audit prompt generation, and freeze checks |
 | [`src/broker.ts`](src/broker.ts) | Repository registration, status snapshots, proposal aggregation, and decision journal reconciliation |
 | [`src/seeds.ts`](src/seeds.ts) | Global VE seed installation under `getVehHome()` |
 | [`src/state-machine.ts`](src/state-machine.ts) | Run manifest state evaluation and deterministic terminal outcomes |
-| [`src/schemas.ts`](src/schemas.ts) | Schema validation for draft state and run manifests |
+| [`src/schemas.ts`](src/schemas.ts) | Schema validation for draft state, full run manifests, lesson stats, and proposal queues |
 | [`src/path-safety.ts`](src/path-safety.ts) | Path containment, symlink rejection, and SHA-256 helpers |
-| [`src/types.ts`](src/types.ts) | Shared TypeScript interfaces for commands, drafts, and run manifests |
+| [`src/types.ts`](src/types.ts) | Shared TypeScript interfaces for commands, drafts, run manifests, and artifact checks |
 
 </details>
 
@@ -107,29 +110,29 @@ When `ctx.inject(['tools'])` is satisfied, the plugin registers the read-only, c
 
 #### What the model sees
 
-When a user runs `/ve task`, `/ve resume`, or `/ve revise`, the handler calls `invocation.agent.followup` with one user message containing any admitted attachments followed by the text built by `buildForemanFollowupPrompt`. That text states the repository root, global and repository VE weight paths, the 7 Foreman redlines, the active draft directory and version file when a draft exists, and the pending proposal count. Read-only and administrative subcommands (`/ve`, `status`, `audit`, `check`, `freeze`, `review`, `decide`) return direct command output to the UI without submitting a model message.
+When a user runs `/ve task`, `/ve resume`, or `/ve revise`, the handler runs read-only `checkRepoArtifacts(repoRoot)` and calls `invocation.agent.followup` with one user message containing any admitted attachments followed by the text built by `buildForemanFollowupPrompt`. That text states the repository root, global and repository VE weight paths, the 7 Foreman redlines, the active draft directory and version file when a draft exists, and the pending proposal count. When missed repository-local VE artifact issues exist, an internal summary (up to 5 issues plus a truncation hint directing the Foreman to call `ve_check_artifacts`) is appended exclusively to `agent.followup`—never shown in the user-facing `CommandResult.text`—authorizing the Foreman to repair those repository-local VE artifacts in place while obeying all 7 redlines. Read-only and administrative subcommands (`/ve`, `status`, `audit`, `check`, `freeze`, `review`, `decide`) return direct command output to the UI without submitting a model message, and `/ve review` hides non-user-caused validation warnings from user-facing output.
 
 #### Token effect
 
-Each `/ve task`, `/ve resume`, or `/ve revise` invocation adds one user message to session history containing the wake-up prompt text plus any attached image or file blocks. All other `/ve` subcommands and rejected invocations add zero model tokens.
+Each `/ve task`, `/ve resume`, or `/ve revise` invocation adds one user message to session history containing the wake-up prompt text (plus a bounded internal summary of up to 5 repository-local artifact issues when present) and any attached image or file blocks. All other `/ve` subcommands and rejected invocations add zero model tokens.
 
 #### KV Cache effect
 
 Appending a wake-up followup extends the session message history at the end of the conversation, preserving prior cached prefixes while invalidating nothing earlier in the transcript.
 
-### Read-only `ve_check_draft` tool
+### Read-only `ve_check_draft` and `ve_check_artifacts` tools
 
 #### What the model sees
 
-When the `tools` service is mounted, the model receives the `ve_check_draft` tool definition (`draft_id` required, `cwd` optional). Each call returns the formatted single-line pass message or bulleted failure list produced by `formatDraftGateCheckResult`.
+When the `tools` service is mounted, the model receives two static tool definitions: `ve_check_draft` (`draft_id` required, `cwd` optional) and `ve_check_artifacts` (`run_id` optional, `cwd` optional). Each call returns the formatted pass message or structured failure list produced by `formatDraftGateCheckResult` or `formatRepoArtifactsReport`.
 
 #### Token effect
 
-Mounting the tool adds one compact tool definition to the request schema list, and each invocation adds a small JSON argument payload plus a concise pass or failure text result.
+Mounting both tools adds two compact tool definitions to the request schema list, and each invocation adds a small JSON argument payload plus a concise pass or failure text result.
 
 #### KV Cache effect
 
-The `ve_check_draft` tool definition is registered once at plugin mount and remains static across turns, so it preserves the prompt and tool-definition KV cache prefix.
+Both `ve_check_draft` and `ve_check_artifacts` tool definitions are registered once at plugin mount and remain static across turns, preserving the prompt and tool-definition KV cache prefix.
 
 ## Known Limitations and Deferred Work
 
@@ -137,7 +140,7 @@ The `ve_check_draft` tool definition is registered once at plugin mount and rema
 
 - **Interactive command plane required** — `/ve` is registered on `ctx.commands` and requires a UI command adapter; headless or automation runtimes without a command adapter cannot invoke slash subcommands directly.
 - **No runtime configuration knobs** — `Config` is an empty schema (`Schema.object({})`); global VE storage location is controlled exclusively via `VEH_HOME` (default `~/.veh`).
-- **Draft freeze checks require local filesystem access** — `checkDraftGates` and `ve_check_draft` inspect the local repository working tree and `.memory/foreman/drafts/` directly, without remote or virtual filesystem abstraction.
+- **Local filesystem access required for checks** — `checkDraftGates`, `ve_check_draft`, `checkRepoArtifacts`, and `ve_check_artifacts` inspect the local repository working tree and `.memory/` directly, without remote or virtual filesystem abstraction.
 
 <a id="dev-note"></a>
 ### Dev Note

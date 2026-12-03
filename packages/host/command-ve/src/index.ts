@@ -8,10 +8,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import Schema from '@deepseek-ai/schemastery'
+import { checkRepoArtifacts, formatRepoArtifactsReport } from './artifacts.ts'
 import { resolveRepoRoot } from './broker.ts'
 import { checkDraftGates } from './drafts.ts'
 import { executeVeCommand, formatDraftGateCheckResult } from './handler.ts'
-import type { DraftGateCheckResult } from './types.ts'
+import type { DraftGateCheckResult, RepoArtifactsCheckResult } from './types.ts'
 
 /** Cordis plugin name for `@deepseek-ai/dsh-command-ve`. */
 export const name = 'command-ve'
@@ -107,7 +108,7 @@ export function apply(ctx: Context): void {
       return
     }
 
-    const dispose = toolsService.register({
+    const disposeDraft = toolsService.register({
       name: 've_check_draft',
       description: 'Read-only, lock-free pre-check of all 7 /ve freeze gates and the Draft Execution Guard for a foreman draft.',
       parameters: {
@@ -178,8 +179,82 @@ export function apply(ctx: Context): void {
       },
     })
 
-    if (typeof dispose === 'function') {
-      inner.effect(() => dispose)
-    }
+    const disposeArtifacts = toolsService.register({
+      name: 've_check_artifacts',
+      description: 'Read-only, lock-free validator for repo-local VE artifacts (run manifests, proposal queue, lesson stats, and foreman draft states/reviews).',
+      parameters: {
+        type: 'object',
+        properties: {
+          run_id: {
+            type: 'string',
+            description: 'Optional single-segment run ID under .memory/DEGRADED_REVIEW/<run_id>/ to scope the check.',
+          },
+          cwd: {
+            type: 'string',
+            description: 'Optional working directory or repository path used to locate the repo root.',
+          },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean', description: 'Whether all inspected repo-local VE artifacts passed validation.' },
+            repoRoot: { type: 'string', description: 'Resolved repository root path.' },
+            runId: { type: 'string', description: 'Scoped run identifier when run_id was provided.' },
+            checkedCount: { type: 'integer', description: 'Total number of repo-local artifacts inspected.' },
+            issues: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  kind: { type: 'string' },
+                  owner: { type: 'string' },
+                  file: { type: 'string' },
+                  code: { type: 'string' },
+                  message: { type: 'string' },
+                  line: { type: 'integer' },
+                  hint: { type: 'string' },
+                },
+                required: ['kind', 'owner', 'file', 'code', 'message'],
+                additionalProperties: false,
+              },
+              description: 'List of structured validation issues (empty when ok is true).',
+            },
+          },
+          required: ['ok', 'repoRoot', 'checkedCount', 'issues'],
+          additionalProperties: false,
+        },
+        render(_args, value) {
+          return [{ type: 'text', text: formatRepoArtifactsReport(value as RepoArtifactsCheckResult) }]
+        },
+      },
+      isConcurrencySafe: () => true,
+      async execute(args: unknown, exec?: unknown) {
+        if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
+          throw new Error('ve_check_artifacts requires an object argument when provided.')
+        }
+        const raw = (args ?? {}) as { readonly run_id?: unknown; readonly cwd?: unknown }
+        if (raw.run_id !== undefined && typeof raw.run_id !== 'string') {
+          throw new Error('ve_check_artifacts "run_id" must be a string when provided.')
+        }
+        if (raw.cwd !== undefined && typeof raw.cwd !== 'string') {
+          throw new Error('ve_check_artifacts "cwd" must be a string when provided.')
+        }
+
+        const effectiveCwd = resolveToolCwd(inner, raw.cwd?.trim(), exec)
+        const repoRoot = await resolveRepoRoot(effectiveCwd)
+        return checkRepoArtifacts(
+          repoRoot,
+          raw.run_id !== undefined ? { runId: raw.run_id } : undefined,
+        )
+      },
+    })
+
+    inner.effect(() => () => {
+      disposeDraft()
+      disposeArtifacts()
+    })
   })
 }

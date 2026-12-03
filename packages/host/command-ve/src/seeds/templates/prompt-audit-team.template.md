@@ -74,4 +74,6 @@
   ]
 }
 ```
+
+3. **落盘后同源校验与当场修正（强制）**：写入本次 `<review_id>.json` 后、向用户汇报前，Audit Lead **必须**调用只读无锁同源校验工具 `ve_check_draft`（传入 `draft_id`）或 `ve_check_artifacts` 核验该 `reviews/<review_id>.json` 的 JSON 语法与 `ExternalReviewRecord` Schema 合法性；若报出任何语法或 Schema 违例，必须当场仅修正本次新落盘的 `<review_id>.json`（**严禁覆写任何历史已完成轮次的 `reviews/*.json`**，严禁修改草稿、`state.json` 或源码）并复跑校验确认通过后再汇报。
 ````

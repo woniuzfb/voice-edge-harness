@@ -45,21 +45,21 @@ VoiceEdge Harness 与上游 DeepSeek Harness 均处于 _开发者预览_ 阶段�
 | `/ve audit <draft_id> [--loop [--max-rounds N]]` | 审查 | 为当前草稿版本生成绑定 `current_version_sha256` 的外部 Fresh-Pair 审查 Prompt；`--loop` 开启多轮审查循环，默认 `N = 5`。 |
 | `/ve check <draft_id>` | 只读 | 严格只读、无锁、零写盘预检全部 7 项定稿门禁与 Draft Execution Guard。 |
 | `/ve freeze <draft_id>` | 定稿 | 校验全部 7 项定稿门禁，剥离 `DRAFT_ONLY` 横幅、写入 `VE_FROZEN_PROOF` 元数据块，并将冻结后的 Team Lead 任务契约导出至 `.memory/prompt/<draft_id>.md`。 |
-| `/ve review [--include-deferred]` | 治理 | 通过 Host Broker 汇总并审阅各已登记仓库中脱敏后的待审全局反传提案（可选包含已延后项）。 |
+| `/ve review [--include-deferred]` | 治理 | 通过 Host Broker 汇总并审阅各已登记仓库中脱敏后的待审全局反传提案（可选包含已延后项）；非用户改动造成的产物校验告警不对用户展示，留待归属仓库下次包工头/Team Lead 自检修复。 |
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | 治理 | 通过四阶段事务日志对跨仓全局提案落盘裁决结果，并更新全局规则与统计（`deferred` 必须提供 `--next-review-at <ISO>`，其他裁决禁止携带该参数）。 |
 | `/ve status` | 只读 | 严格只读展示当前活跃草稿、已登记工作区、待审提案与全局规则元数据快照，不修改任何状态。 |
 
 **附件门控**：仅 `task`、`resume` 与 `revise` 允许携带附件；其余 7 个子命令携带附件时将立即拒绝且不触发模型调用。
 
-**只读自检工具（`ve_check_draft`）**：当 `tools` 服务已挂载时，`@deepseek-ai/dsh-command-ve` 会可选注册 `ve_check_draft`。该工具无锁、零写盘，并与 `/ve check`、`/ve freeze` 共用单一真相源 `checkDraftGates`，供包工头在每轮回复前自检草稿门禁。
+**只读自检工具（`ve_check_draft`、`ve_check_artifacts`）**：当 `tools` 服务已挂载时，`@deepseek-ai/dsh-command-ve` 会注册两项无锁、零写盘、并发安全的只读工具。`ve_check_draft` 与 `/ve check`、`/ve freeze` 共用单一真相源 `checkDraftGates`，供包工头在每轮回复前自检草稿门禁；`ve_check_artifacts` 对当前仓库内的 VE 产物（`.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 含缺失/误放检查与终态状态机校验、`.memory/ve/pending_global_backprop.jsonl`、`.memory/ve/03-lessons.stats.json` 及 `.memory/foreman/drafts/*/{state.json,reviews/*.json}`）执行逐级 `lstat` 防符号链接逃逸校验，严禁跨仓访问或触碰 `~/.veh/ve/`。
 
 ### 端到端工作流程
 
 1. **包工头起草与不可变版本迭代**：使用 `/ve task [requirement]` 创建草稿（或不带参数运行 `/ve task` 先进入待命接单模式澄清范围），并通过 `/ve resume` 或 `/ve revise` 多轮细化需求。每次修订均递增落盘不可变 `versions/vNNN.md` 并更新 `state.json`；包工头可只读查码并在回复前调用 `ve_check_draft` 自检，严禁修改源码或运行测试。
 2. **可选外部 Fresh-Pair 审查**：执行 `/ve audit <draft_id>` 生成单轮外部审查 Prompt，或附加 `--loop [--max-rounds N]`（默认 `N = 5`）开展多轮审查与修订；`/ve revise` 在吸收外部审查意见前会校验摘要（防 `PROMPT_HASH_MISMATCH`）。
 3. **7 项定稿门禁与冻结导出**：先用 `/ve check <draft_id>` 只读核验全部 7 项定稿门禁与 Draft Execution Guard，再执行 `/ve freeze <draft_id>` 将冻结契约导出至 `.memory/prompt/<draft_id>.md`（旧版冻结契约归档至 `.memory/prompt/archive/`）。全部 7 项门禁依次校验：（1）零未解析 `<...>` 占位符；（2）零 `open_blockers`；（3）审查记录 Schema 合法、零 `NEEDS_RECONFIRM` 且全部 P0/P1 已关闭；（4）核心章节完备（目标、非目标、白名单、Oracle、DoD）；（5）`effective_lessons_sha256` 与 `template_sha256` 有效；（6）草稿正文哈希与 `state.current_version_sha256` 一致；（7）基线新鲜度校验（`BASIS_STALE` 须由人类显式确认 `basis_override_ack`）。
-4. **Team Lead 阶段 0–6B 编排与 A/B 对比**：基于冻结后的 `.memory/prompt/<draft_id>.md` 开启 Team Lead 会话。Team Lead 依次执行阶段 0.0 Preflight（校验 `DRAFT_NOT_FROZEN`、`PROMPT_NOT_FROZEN` 与 `TEAM_MODE_REQUIRED`）、里程碑 A 设计与里程碑 B 并行 Worker 实施及 Fresh-Pair 审查、阶段 3 本地静态与测试门禁、阶段 4 在 `/tmp` 隔离沙箱内执行 `degraded-solo` A/B 对比、可选阶段 5 零继承融合复验，以及阶段 6A/6B 收口（`06_finalize.md` 与 `manifest.json`）。
-5. **跨仓全局反传治理**：运行 `/ve review [--include-deferred]` 审阅各登记仓库提交的脱敏全局教训提案，随后使用 `/ve decide` 裁决。Host Broker 通过四阶段 `decision_journal.jsonl` 事务日志幂等落盘，并按 `run_id` 幂等汇总全局 `03-lessons.stats.json`。
+4. **Team Lead 阶段 0–6B 编排与 A/B 对比**：基于冻结后的 `.memory/prompt/<draft_id>.md` 开启 Team Lead 会话。Team Lead 依次执行阶段 0.0 Preflight（校验 `DRAFT_NOT_FROZEN`、`PROMPT_NOT_FROZEN` 与 `TEAM_MODE_REQUIRED`）、里程碑 A 设计与里程碑 B 并行 Worker 实施及 Fresh-Pair 审查、阶段 3 本地静态与测试门禁、阶段 4 在 `/tmp` 隔离沙箱内执行 `degraded-solo` A/B 对比、可选阶段 5 零继承融合复验，以及阶段 6A/6B 收口（`06_finalize.md` 与 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`），并在初始化后与收口前调用 `ve_check_artifacts` 当场修复全部校验问题。
+5. **跨仓全局反传治理**：运行 `/ve review [--include-deferred]` 审阅各登记仓库提交的脱敏全局教训提案，随后使用 `/ve decide` 裁决。Host Broker 通过四阶段 `decision_journal.jsonl` 事务日志幂等落盘，并按 `run_id` 幂等汇总全局 `03-lessons.stats.json`。非用户改动造成的校验告警不会在 `/ve review` 向用户展示，而是留待归属仓库下次 `/ve task`、`/ve resume`、`/ve revise` 或 Team Lead 运行时在内部上下文中发现并当场修复。
 
 ### 核心安全约束
 
@@ -72,11 +72,12 @@ VoiceEdge Harness 与上游 DeepSeek Harness 均处于 _开发者预览_ 阶段�
 
 | 路径 | 职责 |
 | --- | --- |
-| `~/.veh/ve/` | 全局 VE 根目录，存放人类独占的 `CONSTITUTION.md`、内置种子规则（`00-kickoff.md`–`04-compare-backprop.md`、`ARCHIVE.md`、`templates/`）、`workspace_registry.json`、`03-lessons.stats.json`、`reviewed_proposals.jsonl`、`deferred_proposals.jsonl` 与 `decision_journal.jsonl`。 |
+| `~/.veh/ve/` | 全局 VE 根目录，存放人类独占的 `CONSTITUTION.md`、内置种子规则（`00-kickoff.md`–`04-compare-backprop.md`、`ARCHIVE.md`、`templates/`）、`workspaces.json`、`03-lessons.stats.json`、`reviewed_proposals.jsonl`、`deferred_proposals.jsonl` 与 `decision_journal.jsonl`。 |
 | `.memory/foreman/drafts/<draft_id>/` | 持久化包工头草稿目录，存放 `state.json`、不可变 `versions/vNNN.md` 以及外部审查 Prompt 与记录。 |
 | `.memory/prompt/` | 仅由 `/ve freeze <draft_id>` 导出的冻结 Team Lead 任务契约（`<draft_id>.md`），被替代的历史契约归档于 `.memory/prompt/archive/`。 |
-| `.memory/report/<run_id>/` | 单次 Team Lead 运行的证据账本（`01_milestone_a_design.md`、`02_team_pre_pass.md`、`03_team_final_pass.md`、`04_compare_team_vs_degraded.md`、`05_fusion_c_pass.md`、`06_finalize.md` 与 `manifest.json`）。 |
-| `.memory/ve/` | 仓库本地 VE 教训与等待 `/ve review`、`/ve decide` 审理的 `pending_global_backprop.jsonl` 队列。 |
+| `.memory/report/<run_id>/` | 单次 Team Lead 运行的证据账本（`00_workflow_patch.md`、`01_milestone_a_design.md`、`02_team_pre_pass.md`、`03_team_final_pass.md`、`04_compare_team_vs_degraded.md`、`05_fusion_c_pass.md` 与 `06_finalize.md`）。 |
+| `.memory/DEGRADED_REVIEW/<run_id>/` | 单次运行的必需 Schema v2 `manifest.json`（整数 `schema_version: 2`、四维状态、attempts/comparisons/verifications、`applied_lessons`）、冻结的 `task_contract.frozen.md` / `compare_protocol.frozen.md`、`degraded_review.md` 与 `lesson_candidates.md`。 |
+| `.memory/ve/` | 仓库本地 VE 教训、`03-lessons.stats.json` 与等待 `/ve review`、`/ve decide` 审理的 `pending_global_backprop.jsonl` 队列。 |
 | `/tmp/` | 阶段 4 `degraded-solo` A/B 对比运行的隔离沙箱，以及可选落盘的长 `/ve task` 命令临时文件，确保真实仓库零污染。 |
 
 <a id="run"></a>
