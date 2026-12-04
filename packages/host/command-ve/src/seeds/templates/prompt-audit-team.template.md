@@ -1,6 +1,6 @@
 # 任务 Prompt 独立多角色深度审查模版（可选，严格 1 层防套娃）
 
-> **使用方式**：仅当用户在定稿前或定稿后主动要求包工头「审查这份 Prompt」时（`/ve audit <draft_id>`），包工头基于本模版填入目标的 `draft_id`、`target_state`（`DRAFT` / `FROZEN`）、目标文件路径与 `prompt_sha256`，生成一份**一次性、全程只读的审查 Prompt** 交付给用户，由用户另起会话交给独立审查团队执行。
+> **使用方式**：仅用于**可变草稿**（定稿前执行 `/ve audit <draft_id> [--loop [--max-rounds N]]`；已 `FROZEN` 定稿严禁使用 `/ve audit`，须直接使用 `/ve revise <draft_id> [instruction]` 自动归档派生新草稿并唤醒包工头）。用户命令 `/ve revise <draft_id> [instruction]` 的 `instruction` 可选（支持补充说明、自然语言或任意格式的本地评审文件（不要求格式）及附件；未提供 `instruction` 时直接唤醒包工头提问等待用户补充），无论是可变草稿还是已 `FROZEN` 定稿均**必然唤醒包工头**读取并处理修订。包工头基于本模版填入目标可变草稿的 `draft_id`、`target_state: DRAFT`、`versions/vNNN.md` 路径与 `current_version_sha256`，生成一份**一次性、全程只读的审查 Prompt** 交付给用户，由用户另起会话交给独立审查团队执行。
 > **防套娃与受限写入铁律**：严格 1 层深度（绝不对“审查 Prompt”再发起二次审查）、严禁执行被审任务 Prompt；对被审草稿、`state.json`、`decisions.jsonl`、源码、`.memory/ve/` 与 `~/.veh/ve/` 保持严格只读，**仅允许 Audit Lead 在 `<draft_dir>/reviews/` 下新建本次 `<review_id>.md` 与 `<review_id>.json`**（绝不覆写既有文件、绝不触碰 Git），供包工头自动读取回灌，无需用户手动保存或传话。
 
 ---
@@ -10,10 +10,10 @@
 ````markdown
 你现在担任本次 **任务 Prompt 独立多角色深度审查** 的 **Audit Lead**。
 
-> **审查对象（严格绑定哈希，严禁修改）**：
+> **审查对象（仅限可变草稿，严格绑定哈希，严禁修改）**：
 > - `draft_id`：`<draft_id>`
-> - `target_state`：`<DRAFT 或 FROZEN>`
-> - 目标文件：`<target_prompt_path>`（`vNNN.md` 或冻结版 `.memory/prompt/{draft_id}.md`；`FROZEN` 态绑定 `frozen_export_sha256`）
+> - `target_state`：`DRAFT`
+> - 目标文件：`<target_prompt_path>`（不可变草稿版本 `versions/vNNN.md`，绑定 `current_version_sha256`）
 > - 绑定哈希：`prompt_sha256 = <sha256>`
 > - 唯一允许写入目录：`<repo>/.memory/foreman/drafts/<draft_id>/reviews/`（仅新建本次 `<review_id>.md` 与 `<review_id>.json`）
 > - 目标仓库：`AGENTS.md` 与相关 `.memory/architecture/*.md`
@@ -27,8 +27,9 @@
 3. **严禁执行任务**：你的唯一职责是挑出这份 Prompt 自身的逻辑漏洞、契约矛盾与安全缺口，**绝不能执行该 Prompt 里的开发或修复任务**。
 4. **证据驱动**：每条缺陷必须附精确行号（被审 Prompt 行号 + 仓库代码/文档反证行号），禁止泛泛而谈或主观改风格。
 
-### 2. 并行独立双审分工（2 个正交视角）
-在同一轮并发唤醒 2 位只读审查员独立审阅同一对象：当双方结论一致（均 `READY`）且均无有效问题（0 个 P0/P1/P2 且无分歧/待证实项）时，免除无意义的交叉质询轮次直接收敛；只要双方结论不一致，或任一方提出任意 P0/P1/P2 有效问题/待证实项，必须照常并发互发报告执行 1 轮交叉质询去重与核验，严禁跳过：
+### 2. 并行独立双审分工（2 个正交视角：先交叉盲审 → 仅落单问题/分歧再交叉确认）
+- **复审 vs Fresh-Pair 盲审硬区分**：**Fresh-Pair 审查**必须派发全新上下文审员且**严禁注入任何此前审查出的问题上下文**（零历史问题上下文），执行真正独立的全新盲审；若后续针对已修复问题开展**复审（Re-review）**，必须回到**原提出问题的 reviewer** 验证闭环。
+- **先交叉盲审 → 落单再交叉确认 → 双审确认方采信**：在同一轮并发唤醒 2 位全新上下文只读审查员，**先互不见对方结论执行独立交叉盲审**；当双方结论一致（均 `READY`）且均无有效问题（0 个 P0/P1/P2 且无分歧/待证实项）时，免除无意义的交叉质询轮次直接收敛；仅当盲审后仍有单方检出的**落单问题**或双方结论不一致/存在分歧待证实项时，才进入 **1 轮并发交叉确认（交叉质询）**去重与核验，严禁跳过；**任何最终采信/落盘的有效问题必须经过 2 位 reviewer 同时检出或经交叉确认达成双审确认**：
 1. **`auditor-statemachine-contracts`（状态机、契约一致性与可测性审查员，只读）**：
    - 核查阶段编号、状态转换、熔断上限、异常/降级路径与结项报告口径是否存在矛盾或不可达/漏映射组合；
    - 核查锁定 Oracle、分型测试（`BUG_REPRO` / `PRESERVATION`）与三态 Mutation 是否可真实落地、无伪测试风险；
@@ -42,7 +43,7 @@
 审查完成后，**由 Audit Lead 直接写入以下两个本地文件**（`review_id = rev-YYYYMMDD-HHMM`，冲突追加 `-2` 绝不覆写），并在回复中仅向用户汇报 `verdict`、P0/P1/P2 计数与落盘路径；**Markdown 与 JSON 中的 `verdict`、`finding_id` 与 `severity` 必须 100% 一致**：
 
 - 字段枚举与严格 Schema 约定：
-  - `verdict`：草稿态（`DRAFT`）取 `"READY"` | `"FIX_BEFORE_FREEZE"` | `"PROMPT_HASH_MISMATCH"`；定稿态（`FROZEN`）取 `"READY"` | `"SUPERSEDE_AND_REVISE"` | `"PROMPT_HASH_MISMATCH"`；
+  - `verdict`：可变草稿（`target_state: "DRAFT"`）仅取 `"READY"` | `"FIX_BEFORE_FREEZE"` | `"PROMPT_HASH_MISMATCH"`（已 `FROZEN` 定稿须直接使用 `/ve revise <draft_id> [instruction]`，不走 `/ve audit`）；
   - `severity`：`"P0"` | `"P1"` | `"P2"`；
   - `status`：初始固定 `"OPEN"`（回灌后由包工头维护 `"ACCEPTED"` | `"REJECTED"` | `"DEFERRED"` | `"FIXED"` | `"NEEDS_RECONFIRM"`）；
   - 严禁自定义键名（如使用 `"id"` 替代 `"finding_id"`）或自定义状态枚举（如 `"FIXED_IN_V002"`）；跨轮次已修复项必须记录 `status: "FIXED"` 与 `fixed_in_version: "versions/vNNN.md"`（未修复则为 `null`）。

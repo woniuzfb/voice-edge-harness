@@ -74,8 +74,11 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
       ok: true,
       command: { kind: 'revise', draftId: 'd-1', target: 'reviews/rev-1.json' },
     })
+    expect(parseVeCommand('revise d-1', true)).toEqual({
+      ok: true,
+      command: { kind: 'revise', draftId: 'd-1' },
+    })
     expect(parseVeCommand('revise').ok).toBe(false)
-    expect(parseVeCommand('revise d-1').ok).toBe(false)
   })
 
   it('parses /ve audit single-round and --loop [--max-rounds N] and rejects invalid args or attachments', () => {
@@ -386,5 +389,51 @@ describe('unambiguous prefix shorthand resolution', () => {
     })
     expect(parseVeCommand('a d-1 --lo').ok).toBe(false)
     expect(parseVeCommand('revie --inc').ok).toBe(false)
+  })
+})
+
+describe('/ve audit & /ve revise user CLI boundary (R1/R2: zero review_json_path / --import & optional instruction)', () => {
+  it('BUG_REPRO: VE_USAGE exposes /ve revise <draft_id> [instruction], keeps /ve resume intact, and omits review_json_path/--import', () => {
+    expect(VE_USAGE).toContain('/ve resume <draft_id> [note]')
+    expect(VE_USAGE).toContain('/ve revise <draft_id> [instruction]')
+    expect(VE_USAGE).toContain('/ve audit <draft_id> [--loop [--max-rounds N]]')
+    expect(VE_USAGE).not.toContain('review_json_path')
+    expect(VE_USAGE).not.toContain('instruction_or_review_path')
+    expect(VE_USAGE).not.toContain('--import')
+  })
+
+  it('BUG_REPRO & PRESERVATION: rejects --import and positional .json tokens on /ve audit while accepting empty, natural language, or arbitrary local review file paths on /ve revise', () => {
+    for (const badAudit of [
+      'audit d-1 --import reviews/rev-1.json',
+      'audit d-1 reviews/rev-1.json',
+      'a d-1 --import reviews/rev-1.json',
+      'a d-1 reviews/rev-1.json',
+      'audit d-1 --import',
+      'audit d-1 foo.txt',
+      'audit d-1 --unknown',
+    ]) {
+      const res = parseVeCommand(badAudit)
+      expect(res.ok).toBe(false)
+      if (!res.ok) {
+        expect(res.error).toContain('Unknown argument for /ve audit:')
+      }
+    }
+
+    expect(parseVeCommand('revise d-1')).toEqual({
+      ok: true,
+      command: { kind: 'revise', draftId: 'd-1' },
+    })
+    expect(parseVeCommand('revis d-1')).toEqual({
+      ok: true,
+      command: { kind: 'revise', draftId: 'd-1' },
+    })
+    expect(parseVeCommand('revise d-1 notes/review.md', true)).toEqual({
+      ok: true,
+      command: { kind: 'revise', draftId: 'd-1', target: 'notes/review.md' },
+    })
+    expect(parseVeCommand('revise d-1 请按 notes/review.md 中的意见补充回滚边界')).toEqual({
+      ok: true,
+      command: { kind: 'revise', draftId: 'd-1', target: '请按 notes/review.md 中的意见补充回滚边界' },
+    })
   })
 })

@@ -24,7 +24,7 @@ export type ParsedVeCommand =
   | { readonly kind: 'bare' }
   | { readonly kind: 'task'; readonly requirement?: string }
   | { readonly kind: 'resume'; readonly draftId: string; readonly note?: string }
-  | { readonly kind: 'revise'; readonly draftId: string; readonly target: string }
+  | { readonly kind: 'revise'; readonly draftId: string; readonly target?: string }
   | {
     readonly kind: 'audit'
     readonly draftId: string
@@ -637,6 +637,7 @@ export type DraftReviseResult =
     readonly supersededFrom?: string
     readonly archivedExportPath?: string
     readonly importedReviewId?: string
+    readonly capturedManualEdit?: boolean
   }
   | {
     readonly ok: false

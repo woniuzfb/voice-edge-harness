@@ -943,4 +943,239 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(fewIssues).toContain('Issue 2')
     expect(fewIssues).not.toContain('more issue(s)')
   })
+
+  it('BUG_REPRO & PRESERVATION (Oracle-1/3/4/7 & R1): rejects /ve audit on FROZEN, rejects --import/.json on /ve audit, wakes Foreman with natural language or arbitrary local review file on both mutable and FROZEN /ve revise, and enforces Foreman no-filler questioning', async () => {
+    const ceiling = await makeTempDir('ve-handler-decouple-')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+    const getFollowupText = (followup: ReturnType<typeof vi.fn>): string => {
+      const msg = followup.mock.calls[0]?.[0] as { content?: { type: string; text?: string }[] }
+      return msg.content?.find(c => c.type === 'text')?.text ?? ''
+    }
+
+    // 1. Oracle-7 & R1: buildForemanFollowupPrompt enforces no-filler rule, zero review_json_path/--import, and local review guidance
+    const standbyPrompt = buildForemanFollowupPrompt({
+      headline: 'Standby',
+      repoRoot: repo,
+      globalVeDir: join(ceiling, 'veh', 've'),
+      pendingProposalCount: 0,
+    })
+    expect(standbyPrompt).toContain('User-questioning discipline (STRICT)')
+    expect(standbyPrompt).toContain('不得向用户问废话')
+    expect(standbyPrompt).toContain('不得提问任何显而易见的选择给用户')
+    expect(standbyPrompt).not.toContain('review_json_path')
+    expect(standbyPrompt).not.toContain('--import')
+
+    const activePrompt = buildForemanFollowupPrompt({
+      headline: 'Active',
+      repoRoot: repo,
+      globalVeDir: join(ceiling, 'veh', 've'),
+      draftId: 'd-q',
+      draftDir: getDraftDir(repo, 'd-q'),
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 0,
+    })
+    expect(activePrompt).toContain('User-questioning discipline (STRICT)')
+    expect(activePrompt).toContain('不得向用户问废话')
+    expect(activePrompt).toContain('不得提问任何显而易见的选择给用户')
+    expect(activePrompt).toContain('/ve revise d-q [instruction]')
+    expect(activePrompt).toContain('any local review file in any format')
+    expect(activePrompt).not.toContain('review_json_path')
+    expect(activePrompt).not.toContain('--import')
+
+    // 2. Mutable draft: /ve revise with natural language and non-.json local review file both advance revision and wake Foreman
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Done',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- 1+1=2',
+      '## DoD\n- Green',
+    ].join('\n')
+    const mutableDraft = await createDraft(repo, 'revise wakeup handler', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+
+    const mutableTextCall = makeInvocation(`revise ${mutableDraft.draft_id} 补充异常分支与回滚边界`)
+    const mutableTextRes = await executeVeCommand(ctx, mutableTextCall.invocation, env)
+    expect(mutableTextRes.kind).toBe('success')
+    expect(mutableTextRes.text).not.toContain('review_json_path')
+    expect(mutableTextCall.followup).toHaveBeenCalledTimes(1)
+    expect(getFollowupText(mutableTextCall.followup)).toContain('Revision instruction: 补充异常分支与回滚边界')
+
+    const mutableMdCall = makeInvocation(`revise ${mutableDraft.draft_id} notes/review.md`)
+    const mutableMdRes = await executeVeCommand(ctx, mutableMdCall.invocation, env)
+    expect(mutableMdRes.kind).toBe('success')
+    expect(mutableMdRes.text).not.toContain('review_json_path')
+    expect(mutableMdCall.followup).toHaveBeenCalledTimes(1)
+    expect(getFollowupText(mutableMdCall.followup)).toContain('Revision instruction: notes/review.md')
+
+    // /ve audit rejects --import and positional .json without waking Foreman
+    for (const badAudit of [
+      `audit ${mutableDraft.draft_id} --import reviews/rev-1.json`,
+      `audit ${mutableDraft.draft_id} reviews/rev-1.json`,
+    ]) {
+      const badCall = makeInvocation(badAudit)
+      const badRes = await executeVeCommand(ctx, badCall.invocation, env)
+      expect(badRes.kind).toBe('error')
+      expect(badCall.followup).not.toHaveBeenCalled()
+    }
+
+    // 3. Freeze draft -> /ve audit single & --loop rejected with /ve revise <draft_id> [instruction] guidance (zero review_json_path)
+    const freezeRes = await executeVeCommand(ctx, makeInvocation(`freeze ${mutableDraft.draft_id}`).invocation, env)
+    expect(freezeRes.kind).toBe('success')
+
+    for (const cmd of [
+      `audit ${mutableDraft.draft_id}`,
+      `audit ${mutableDraft.draft_id} --loop --max-rounds 2`,
+    ]) {
+      const call = makeInvocation(cmd)
+      const res = await executeVeCommand(ctx, call.invocation, env)
+      expect(res.kind).toBe('error')
+      expect(res.text).toContain('FROZEN')
+      expect(res.text).toContain(`/ve revise ${mutableDraft.draft_id} [instruction]`)
+      expect(res.text).not.toContain('review_json_path')
+      expect(call.followup).not.toHaveBeenCalled()
+    }
+
+    // 4. Oracle-3 & R1: /ve revise <frozen_id> <natural_language> supersedes directly and wakes Foreman with instruction
+    const textSupCall = makeInvocation(`revise ${mutableDraft.draft_id} tighten acceptance criteria`)
+    const textSupRes = await executeVeCommand(ctx, textSupCall.invocation, env)
+    expect(textSupRes.kind).toBe('success')
+    expect(textSupRes.text).toContain(`Superseded ${mutableDraft.draft_id} -> new draft`)
+    expect(textSupRes.text).not.toContain('review_json_path')
+    expect(textSupCall.followup).toHaveBeenCalledTimes(1)
+    expect(getFollowupText(textSupCall.followup)).toContain('Revision instruction: tighten acceptance criteria')
+
+    // 5. R1: /ve revise <frozen_id> <non-.json local review file> (e.g. notes/review.md) supersedes directly and wakes Foreman
+    const mdFrozenDraft = await createDraft(repo, 'frozen md review file revise', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    expect((await executeVeCommand(ctx, makeInvocation(`freeze ${mdFrozenDraft.draft_id}`).invocation, env)).kind).toBe('success')
+    const mdSupCall = makeInvocation(`revise ${mdFrozenDraft.draft_id} notes/review.md`)
+    const mdSupRes = await executeVeCommand(ctx, mdSupCall.invocation, env)
+    expect(mdSupRes.kind).toBe('success')
+    expect(mdSupRes.text).toContain(`Superseded ${mdFrozenDraft.draft_id} -> new draft`)
+    expect(mdSupCall.followup).toHaveBeenCalledTimes(1)
+    expect(getFollowupText(mdSupCall.followup)).toContain('Revision instruction: notes/review.md')
+
+    // 6. PRESERVATION: internal programmatic structured .json review on FROZEN revise still supersedes & wakes Foreman
+    const secondDraft = await createDraft(repo, 'frozen ready review revise', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    expect((await executeVeCommand(ctx, makeInvocation(`freeze ${secondDraft.draft_id}`).invocation, env)).kind).toBe('success')
+    const secondFrozen = (await readDraftState(repo, secondDraft.draft_id))!
+    const secondReadyRev = join(getDraftDir(repo, secondDraft.draft_id), 'reviews', 'rev-frozen-ready.json')
+    await writeFile(secondReadyRev, JSON.stringify({
+      review_id: 'rev-frozen-ready',
+      draft_id: secondDraft.draft_id,
+      target_state: 'FROZEN',
+      prompt_sha256: secondFrozen.frozen_export_sha256,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      findings: [],
+    }), 'utf8')
+    const jsonSupCall = makeInvocation(`revise ${secondDraft.draft_id} reviews/rev-frozen-ready.json`)
+    const jsonSupRes = await executeVeCommand(ctx, jsonSupCall.invocation, env)
+    expect(jsonSupRes.kind).toBe('success')
+    expect(jsonSupRes.text).toContain(`Superseded ${secondDraft.draft_id} -> new draft`)
+    expect(jsonSupCall.followup).toHaveBeenCalledTimes(1)
+    expect(getFollowupText(jsonSupCall.followup)).toContain('Imported review: rev-frozen-ready.')
+  })
+
+  it('BUG_REPRO (R2): /ve revise <draft_id> without instruction succeeds on mutable and FROZEN drafts (with and without attachments) and wakes Foreman to ask and wait for user input', async () => {
+    const ceiling = await makeTempDir('ve-handler-revise-no-inst-')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+    const getFollowupText = (followup: ReturnType<typeof vi.fn>): string => {
+      const msg = followup.mock.calls[0]?.[0] as { content?: { type: string; text?: string }[] }
+      return msg.content?.find(c => c.type === 'text')?.text ?? ''
+    }
+    const sampleAttachment = [{
+      type: 'image' as const,
+      source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' },
+    }] as unknown as CommandInvocation['attachments']
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Done',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- 1+1=2',
+      '## DoD\n- Green',
+    ].join('\n')
+
+    // 1. Mutable draft without instruction and without attachments -> no empty version bump, wakes Foreman to ask user
+    const mutable = await createDraft(repo, 'mutable no instruction', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const mutableCall = makeInvocation(`revise ${mutable.draft_id}`)
+    const mutableRes = await executeVeCommand(ctx, mutableCall.invocation, env)
+    expect(mutableRes.kind).toBe('success')
+    expect(mutableRes.text).toContain(`Ready to revise draft ${mutable.draft_id} (versions/v001.md)`)
+    expect((await readDraftState(repo, mutable.draft_id))?.revision).toBe(1)
+    expect(mutableCall.followup).toHaveBeenCalledTimes(1)
+    const mutableFollowup = getFollowupText(mutableCall.followup)
+    expect(mutableFollowup).toContain('proactively ask the user concisely')
+    expect(mutableFollowup).toContain('wait for their reply before modifying the draft')
+
+    // 2. Mutable draft without instruction WITH attachment -> wakes Foreman to inspect attachment first
+    const mutableAttCall = makeInvocation(`revise ${mutable.draft_id}`, { attachments: sampleAttachment })
+    const mutableAttRes = await executeVeCommand(ctx, mutableAttCall.invocation, env)
+    expect(mutableAttRes.kind).toBe('success')
+    expect(mutableAttCall.followup).toHaveBeenCalledTimes(1)
+    const mutableAttFollowup = getFollowupText(mutableAttCall.followup)
+    expect(mutableAttFollowup).toContain('inspect the attachment(s) first')
+    expect((await readDraftState(repo, mutable.draft_id))?.attachment_hashes.length).toBeGreaterThan(0)
+
+    // 3. FROZEN draft without instruction -> supersedes to new draft and wakes Foreman to ask user
+    expect((await executeVeCommand(ctx, makeInvocation(`freeze ${mutable.draft_id}`).invocation, env)).kind).toBe('success')
+    const frozenCall = makeInvocation(`revise ${mutable.draft_id}`)
+    const frozenRes = await executeVeCommand(ctx, frozenCall.invocation, env)
+    expect(frozenRes.kind).toBe('success')
+    expect(frozenRes.text).toContain(`Superseded ${mutable.draft_id} -> new draft`)
+    expect(frozenCall.followup).toHaveBeenCalledTimes(1)
+    const frozenFollowup = getFollowupText(frozenCall.followup)
+    expect(frozenFollowup).toContain('proactively ask the user concisely')
+    expect(frozenFollowup).toContain('wait for their reply before modifying the draft')
+
+    // 4. FROZEN draft without instruction WITH attachment -> supersedes and wakes Foreman to inspect attachment
+    const secondFrozen = await createDraft(repo, 'frozen no instruction attachment', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    expect((await executeVeCommand(ctx, makeInvocation(`freeze ${secondFrozen.draft_id}`).invocation, env)).kind).toBe('success')
+    const frozenAttCall = makeInvocation(`revise ${secondFrozen.draft_id}`, { attachments: sampleAttachment })
+    const frozenAttRes = await executeVeCommand(ctx, frozenAttCall.invocation, env)
+    expect(frozenAttRes.kind).toBe('success')
+    expect(frozenAttRes.text).toContain(`Superseded ${secondFrozen.draft_id} -> new draft`)
+    expect(frozenAttCall.followup).toHaveBeenCalledTimes(1)
+    expect(getFollowupText(frozenAttCall.followup)).toContain('inspect the attachment(s) first')
+  })
 })

@@ -139,8 +139,9 @@ export function buildForemanFollowupPrompt(params: {
   const draftLines = hasDraft
     ? [
       `  - Active draft directory: ${params.draftDir} (state.json, decisions.jsonl, ${params.versionFile})`,
-      `  - Immutable draft versions (STRICT): NEVER edit or overwrite any existing \`versions/vNNN.md\` in place (including \`${params.versionFile}\`); any draft refinement or revision MUST create the next immutable version \`versions/v(NNN+1).md\` (preserving the \`DRAFT_ONLY\` header) and update \`state.json\` accordingly (or advance via \`/ve revise ${params.draftId} <instruction_or_review_path>\`).`,
+      `  - Immutable draft versions (STRICT): NEVER edit or overwrite any existing \`versions/vNNN.md\` in place (including \`${params.versionFile}\`); any draft refinement or revision MUST create the next immutable version \`versions/v(NNN+1).md\` (preserving the \`DRAFT_ONLY\` header) and update \`state.json\` accordingly (or advance via \`/ve revise ${params.draftId} [instruction]\`).`,
       `  - Per-round gate self-check (MANDATORY): after generating or revising \`versions/vNNN.md\` and updating \`state.json\`, BEFORE reporting back to the user, you MUST call the read-only tool \`ve_check_draft\` (single source of truth shared with \`/ve freeze\`, passing \`draft_id: "${params.draftId}"\`) to validate all 7 freeze gates + Draft Execution Guard. Calling read-only \`ve_check_draft\` does NOT violate Hard Redline #2 (\`NEVER run tests or reproduction commands\`). If any fixable gate violation is reported, immediately write the next immutable \`versions/v(NNN+1).md\`, sync \`state.json\`, and re-run \`ve_check_draft\` until cleared before replying (record only genuine user-decision items in \`open_blockers\`).`,
+      `  - Revision inputs (natural language or any local review file): when the user's \`/ve revise\` instruction contains natural-language feedback, references any local review file in any format (e.g. \`.md\`, \`.txt\`, \`.json\`), or mentions external review findings, proactively read those referenced files and any existing review records under \`${params.draftDir}/reviews/\` to address every confirmed issue in the next immutable version.`,
       [
         '  - Executable verification commands in DoD (language-agnostic): after reading repo `AGENTS.md`,',
         'build scripts, and hook configs read-only, write concrete executable test, typecheck, and',
@@ -148,7 +149,7 @@ export function buildForemanFollowupPrompt(params: {
         '(since `git commit` is forbidden, never rely on commit hooks as a fallback).',
       ].join(' '),
       `- ${proposalLine}`,
-      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve check ${params.draftId}\`, \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve revise ${params.draftId} <instruction_or_review_path>\`, or \`/ve freeze ${params.draftId}\`.`,
+      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve check ${params.draftId}\`, \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve revise ${params.draftId} [instruction]\`, or \`/ve freeze ${params.draftId}\`.`,
     ]
     : [
       '  - Active draft: none yet (standby intake mode; do NOT create an empty draft prematurely).',
@@ -183,6 +184,7 @@ export function buildForemanFollowupPrompt(params: {
     `  - Repo VE weights (if present): ${join(params.repoRoot, '.memory', 've')}`,
     `  - Repo instructions (if present): ${join(params.repoRoot, 'AGENTS.md')}`,
     '- Root-cause & user-question boundary (STRICT): read-only code inspection is ONLY for defining scope, write whitelists, and acceptance contracts; NEVER overstep to diagnose root causes or prescribe fix plans on behalf of the Team Lead, and pass 100% of the user\'s questions, doubts, and original requirements verbatim to the downstream Team Lead for independent root-cause investigation.',
+    '- User-questioning discipline (STRICT): NEVER ask the user pointless/filler questions (不得向用户问废话) and NEVER ask the user obvious choices whose answer is self-evident from the repository or task context (不得提问任何显而易见的选择给用户); adopt sensible defaults directly and only escalate genuine architectural trade-offs or truly missing business requirements.',
     '- 7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):',
     '  1. NEVER modify production source or test code.',
     '  2. NEVER run tests or reproduction commands.',
@@ -336,9 +338,19 @@ export async function executeVeCommand(
       if (!revised.ok) {
         return { kind: 'error', text: revised.error }
       }
+      const editText = revised.capturedManualEdit ? ' (manual edit captured into new version)' : ''
       const summary = revised.supersededFrom !== undefined
         ? `Superseded ${revised.supersededFrom} -> new draft ${revised.state.draft_id} (archived ${revised.archivedExportPath}).`
-        : `Revised draft ${revised.state.draft_id} -> ${revised.state.current_version_file}.`
+        : command.target === undefined
+          ? `Ready to revise draft ${revised.state.draft_id} (${revised.state.current_version_file})${editText}.`
+          : `Revised draft ${revised.state.draft_id} -> ${revised.state.current_version_file}.`
+      const followupHeadline = revised.importedReviewId !== undefined
+        ? `${summary} Imported review: ${revised.importedReviewId}.`
+        : command.target !== undefined
+          ? `${summary} Revision instruction: ${command.target}`
+          : invocation.attachments.length > 0
+            ? `${summary} No text revision instruction was provided, but attachment(s) are included; inspect the attachment(s) first and ask concise clarifying questions only if needed before revising the draft.`
+            : `${summary} No revision instruction was provided yet; proactively ask the user concisely what they want to revise or supplement, and wait for their reply before modifying the draft.`
       const status = await getVeStatus(repoRoot, env)
       const artifactCheck = await checkRepoArtifacts(repoRoot)
       invocation.agent.followup(createUserMessage({
@@ -347,7 +359,7 @@ export async function executeVeCommand(
           {
             type: 'text',
             text: buildForemanFollowupPrompt({
-              headline: summary,
+              headline: followupHeadline,
               repoRoot,
               globalVeDir,
               draftId: revised.state.draft_id,

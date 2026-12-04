@@ -12,7 +12,7 @@ export const VE_USAGE = [
   '  /ve',
   '  /ve task [requirement]',
   '  /ve resume <draft_id> [note]',
-  '  /ve revise <draft_id> <instruction_or_review_path>',
+  '  /ve revise <draft_id> [instruction]',
   '  /ve audit <draft_id> [--loop [--max-rounds N]]',
   '  /ve check <draft_id>',
   '  /ve freeze <draft_id>',
@@ -342,16 +342,20 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
     }
     case 'revise': {
       if (rest.length === 0) {
-        return { ok: false, error: 'Missing <draft_id> and revision target for /ve revise.' }
+        return { ok: false, error: 'Missing <draft_id> for /ve revise.' }
       }
       const [draftId, target] = splitFirstToken(rest)
       if (!isSafeDraftId(draftId)) {
         return { ok: false, error: `Invalid draft_id: ${draftId}` }
       }
-      if (target.length === 0) {
-        return { ok: false, error: 'Missing instruction or review path for /ve revise.' }
+      return {
+        ok: true,
+        command: {
+          kind: 'revise',
+          draftId,
+          ...(target.length === 0 ? {} : { target }),
+        },
       }
-      return { ok: true, command: { kind: 'revise', draftId, target } }
     }
     case 'audit':
       return parseAuditArgs(rest)

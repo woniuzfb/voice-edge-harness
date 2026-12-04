@@ -98,8 +98,8 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(report.actions['00-kickoff.md']).toBe('sidecar')
   })
 
-  it('defaults to SEED_VERSION 2.8.0 with bundled Oracle-1/3/4/5 seed contracts and upgrades 2.0.0 baselines without seedOverrides', async () => {
-    expect(SEED_VERSION).toBe('2.8.0')
+  it('defaults to SEED_VERSION 2.9.0 with bundled Oracle-1/3/4/5 seed contracts and upgrades 2.0.0 baselines without seedOverrides', async () => {
+    expect(SEED_VERSION).toBe('2.9.0')
 
     const assertBundledKickoffRedlines = (content: string): void => {
       expect(content).toContain('versions/vNNN.md')
@@ -128,14 +128,14 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
       expect(content).not.toContain('唯一允许的轻读取范围')
     }
 
-    // 1. Default zero-option ensureSeeds(targetDir) uses SEED_VERSION 2.8.0 and real bundled seeds
+    // 1. Default zero-option ensureSeeds(targetDir) uses SEED_VERSION 2.9.0 and real bundled seeds
     const freshDir = await mkdtemp(join(tmpdir(), 've-seeds-default-'))
     tempDirs.push(freshDir)
     const freshReport = await ensureSeeds(freshDir)
-    expect(freshReport.seedVersion).toBe('2.8.0')
+    expect(freshReport.seedVersion).toBe('2.9.0')
     expect(freshReport.sidecars).toEqual([])
     const freshMeta = await readSeedMeta(freshDir)
-    expect(freshMeta?.seed_version).toBe('2.8.0')
+    expect(freshMeta?.seed_version).toBe('2.9.0')
     expect(freshMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
 
     const freshKickoff = await readFile(join(freshDir, '00-kickoff.md'), 'utf8')
@@ -212,9 +212,20 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     const freshAuditTemplate = await readFile(join(freshDir, 'templates/prompt-audit-team.template.md'), 'utf8')
     expect(freshAuditTemplate).toContain('## 一、Prompt 独立审查指令')
     expect(freshAuditTemplate).not.toContain('可直接复制使用')
-    expect(freshAuditTemplate).toContain('.memory/prompt/{draft_id}.md')
+    expect(freshAuditTemplate).toContain('`target_state`：`DRAFT`')
+    expect(freshAuditTemplate).toContain('versions/vNNN.md')
+    expect(freshAuditTemplate).toContain('current_version_sha256')
     expect(freshAuditTemplate).not.toContain('_team_fix.md')
-    expect(freshAuditTemplate).toContain('frozen_export_sha256')
+    expect(freshAuditTemplate).not.toContain('frozen_export_sha256')
+    expect(freshAuditTemplate).not.toContain('SUPERSEDE_AND_REVISE')
+    expect(freshAuditTemplate).toContain('/ve revise <draft_id> [instruction]')
+    expect(freshAuditTemplate).toContain('自然语言或任意格式的本地评审文件（不要求格式）')
+    expect(freshAuditTemplate).toContain('未提供 `instruction` 时直接唤醒包工头提问等待用户补充')
+    expect(freshAuditTemplate).toContain('必然唤醒包工头')
+    expect(freshAuditTemplate).not.toContain('/ve revise <draft_id> <instruction>')
+    expect(freshAuditTemplate).not.toContain('--import')
+    expect(freshAuditTemplate).not.toContain('<review_json_path>')
+    expect(freshAuditTemplate).not.toContain('<instruction_or_review_path>')
     expect(freshAuditTemplate).toContain('严禁自定义键名')
     expect(freshAuditTemplate).toContain('FIXED_IN_V002')
     expect(freshAuditTemplate).toContain('status: "FIXED"')
@@ -235,7 +246,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
       '',
     ].join('\n')
 
-    // 2. Unmodified 2.0.0 00-kickoff.md upgrades in place to 2.8.0 while CONSTITUTION.md is NEVER overwritten
+    // 2. Unmodified 2.0.0 00-kickoff.md upgrades in place to 2.9.0 while CONSTITUTION.md is NEVER overwritten
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v200-upgrade-'))
     tempDirs.push(upgradeDir)
     await ensureSeeds(upgradeDir)
@@ -257,18 +268,18 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const upgradeReport = await ensureSeeds(upgradeDir)
-    expect(upgradeReport.seedVersion).toBe('2.8.0')
+    expect(upgradeReport.seedVersion).toBe('2.9.0')
     expect(upgradeReport.actions['00-kickoff.md']).toBe('upgraded')
     const upgradedKickoff = await readFile(join(upgradeDir, '00-kickoff.md'), 'utf8')
     assertBundledKickoffRedlines(upgradedKickoff)
     expect(upgradeReport.actions[CONSTITUTION_FILE]).toBe('sidecar')
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
-    expect(existsSync(join(upgradeDir, 'CONSTITUTION.seed-v2.8.0.md'))).toBe(true)
+    expect(existsSync(join(upgradeDir, 'CONSTITUTION.seed-v2.9.0.md'))).toBe(true)
     const upgradedMeta = await readSeedMeta(upgradeDir)
-    expect(upgradedMeta?.seed_version).toBe('2.8.0')
+    expect(upgradedMeta?.seed_version).toBe('2.9.0')
     expect(upgradedMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
 
-    // 3. User-edited 2.0.0 00-kickoff.md is preserved and real bundled 2.8.0 is written to 00-kickoff.seed-v2.8.0.md
+    // 3. User-edited 2.0.0 00-kickoff.md is preserved and real bundled 2.9.0 is written to 00-kickoff.seed-v2.9.0.md
     const editedDir = await mkdtemp(join(tmpdir(), 've-seeds-v200-edited-'))
     tempDirs.push(editedDir)
     await ensureSeeds(editedDir)
@@ -289,11 +300,11 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const editedReport = await ensureSeeds(editedDir)
-    expect(editedReport.seedVersion).toBe('2.8.0')
+    expect(editedReport.seedVersion).toBe('2.9.0')
     expect(editedReport.actions['00-kickoff.md']).toBe('sidecar')
-    expect(editedReport.sidecars).toEqual(['00-kickoff.seed-v2.8.0.md'])
+    expect(editedReport.sidecars).toEqual(['00-kickoff.seed-v2.9.0.md'])
     expect(await readFile(join(editedDir, '00-kickoff.md'), 'utf8')).toBe(userEditedKickoff)
-    const sidecarKickoff = await readFile(join(editedDir, '00-kickoff.seed-v2.8.0.md'), 'utf8')
+    const sidecarKickoff = await readFile(join(editedDir, '00-kickoff.seed-v2.9.0.md'), 'utf8')
     assertBundledKickoffRedlines(sidecarKickoff)
   })
 
@@ -302,7 +313,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     tempDirs.push(targetDir)
 
     const report = await ensureSeeds(targetDir)
-    expect(report.seedVersion).toBe('2.8.0')
+    expect(report.seedVersion).toBe('2.9.0')
 
     const fourSeedPaths = [
       '01-prompt-spec.md',
@@ -370,10 +381,117 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     // PRESERVATION: CONSTITUTION.md remains excluded from meta.json and untouched on re-run
     const meta = await readSeedMeta(targetDir)
     expect(meta?.files[CONSTITUTION_FILE]).toBeUndefined()
-    const customConstitution = '# Custom user constitution preserved across 2.8.0\n'
+    const customConstitution = '# Custom user constitution preserved across 2.9.0\n'
     await writeFile(join(targetDir, CONSTITUTION_FILE), customConstitution, 'utf8')
     const rerun = await ensureSeeds(targetDir)
     expect(rerun.actions[CONSTITUTION_FILE]).toBe('sidecar')
     expect(await readFile(join(targetDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
+  })
+
+  it('DOC_AND_SEED_SENTINEL: enforces Oracle-5/6/7 contracts across all 7 non-constitution seeds and templates', async () => {
+    const targetDir = await mkdtemp(join(tmpdir(), 've-seeds-sentinel-'))
+    tempDirs.push(targetDir)
+
+    const report = await ensureSeeds(targetDir)
+    expect(report.seedVersion).toBe('2.9.0')
+
+    const readSeed = (rel: string): Promise<string> => readFile(join(targetDir, rel), 'utf8')
+    const kickoff = await readSeed('00-kickoff.md')
+    const spec = await readSeed('01-prompt-spec.md')
+    const workflow = await readSeed('02-team-workflow.md')
+    const backprop = await readSeed('04-compare-backprop.md')
+    const taskTemplate = await readSeed('templates/team-task-prompt.template.md')
+    const auditTemplate = await readSeed('templates/prompt-audit-team.template.md')
+    const compareTemplate = await readSeed('templates/compare-team-vs-degraded.template.md')
+
+    // Oracle-1/4 seed contract: /ve audit mutable-only, FROZEN uses /ve revise <draft_id> [instruction],
+    // optional instruction (natural language / format-agnostic local review file / attachments; Foreman asks user if omitted),
+    // zero CLI review_json_path / --import
+    for (const [name, content] of [
+      ['01-prompt-spec.md', spec],
+      ['templates/prompt-audit-team.template.md', auditTemplate],
+    ] as const) {
+      expect(content, `${name} must limit /ve audit to mutable drafts`).toContain('可变草稿')
+      expect(content, `${name} must direct FROZEN drafts to /ve revise <draft_id> [instruction]`).toContain('/ve revise <draft_id> [instruction]')
+      expect(content, `${name} must allow natural language or format-agnostic local review file`).toContain('自然语言或任意格式的本地评审文件（不要求格式）')
+      expect(content, `${name} must wake Foreman to ask user when instruction is omitted`).toContain('未提供 `instruction` 时直接唤醒包工头提问等待用户补充')
+      expect(content, `${name} must always wake Foreman`).toContain('必然唤醒包工头')
+      expect(content, `${name} must not require mandatory <instruction>`).not.toContain('/ve revise <draft_id> <instruction>')
+    }
+
+    for (const [name, content] of [
+      ['00-kickoff.md', kickoff],
+      ['01-prompt-spec.md', spec],
+      ['02-team-workflow.md', workflow],
+      ['04-compare-backprop.md', backprop],
+      ['templates/team-task-prompt.template.md', taskTemplate],
+      ['templates/prompt-audit-team.template.md', auditTemplate],
+      ['templates/compare-team-vs-degraded.template.md', compareTemplate],
+    ] as const) {
+      expect(content, `${name} must not expose --import in user commands`).not.toContain('--import')
+      expect(content, `${name} must not expose <review_json_path> in user commands`).not.toContain('<review_json_path>')
+      expect(content, `${name} must not expose <instruction_or_review_path> in user commands`).not.toContain('<instruction_or_review_path>')
+    }
+
+    // Oracle-5: Re-review (original raising reviewer) vs Fresh-Pair blind review (zero prior-findings context)
+    for (const [name, content] of [
+      ['01-prompt-spec.md', spec],
+      ['02-team-workflow.md', workflow],
+      ['templates/team-task-prompt.template.md', taskTemplate],
+      ['templates/prompt-audit-team.template.md', auditTemplate],
+    ] as const) {
+      expect(content, `${name} must route re-review to original raising reviewer`).toContain('原提出问题的 reviewer')
+      expect(content, `${name} must forbid prior-findings context in Fresh-Pair reviews`).toContain('严禁注入任何此前审查出的问题上下文')
+      expect(content, `${name} must eliminate Fresh-Pair re-review confusion`).not.toContain('Fresh-Pair 复审')
+      expect(content, `${name} must eliminate Fresh-Pair re-verify confusion`).not.toContain('换新 Fresh-Pair 复验')
+    }
+
+    // Oracle-6: Cross-blind review first -> cross-confirmation for single-reviewer findings -> 2-reviewer confirmation required
+    for (const [name, content] of [
+      ['01-prompt-spec.md', spec],
+      ['02-team-workflow.md', workflow],
+      ['04-compare-backprop.md', backprop],
+      ['templates/team-task-prompt.template.md', taskTemplate],
+      ['templates/prompt-audit-team.template.md', auditTemplate],
+      ['templates/compare-team-vs-degraded.template.md', compareTemplate],
+    ] as const) {
+      expect(content, `${name} must require independent cross-blind review first`).toContain('互不见对方结论执行独立交叉盲审')
+      expect(content, `${name} must require cross-confirmation`).toContain('交叉确认')
+      expect(content, `${name} must require two-reviewer detection or confirmation for accepted findings`).toContain(
+        '任何最终采信/落盘的有效问题必须经过 2 位 reviewer 同时检出或经交叉确认达成双审确认',
+      )
+    }
+
+    // Same-target dual review: single-reviewer findings trigger cross-confirmation
+    for (const [name, content] of [
+      ['01-prompt-spec.md', spec],
+      ['02-team-workflow.md', workflow],
+      ['templates/team-task-prompt.template.md', taskTemplate],
+      ['templates/prompt-audit-team.template.md', auditTemplate],
+    ] as const) {
+      expect(content, `${name} must mention single-reviewer findings triggering cross-confirmation`).toContain('落单问题')
+    }
+
+    // Stage 4 disjoint-dimension comparison: zero-defect waiver does not apply; mandatory cross-confirmation
+    for (const [name, content] of [
+      ['04-compare-backprop.md', backprop],
+      ['templates/team-task-prompt.template.md', taskTemplate],
+      ['templates/compare-team-vs-degraded.template.md', compareTemplate],
+    ] as const) {
+      expect(content, `${name} must forbid prior-findings context in stage 4 blind review`).toContain('严禁注入任何此前审查出的问题上下文')
+      expect(content, `${name} must enforce mandatory cross-confirmation for disjoint dimensions`).toContain('零缺陷豁免条款')
+    }
+    expect(compareTemplate).toContain('步骤 1（独立交叉盲审，互不见对方结论、零历史问题注入）')
+    expect(compareTemplate).toContain('步骤 2（强制并发交叉确认 / 交叉质询，不适用零缺陷豁免）')
+
+    // Oracle-7: Foreman no-nonsense / no-obvious-choice questioning hard constraint
+    for (const [name, content] of [
+      ['00-kickoff.md', kickoff],
+      ['01-prompt-spec.md', spec],
+    ] as const) {
+      expect(content, `${name} must enforce Foreman questioning hard constraint`).toContain(
+        '包工头不得向用户问废话，不得提问任何显而易见的选择给用户',
+      )
+    }
   })
 })

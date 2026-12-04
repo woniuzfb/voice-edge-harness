@@ -1,6 +1,6 @@
 # 04 — 对比评审与反向传播规范（Compare & Backprop）
 
-1. 阶段 4 严禁读取未来证据（`03_team_final_pass.md`、`05_fusion_c_pass.md`、`06_finalize.md`）且严禁修改权重文件。
+1. 阶段 4 严禁读取未来证据（`03_team_final_pass.md`、`05_fusion_c_pass.md`、`06_finalize.md`）且严禁修改权重文件；阶段 4 双审严格遵循**先由 2 位审员互不见对方结论执行独立交叉盲审（严禁注入任何此前审查出的问题上下文）**，因维度 1–4 与 5–7 职责互斥不适用零缺陷豁免条款、盲审后**强制执行 1 轮并发交叉确认（交叉质询）**，且**任何最终采信/落盘的有效问题必须经过 2 位 reviewer 同时检出或经交叉确认达成双审确认**。
 2. 阶段 6A 规则正文与 `03-lessons.stats.json` 解耦，且任何待确认项绝不阻塞阶段 6B 必写中性 `06_finalize.md`。
 3. 全局 `$VEH_HOME/ve/03-lessons.stats.json` 归属 `Host Broker` 独占，仅由 Host Broker 在 `/ve review` 或 `/ve decide` 时按 `run_id` 幂等汇总各登记仓已 finalized 的 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json -> applied_lessons[]`（`global:*`），严格维护 `hits`、`last_used`、`ineffective_streak`、`retirement_candidate`；单仓代理严禁读取或修改 `$VEH_HOME/ve/`。
    - **必填 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` Schema 契约**：除阶段 0.0 停机不建 run 目录外，该文件为绝对必需产物，**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`（**严禁**写为字符串 `"2.0"`），`status` 必须为包含 4 维合法枚举的嵌套对象（严禁平铺顶层）；`finalized` 状态必须包含数组字段 `"applied_lessons": []`（即使无生效教训也不得省略），每项必须包含 4 个必填字段：`namespaced_id`（非空字符串）、`ring`（非空字符串）、`origin_sha256`（非空字符串）、`outcome`（仅限 `"NOT_APPLICABLE" | "EFFECTIVE" | "INEFFECTIVE" | "HARMFUL"`）。

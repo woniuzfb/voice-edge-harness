@@ -15,7 +15,7 @@ import { parseJsonSafe, validateSeedMetaFile } from './schemas.ts'
 import type { SeedMetaFile, SeedUpgradeAction, SeedUpgradeReport } from './types.ts'
 
 /** Current bundled seed specification version. */
-export const SEED_VERSION = '2.8.0'
+export const SEED_VERSION = '2.9.0'
 
 /** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
