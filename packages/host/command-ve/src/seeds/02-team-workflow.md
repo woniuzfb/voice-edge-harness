@@ -19,3 +19,6 @@
 6. **「谁生成谁验证谁当场修复」同源校验与用户侧零泄漏边界（强制）**：
    - Team Lead 在**阶段 0 初始化 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 后**，以及**阶段 6A/6B 收口前**，均**必须**调用只读无锁工具 `ve_check_artifacts` 验证本轮产物（`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`、`.memory/ve/pending_global_backprop.jsonl`、`.memory/ve/03-lessons.stats.json`），并顺带清查修复本仓内任何历史遗漏的 VE 产物校验问题，直至 `ve_check_artifacts` 返回全绿（`ok: true`）；
    - **用户侧展示与责任边界**：非用户自己改动造成的 Validation error/warning **不向用户展示**；若仍有遗漏，留待下次由归属仓自身的包工头或 Team Lead 发现并当场修复（严禁跨仓修改）；全局 `$VEH_HOME/ve/` 下产物归属 `Host Broker` 独占，单仓代理严禁读取或修改。
+7. **阶段 6A 跨仓 Props 唯一新增来源、准入收敛与阶段 6B 结项回复正文说明（强制）**：
+   - **唯一新增来源与准入收敛（阶段 6A）**：仅限 Team Lead（阶段 6A）新增写入 `.memory/ve/pending_global_backprop.jsonl`（Host Broker `/ve decide` 仅原地回写既有 `prop_id` 的 `status` 与 `decision_id`，绝不新增）；**负面清单（严禁提交）**：严禁提交具体代码实现细节、单仓/单次任务的一次性局部琐事、或很容易避免/发现的低价值内容浪费用户时间；**正向准入门槛**：仅允许提交经本轮实证、能切实提高效率、避坑、节省时间或容易忽视的高价值跨仓通用经验；**宁缺毋滥原则**：无符合标准项时允许且应当不提交任何 prop（绝不强行凑单）；每条达标提案严格遵守 ≤ 600B 脱敏规范（零源码/隐私/真实路径）与原有 6 键 JSONL Schema（`prop_id`、`run_id`、`target_file`、`summary`、`patch`、`status: "unreviewed"`）。
+   - **结项回复正文的 Props 说明与 Merge 建议（阶段 6B）**：Team Lead 在阶段 6B 向用户回复的正文中，① 若本轮提交了提案，必须逐条清晰解释每个 prop 内容（含 `prop_id`、`target_file`、核心改动摘要）及其高价值依据；② 对每条提案明确给出处理建议——建议合入全局（`merged_global`）还是仅保留本地（`local_only`）及理由；③ 若本轮未提交任何 prop，则简明说明本轮无符合准入标准的高价值提案提交。

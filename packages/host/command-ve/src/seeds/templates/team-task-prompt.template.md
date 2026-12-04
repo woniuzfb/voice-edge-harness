@@ -126,7 +126,7 @@
    - 自动更新本仓 `.memory/ve/03-lessons.stats.json`（严格满足 Schema v2：整数 `"schema_version": 2`、`"aggregated_run_ids": string[]` 与 `"lessons"` 每项 4 必填字段 `hits`、`last_used`、`ineffective_streak`、`retirement_candidate`；四态复盘：`NOT_APPLICABLE` 不计淘汰、`EFFECTIVE` 归零连败、连续 5 次 `INEFFECTIVE` 或单次 `HARMFUL` 标 `retirement_candidate: true`）并在 `00_workflow_patch.md` 补齐复盘（全局 `$VEH_HOME/ve/03-lessons.stats.json` 归属 `Host Broker` 独占，Lead 严禁触碰）；
    - 本仓 `.memory/ve/` 规则正文自动更新**仅允许增量追加**（受 `03-lessons.md` 15 条硬上限约束）；任何**删除/修改既有规则、归档 `retirement_candidate` 至 `ARCHIVE.md`、或满 15 条时的槽位替换**，均记录至 `lesson_candidates.md`（标 `pending_user_approval` / `pending_slot_approval`）留待用户确认，**绝不卡死阶段 6B**；
    - 写入前取 `.memory/ve/.lock` 并备份旧版至 `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_<file>`；严禁修改 `~/.veh/ve/` 与 `CONSTITUTION.md`。
-3. 将脱敏跨仓库通用改进（≤ 600B，零源码/隐私/真实路径）以单行 JSON（严格包含全部 6 个必填键：`prop_id`、`run_id`、`target_file`、`summary`、`patch`、`status: "unreviewed"`；严禁使用 `source_run_id` 替代 `run_id` 或省略 `summary`）原子追加至 `.memory/ve/pending_global_backprop.jsonl`。
+3. **唯一新增来源与 Props 高价值准入收敛**：仅限 Team Lead（阶段 6A）新增写入 `.memory/ve/pending_global_backprop.jsonl`（Host Broker `/ve decide` 仅原地回写既有 `prop_id` 的 `status` 与 `decision_id`，绝不新增）；**负面清单（严禁提交）**：严禁提交具体代码实现细节、单仓/单次任务的一次性局部琐事、或很容易避免/发现的低价值内容浪费用户时间；**正向准入门槛**：仅允许提交经本轮实证、能切实提高效率、避坑、节省时间或容易忽视的高价值跨仓通用经验；**宁缺毋滥原则**：无符合标准项时允许且应当不提交任何 prop（绝不强行凑单）。对达标提案，将脱敏跨仓库通用改进（≤ 600B，零源码/隐私/真实路径）以单行 JSON（严格包含全部 6 个必填键：`prop_id`、`run_id`、`target_file`、`summary`、`patch`、`status: "unreviewed"`；严禁使用 `source_run_id` 替代 `run_id` 或省略 `summary`）原子追加至 `.memory/ve/pending_global_backprop.jsonl`。
 
 #### 阶段 6B（Finalize — 必写中性 `06_finalize.md`；仅真终验通过时才写 `03`/`05`）
 1. **必写中性结项报告**：无论阶段 6A 是否有待人工确认项、无论最终结局为何（已建 run 的全部终态），一律落盘 **`.memory/report/<run_id>/06_finalize.md`**（含四维正交状态、`final_outcome`、`selected_attempt_id`、`verifications[]` 摘要、阶段 6A 反传与待确认队列摘要、`00_workflow_patch.md` 复盘）。
@@ -136,6 +136,7 @@
    - `BLOCKED` / `LOCAL_PASS_ONLY` / `HUMAN_DECISION_REQUIRED` **绝不生成 `03` 或 `05` 文件**。
 3. 原子更新 **`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`**（**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`，严禁 `"2.0"`；`status` 必须为嵌套对象；`lifecycle_state: "finalized"`，必填 `"applied_lessons": []`，每项含 `namespaced_id`/`ring`/`origin_sha256`/`outcome` 4 字段及合法 4 枚举）、`.memory/report/INDEX.md` 与 `.memory/YYYY-MM-DD.md`（严禁暂存或提交 `.memory/`）。
 4. **收口前强制同源校验（`ve_check_artifacts`）与用户侧零泄漏边界**：完成上述写入后、结束本次任务前，Team Lead **必须**调用只读无锁工具 `ve_check_artifacts` 验证本轮 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`、`.memory/ve/pending_global_backprop.jsonl` 与 `.memory/ve/03-lessons.stats.json`，并顺带清查修复本仓内任何历史遗漏的 VE 产物校验问题直至返回全绿（`ok: true`）；非用户自己改动造成的 Validation error/warning 不向用户展示，若仍有遗漏留待下次由归属仓包工头或 Team Lead 发现并当场修复（全局 `$VEH_HOME/ve/` 归属 `Host Broker` 独占，单仓代理严禁读取或修改）。
+5. **结项回复正文的 Props 说明与 Merge 建议**：在阶段 6B 结项向用户回复的正文中，① 若本轮提交了提案，必须逐条清晰解释每个 prop 内容（含 `prop_id`、`target_file`、核心改动摘要）及其高价值依据；② 对每条提案明确给出处理建议——建议合入全局（`merged_global`）还是仅保留本地（`local_only`）及理由；③ 若本轮未提交任何 prop，则简明说明本轮无符合准入标准的高价值提案提交。
 
 ---
 
