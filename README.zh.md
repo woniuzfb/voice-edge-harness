@@ -38,28 +38,27 @@ VoiceEdge Harness 与上游 DeepSeek Harness 均处于 _开发者预览_ 阶段�
 
 | 命令 | 模式 | 用途 |
 | --- | --- | --- |
-| `/ve` | 只读 | 输出当前 VE 状态快照（VEH Home、仓库根目录、种子版本、活跃草稿、待处理日志、待审/延期提案）并附完整用法说明。 |
+| `/ve` | 只读（仓库） | 入口先同步全局 `$VEH_HOME/ve` 未修改种子，再输出当前 VE 状态快照（VEH Home、仓库根目录、种子版本、活跃草稿、待处理日志、待审/延期提案）并附完整用法说明，不写 `.memory/`、不注册工作区、不触发模型调用。 |
 | `/ve task [requirement]` | 包工头 | 不带 `requirement` 时进入待命接单模式先澄清需求、不提前建草稿；带 `requirement` 时在 `.memory/foreman/drafts/<draft_id>/` 下创建持久化包工头草稿，落盘不可变 `versions/v001.md` 与 `state.json`。 |
-| `/ve resume <draft_id> [note]` | 包工头 | 恢复进行中的包工头草稿会话，支持附带补充说明或附件；手工编辑当前版本时自动捕获为 `versions/v(NNN+1).md`。 |
-| `/ve revise <draft_id> [instruction]` | 包工头 | 按可选的补充说明、任意格式本地评审文件（不要求格式）或附件递增生成下一不可变版本 `versions/vNNN.md`、更新 `state.json` 并必然唤醒包工头（未提供 `instruction` 时由包工头提问等待用户补充；对已 `FROZEN` 定稿直接归档旧导出文件并派生新可变草稿，无需先运行 `/ve audit`）。 |
-| `/ve audit <draft_id> [--loop [--max-rounds N]]` | 审查 | 仅用于可变草稿（拒绝已 `FROZEN` 定稿并指引改用 `/ve revise <draft_id> [instruction]`）：为当前草稿版本生成绑定 `current_version_sha256` 的外部 Fresh-Pair 盲审 Prompt（`--loop` 开启多轮循环，默认 `N = 5`）。 |
-| `/ve check <draft_id>` | 只读 | 严格只读、无锁、零写盘预检全部 7 项定稿门禁与 Draft Execution Guard。 |
+| `/ve resume <draft_id> [instruction]` | 包工头 | 恢复可变包工头草稿（手工编辑当前版本时自动捕获为 `versions/v(NNN+1).md`），并按可选的补充说明、任意格式本地评审文件（不要求格式）或附件推进草稿，必然唤醒包工头（未提供 `instruction` 时由包工头提问等待用户补充；对已 `FROZEN` 定稿直接归档旧导出文件并派生新可变草稿，无需先运行 `/ve audit`）。 |
+| `/ve audit <draft_id> [--loop [--max-rounds N]]` | 审查 | 仅用于可变草稿（拒绝已 `FROZEN` 定稿并指引改用 `/ve resume <draft_id> [instruction]`）：为当前草稿版本生成绑定 `current_version_sha256` 的外部 Fresh-Pair 盲审 Prompt（`--loop` 开启多轮循环，默认 `N = 5`）。 |
+| `/ve check <draft_id>` | 只读（仓库） | 入口先同步全局 `$VEH_HOME/ve` 未修改种子，再无锁预检全部 7 项定稿门禁与 Draft Execution Guard，不写 `.memory/`、不注册工作区、不触发模型调用（底层 `checkDraftGates` 与 `ve_check_draft` 保持严格无锁零写盘）。 |
 | `/ve freeze <draft_id>` | 定稿 | 校验全部 7 项定稿门禁，剥离 `DRAFT_ONLY` 横幅、写入 `VE_FROZEN_PROOF` 元数据块，并将冻结后的 Team Lead 任务契约导出至 `.memory/prompt/<draft_id>.md`。 |
 | `/ve review [--include-deferred]` | 治理 | 通过 Host Broker 汇总并审阅各已登记仓库中脱敏后的待审全局反传提案（可选包含已延后项）；非用户改动造成的产物校验告警不对用户展示，留待归属仓库下次包工头/Team Lead 自检修复。 |
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | 治理 | 通过四阶段事务日志对跨仓全局提案落盘裁决结果，并更新全局规则与统计（`deferred` 必须提供 `--next-review-at <ISO>`，其他裁决禁止携带该参数）。 |
-| `/ve status` | 只读 | 严格只读展示当前活跃草稿、已登记工作区、待审提案与全局规则元数据快照，不修改任何状态。 |
+| `/ve status` | 只读（仓库） | 入口先同步全局 `$VEH_HOME/ve` 未修改种子，再展示当前活跃草稿、已登记工作区、待审提案与全局规则元数据快照，不写 `.memory/`、不注册工作区、不建草稿锁、不触发模型调用。 |
 
-**附件门控**：仅 `task`、`resume` 与 `revise` 允许携带附件；其余 7 个子命令携带附件时将立即拒绝且不触发模型调用。
+**前置种子同步与附件门控**：任意有效 `/ve` 命令入口在分发前均先通过 `ensureSeeds` 同步全局 `$VEH_HOME/ve` 下未修改的种子文件（非法命令与被附件门控拦截的调用会立即返回且零写盘，`CONSTITUTION.md` 与用户手改种子仍受 sidecar 保护）。仅 `task` 与 `resume` 允许携带附件；其余 7 个入口携带附件时将立即拒绝，不触发种子同步或模型调用。
 
 **只读自检工具（`ve_check_draft`、`ve_check_artifacts`）**：当 `tools` 服务已挂载时，`@deepseek-ai/dsh-command-ve` 会注册两项无锁、零写盘、并发安全的只读工具。`ve_check_draft` 与 `/ve check`、`/ve freeze` 共用单一真相源 `checkDraftGates`，供包工头在每轮回复前自检草稿门禁；`ve_check_artifacts` 对当前仓库内的 VE 产物（`.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 含缺失/误放检查与终态状态机校验、`.memory/ve/pending_global_backprop.jsonl`、`.memory/ve/03-lessons.stats.json` 及 `.memory/foreman/drafts/*/{state.json,reviews/*.json}`）执行逐级 `lstat` 防符号链接逃逸校验，严禁跨仓访问或触碰 `~/.veh/ve/`。
 
 ### 端到端工作流程
 
-1. **包工头起草与不可变版本迭代**：使用 `/ve task [requirement]` 创建草稿（或不带参数运行 `/ve task` 先进入待命接单模式澄清范围），并通过 `/ve resume` 或 `/ve revise` 多轮细化需求。每次修订均递增落盘不可变 `versions/vNNN.md` 并更新 `state.json`；包工头可只读查码并在回复前调用 `ve_check_draft` 自检，严禁向用户问废话或显而易见的选择，严禁修改源码或运行测试。
-2. **可选外部 Fresh-Pair 审查（仅限可变草稿）**：执行 `/ve audit <draft_id>` 生成单轮外部盲审 Prompt，或附加 `--loop [--max-rounds N]`（默认 `N = 5`）开展多轮循环。外部审查强制先独立交叉盲审、仅对落单问题或分歧执行交叉确认（任何采信问题必经 2 位审员同时检出或确认）、修复复审回原提出问题的审员且 Fresh-Pair 严禁注入历史问题上下文；随后用户以可选的补充说明、任意格式本地评审文件（不要求格式）或附件执行 `/ve revise <draft_id> [instruction]` 必然唤醒包工头读取并处理修订（未提供 `instruction` 时由包工头提问等待用户补充；适用摘要 `PROMPT_HASH_MISMATCH` 与符号链接路径安全校验）。
-3. **7 项定稿门禁与冻结导出**：先用 `/ve check <draft_id>` 只读核验全部 7 项定稿门禁与 Draft Execution Guard，再执行 `/ve freeze <draft_id>` 将冻结契约导出至 `.memory/prompt/<draft_id>.md`（旧版冻结契约归档至 `.memory/prompt/archive/`）。全部 7 项门禁依次校验：（1）零未解析 `<...>` 占位符；（2）零 `open_blockers`；（3）审查记录 Schema 合法、零 `NEEDS_RECONFIRM` 且全部 P0/P1 已关闭；（4）核心章节完备（目标、非目标、白名单、Oracle、DoD）；（5）`effective_lessons_sha256` 与 `template_sha256` 有效；（6）草稿正文哈希与 `state.current_version_sha256` 一致；（7）基线新鲜度校验（`BASIS_STALE` 须由人类显式确认 `basis_override_ack`）。
-4. **Team Lead 阶段 0–6B 编排与 A/B 对比**：基于冻结后的 `.memory/prompt/<draft_id>.md` 开启 Team Lead 会话。Team Lead 依次执行阶段 0.0 Preflight（校验 `DRAFT_NOT_FROZEN`、`PROMPT_NOT_FROZEN` 与 `TEAM_MODE_REQUIRED`）、里程碑 A 设计与里程碑 B 并行 Worker 实施（双审先独立交叉盲审、仅落单问题再交叉确认，修复复审回原审员，Fresh-Pair 零历史问题上下文盲审）、阶段 3 本地静态与测试门禁、阶段 4 在 `/tmp` 隔离沙箱内执行 `degraded-solo` A/B 对比（先独立盲审再强制交叉确认）、可选阶段 5 零继承融合复验，以及阶段 6A/6B 收口（`06_finalize.md` 与 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`），并在初始化后与收口前调用 `ve_check_artifacts` 当场修复全部校验问题。
-5. **跨仓全局反传治理**：运行 `/ve review [--include-deferred]` 审阅各登记仓库提交的脱敏全局教训提案，随后使用 `/ve decide` 裁决。Host Broker 通过四阶段 `decision_journal.jsonl` 事务日志幂等落盘，并按 `run_id` 幂等汇总全局 `03-lessons.stats.json`。非用户改动造成的校验告警不会在 `/ve review` 向用户展示，而是留待归属仓库下次 `/ve task`、`/ve resume`、`/ve revise` 或 Team Lead 运行时在内部上下文中发现并当场修复。
+1. **包工头起草与不可变版本迭代**：使用 `/ve task [requirement]` 创建草稿（或不带参数运行 `/ve task` 先进入待命接单模式澄清范围），并通过 `/ve resume <draft_id> [instruction]` 多轮细化或取代定稿。每次修订均递增落盘不可变 `versions/vNNN.md` 并更新 `state.json`；包工头可只读查码并在回复前调用 `ve_check_draft` 自检，严禁向用户问废话或显而易见的选择，严禁修改源码或运行测试。
+2. **可选外部 Fresh-Pair 审查（仅限可变草稿）**：执行 `/ve audit <draft_id>` 生成单轮只读外部盲审 Prompt，或附加 `--loop [--max-rounds N]`（默认 `N = 5`）开展多轮循环。Audit Lead 派发审员后只要仍有运行中的子代理未完成必须通过 `wait_agent` 持续等待不得退出；每轮双审先由 2 位不同 Focus 审员独立盲审、无论是否审出问题均强制交叉互换 Focus 再盲审一遍，审出问题或分歧时并发交叉盘问确认（任何采信问题必经 2 位审员同时检出或确认；`--loop` 模式下确定后修复、调用原 2 位审员复审闭环，再强制通过零历史问题上下文 Fresh-Pair 双盲审含互换 Focus 达到 0 P0/P1/P2 才能完结）。随后用户以可选的补充说明、任意格式本地评审文件（不要求格式）或附件执行 `/ve resume <draft_id> [instruction]` 必然唤醒包工头读取并处理修订（未提供 `instruction` 时由包工头提问等待用户补充；适用摘要 `PROMPT_HASH_MISMATCH` 与符号链接路径安全校验）。
+3. **7 项定稿门禁与冻结导出**：先用 `/ve check <draft_id>` 核验全部 7 项定稿门禁与 Draft Execution Guard，再执行 `/ve freeze <draft_id>` 将冻结契约导出至 `.memory/prompt/<draft_id>.md`（旧版冻结契约归档至 `.memory/prompt/archive/`）。全部 7 项门禁依次校验：（1）零未解析 `<...>` 占位符；（2）零 `open_blockers`；（3）审查记录 Schema 合法、零 `NEEDS_RECONFIRM` 且全部 P0/P1 已关闭；（4）核心章节完备（目标、非目标、白名单、Oracle、DoD）；（5）`effective_lessons_sha256` 与 `template_sha256` 有效；（6）草稿正文哈希与 `state.current_version_sha256` 一致；（7）基线新鲜度校验（`BASIS_STALE` 须由人类显式确认 `basis_override_ack`）。
+4. **Team Lead 阶段 0–6B 编排与 A/B 对比**：基于冻结后的 `.memory/prompt/<draft_id>.md` 开启 Team Lead 会话。Team Lead 派发子代理后只要仍有运行中的子代理未完成必须通过 `wait_agent` 持续等待不得退出，依次执行阶段 0.0 Preflight（校验 `DRAFT_NOT_FROZEN`、`PROMPT_NOT_FROZEN` 与 `TEAM_MODE_REQUIRED`）、里程碑 A 设计与里程碑 B 并行 Worker 实施（完整 5 步强闭环：首轮各自 Focus 独立盲审 → 强制互换 Focus 再盲审 → 交叉盘问确认 → Worker 修复 → 原 2 位审员复审 → 强制零历史问题上下文 Fresh-Pair 双盲审达到 0 P0/P1/P2 完结）、阶段 3 本地静态与测试门禁、阶段 4 在 `/tmp` 隔离沙箱内执行只读 `degraded-solo` A/B 对比（首轮独立盲审 → 强制互换 Focus 再盲审 → 审出问题/分歧交叉盘问）、可选阶段 5 零继承融合/返工复验，以及阶段 6A/6B 收口（`06_finalize.md` 与 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`），并在初始化后与收口前调用 `ve_check_artifacts` 当场修复全部校验问题。
+5. **跨仓全局反传治理**：运行 `/ve review [--include-deferred]` 审阅各登记仓库提交的脱敏全局教训提案，随后使用 `/ve decide` 裁决。Host Broker 通过四阶段 `decision_journal.jsonl` 事务日志幂等落盘，并按 `run_id` 幂等汇总全局 `03-lessons.stats.json`。非用户改动造成的校验告警不会在 `/ve review` 向用户展示，而是留待归属仓库下次 `/ve task`、`/ve resume` 或 Team Lead 运行时在内部上下文中发现并当场修复。
 
 ### 核心安全约束
 

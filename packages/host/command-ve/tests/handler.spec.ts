@@ -15,6 +15,7 @@ import {
   resolveInvocationCwd,
 } from '../src/handler.ts'
 import { sha256Hex } from '../src/path-safety.ts'
+import { CONSTITUTION_FILE, SEED_VERSION } from '../src/seeds.ts'
 
 const tempDirs: string[] = []
 
@@ -60,7 +61,7 @@ afterEach(async () => {
   }
 })
 
-describe('VE command handler (all 10 entry points + cwd chain + attachment gate)', () => {
+describe('VE command handler (all 9 entry points + cwd chain + attachment gate)', () => {
   it('resolves cwd via workingDirectory -> session.header.cwd -> process.cwd()', () => {
     const { invocation: withHeader } = makeInvocation('status', { cwd: '/tmp/header-cwd' })
     expect(resolveInvocationCwd(makeCtx('/tmp/service-cwd'), withHeader)).toBe('/tmp/service-cwd')
@@ -69,11 +70,12 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(resolveInvocationCwd(makeCtx(), noHeader)).toBe(process.cwd())
   })
 
-  it('rejects attachments on all 7 restricted entries without invoking agent.followup (Oracle 1)', async () => {
+  it('rejects attachments on all 7 restricted entries without invoking agent.followup or ensureSeeds (Oracle 2 & 4)', async () => {
     const ceiling = await makeTempDir('ve-handler-att-')
+    const vehHome = join(ceiling, 'veh')
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      VEH_HOME: join(ceiling, 'veh'),
+      VEH_HOME: vehHome,
       GIT_CEILING_DIRECTORIES: ceiling,
     }
     const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
@@ -82,11 +84,13 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
       const res = await executeVeCommand(makeCtx(), invocation, env)
       expect(res.kind).toBe('error')
+      expect(res.text).not.toContain('/ve revise')
       expect(followup).not.toHaveBeenCalled()
     }
 
     for (const [raw, canonical] of [
       ['s', 'status'],
+      ['rev', 'review'],
       ['revie', 'review'],
       ['c d-1', 'check'],
       ['f d-1', 'freeze'],
@@ -97,19 +101,24 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       const res = await executeVeCommand(makeCtx(), invocation, env)
       expect(res.kind).toBe('error')
       expect(res.text).toContain(`/ve ${canonical}`)
+      expect(res.text).not.toContain('/ve revise')
       expect(followup).not.toHaveBeenCalled()
     }
 
-    for (const raw of ['r d-1', 'rev d-1']) {
+    for (const raw of ['r d-1', 're d-1']) {
       const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
       const res = await executeVeCommand(makeCtx(), invocation, env)
       expect(res.kind).toBe('error')
       expect(res.text).toContain('Ambiguous /ve subcommand')
+      expect(res.text).not.toContain('revise')
       expect(followup).not.toHaveBeenCalled()
     }
+
+    // Rejected calls must never trigger ensureSeeds or create VEH_HOME
+    expect(existsSync(vehHome)).toBe(false)
   })
 
-  it('executes bare /ve, status, task, resume, revise, audit, freeze, review, and decide end-to-end', async () => {
+  it('executes bare /ve, status, task, resume, audit, freeze, review, and decide end-to-end', async () => {
     const ceiling = await makeTempDir('ve-handler-e2e-')
     const repo = join(ceiling, 'repo')
     await mkdir(repo, { recursive: true })
@@ -120,14 +129,17 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     }
     const ctx = makeCtx(repo)
 
-    // 1. Bare /ve and /ve status
+    // 1. Bare /ve and /ve status (both sync global seeds via pre-dispatch ensureSeeds)
     const bareRes = await executeVeCommand(ctx, makeInvocation('').invocation, env)
     expect(bareRes.kind).toBe('success')
     expect(bareRes.text).toContain('Usage:')
+    expect(bareRes.text).toContain(`Seed Version: ${SEED_VERSION}`)
+    expect(bareRes.text).not.toContain('/ve revise')
 
     const statusRes = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
     expect(statusRes.kind).toBe('success')
     expect(statusRes.text).toContain('VE Status (read-only)')
+    expect(statusRes.text).toContain(`Seed Version: ${SEED_VERSION}`)
 
     // 2. /ve task review auth middleware (with attachment -> routed to task, invokes followup)
     const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
@@ -141,7 +153,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     const statusAfterTask = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
     expect(statusAfterTask.text).toContain(draftId)
 
-    // 3. /ve resume (success with note + manual edit, and missing draft error)
+    // 3. /ve resume (success with instruction + manual edit preserved in summary, plain resume, and missing draft error)
     const draftDir = getDraftDir(repo, draftId)
     await writeFile(join(draftDir, 'versions/v001.md'), '# Edited manually\n', 'utf8')
     const resumeCall = makeInvocation(`resume ${draftId} check details`)
@@ -154,18 +166,15 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     const resumePlainRes = await executeVeCommand(ctx, resumePlain.invocation, env)
     expect(resumePlainRes.kind).toBe('success')
     expect(resumePlainRes.text).not.toContain('manual edit captured')
+    expect(resumePlain.followup).toHaveBeenCalledTimes(1)
 
     const resumeMissing = await executeVeCommand(ctx, makeInvocation('resume missing-id').invocation, env)
     expect(resumeMissing.kind).toBe('error')
 
-    // 4. /ve revise (text revision + error on missing draft)
-    const reviseCall = makeInvocation(`revise ${draftId} clarify whitelist`)
-    const reviseRes = await executeVeCommand(ctx, reviseCall.invocation, env)
-    expect(reviseRes.kind).toBe('success')
-    expect(reviseCall.followup).toHaveBeenCalledTimes(1)
-
-    const reviseMissing = await executeVeCommand(ctx, makeInvocation('revise missing-id note').invocation, env)
-    expect(reviseMissing.kind).toBe('error')
+    // 4. Removed /ve revise returns unknown subcommand error
+    const reviseRemoved = await executeVeCommand(ctx, makeInvocation(`revise ${draftId} clarify whitelist`).invocation, env)
+    expect(reviseRemoved.kind).toBe('error')
+    expect(reviseRemoved.text).toContain('Unknown /ve subcommand "revise"')
 
     // 5. /ve audit single-round, --loop, and error on missing draft
     const auditSingle = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
@@ -216,7 +225,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(freezeDrift.text).toContain('Gate 7')
     expect(freezeDrift.text).toContain('BASIS_STALE')
 
-    // Supersede via /ve revise on frozen draft
+    // Supersede via /ve resume on frozen draft
     const frozenState = await readDraftState(repo, readyDraft.draft_id)
     expect(frozenState?.frozen_export_sha256).toMatch(/^[a-f0-9]{64}$/)
     const readyDir = getDraftDir(repo, readyDraft.draft_id)
@@ -231,9 +240,11 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       verdict: 'SUPERSEDE_AND_REVISE',
       findings: [],
     }))
-    const supRes = await executeVeCommand(ctx, makeInvocation(`revise ${readyDraft.draft_id} ${supReviewPath}`).invocation, env)
+    const supCall = makeInvocation(`resume ${readyDraft.draft_id} ${supReviewPath}`)
+    const supRes = await executeVeCommand(ctx, supCall.invocation, env)
     expect(supRes.kind).toBe('success')
     expect(supRes.text).toContain('Superseded')
+    expect(supCall.followup).toHaveBeenCalledTimes(1)
 
     // 7. /ve review (empty -> with proposal) and /ve decide (error + success)
     const emptyReview = await executeVeCommand(ctx, makeInvocation('review').invocation, env)
@@ -320,6 +331,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(text).toContain(join(ceiling, 'veh', 've'))
     expect(text).toContain('Pending unreviewed global backprop proposals: 1')
     expect(text).toContain('/ve review')
+    expect(text).not.toContain('/ve revise')
 
     const zeroPrompt = buildForemanFollowupPrompt({
       headline: 'Created draft d-0',
@@ -332,6 +344,8 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     })
     expect(zeroPrompt).toContain('Pending unreviewed global backprop proposals: 0.')
     expect(zeroPrompt).toContain('/ve freeze d-0')
+    expect(zeroPrompt).toContain('/ve resume d-0 [instruction]')
+    expect(zeroPrompt).not.toContain('/ve revise')
 
     // Bare /ve task wakes Foreman in standby intake mode without creating an empty draft
     const standbyRepo = join(ceiling, 'standby-repo')
@@ -349,7 +363,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(standbyStatus.text).toContain('Active drafts: none')
   })
 
-  it('enforces Foreman/Team Lead boundary redlines, preserves attachments first, and covers pendingProposalCount 0 and >0 across all 4 followup entries', async () => {
+  it('enforces Foreman/Team Lead boundary redlines, preserves attachments first, and covers pendingProposalCount 0 and >0 across all 3 followup entries', async () => {
     const assertBoundaryPrompt = (text: string, repoRoot: string, globalVeDir: string): void => {
       expect(text).toContain('[VE Foreman Role & Hard Redlines]')
       expect(text).toContain('Allowed read-only scope: you MAY read relevant repository code (read-only)')
@@ -366,6 +380,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       expect(text).toContain(join(repoRoot, 'AGENTS.md'))
       expect(text).not.toContain('DO NOT deep-read business implementation source code')
       expect(text).not.toContain('Allowed lightweight read scope ONLY')
+      expect(text).not.toContain('/ve revise')
     }
 
     const extractFollowupText = (
@@ -394,7 +409,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     }
     const sampleAttachments = [attachmentBlock] as unknown as CommandInvocation['attachments']
 
-    // Branch A: pendingProposalCount === 0 across all 4 followup entries
+    // Branch A: pendingProposalCount === 0 across all 3 followup entries
     const zeroRepo = join(ceiling, 'repo-zero')
     await mkdir(zeroRepo, { recursive: true })
     const zeroCtx = makeCtx(zeroRepo)
@@ -420,7 +435,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(reqTaskText).toContain('Pending unreviewed global backprop proposals: 0.')
     expect(reqTaskText).not.toContain('/ve review')
 
-    // 3. /ve resume <id> [note]
+    // 3. /ve resume <id> [instruction]
     const resumeCall = makeInvocation(`resume ${draftId} tighten scope`, { attachments: sampleAttachments })
     const resumeRes = await executeVeCommand(zeroCtx, resumeCall.invocation, env)
     expect(resumeRes.kind).toBe('success')
@@ -430,17 +445,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(resumeText).toContain('Pending unreviewed global backprop proposals: 0.')
     expect(resumeText).not.toContain('/ve review')
 
-    // 4. /ve revise <id> <target>
-    const reviseCall = makeInvocation(`revise ${draftId} clarify non-goals`, { attachments: sampleAttachments })
-    const reviseRes = await executeVeCommand(zeroCtx, reviseCall.invocation, env)
-    expect(reviseRes.kind).toBe('success')
-    const reviseText = extractFollowupText(reviseCall.followup, attachmentBlock)
-    assertBoundaryPrompt(reviseText, zeroRepo, globalVeDir)
-    expect(reviseText).toContain('Draft planning only:')
-    expect(reviseText).toContain('Pending unreviewed global backprop proposals: 0.')
-    expect(reviseText).not.toContain('/ve review')
-
-    // Branch B: pendingProposalCount > 0 across all 4 followup entries
+    // Branch B: pendingProposalCount > 0 across all 3 followup entries
     const pendingRepo = join(ceiling, 'repo-pending')
     const queueDir = join(pendingRepo, '.memory', 've')
     await mkdir(queueDir, { recursive: true })
@@ -477,16 +482,16 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(pResumeText).toContain('Pending unreviewed global backprop proposals: 1')
     expect(pResumeText).toContain('/ve review')
 
-    const pReviseCall = makeInvocation(`revise ${pDraftId} add oracle`, { attachments: sampleAttachments })
-    expect((await executeVeCommand(pendingCtx, pReviseCall.invocation, env)).kind).toBe('success')
-    const pReviseText = extractFollowupText(pReviseCall.followup, attachmentBlock)
-    assertBoundaryPrompt(pReviseText, pendingRepo, globalVeDir)
-    expect(pReviseText).toContain('Pending unreviewed global backprop proposals: 1')
-    expect(pReviseText).toContain('/ve review')
+    const pResumeInstCall = makeInvocation(`resume ${pDraftId} add oracle`, { attachments: sampleAttachments })
+    expect((await executeVeCommand(pendingCtx, pResumeInstCall.invocation, env)).kind).toBe('success')
+    const pResumeInstText = extractFollowupText(pResumeInstCall.followup, attachmentBlock)
+    assertBoundaryPrompt(pResumeInstText, pendingRepo, globalVeDir)
+    expect(pResumeInstText).toContain('Pending unreviewed global backprop proposals: 1')
+    expect(pResumeInstText).toContain('/ve review')
 
     // Oracle-1: active draft followup prompts enforce immutable version creation while standby omits draft-only rule
     expect(bareTaskText).not.toContain('Immutable draft versions (STRICT)')
-    for (const draftFollowup of [reqTaskText, resumeText, reviseText, pReqText, pResumeText, pReviseText]) {
+    for (const draftFollowup of [reqTaskText, resumeText, pReqText, pResumeText, pResumeInstText]) {
       expect(draftFollowup).toContain('Immutable draft versions (STRICT)')
       expect(draftFollowup).toContain('NEVER edit or overwrite any existing `versions/vNNN.md` in place')
       expect(draftFollowup).toContain('versions/v(NNN+1).md')
@@ -637,7 +642,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(activeDraftPrompt).toContain('Markdown fenced code block')
   })
 
-  it('executes /ve check <draft_id> strictly read-only with pass/fail output, zero disk writes, no ensureSeeds/registerWorkspace, and no agent.followup', async () => {
+  it('executes /ve check <draft_id> syncing global seeds while keeping repo .memory/, workspaces.json, draft locks, and agent.followup untouched (Oracle 4 & 5)', async () => {
     const ceiling = await makeTempDir('ve-handler-check-')
     const vehHome = join(ceiling, 'veh')
     const repo = join(ceiling, 'repo')
@@ -649,13 +654,15 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     }
     const ctx = makeCtx(repo)
 
-    // 1. Missing draft on completely uninitialized VEH_HOME: fails without creating VEH_HOME or invoking followup
+    // 1. Missing draft on uninitialized VEH_HOME: syncs global seeds, fails gate check, zero repo .memory/, no workspaces.json, no followup
     const missingCall = makeInvocation('check missing-draft')
     const missingRes = await executeVeCommand(ctx, missingCall.invocation, env)
     expect(missingRes.kind).toBe('error')
     expect(missingRes.text).toContain('VE Draft Gate Check FAILED for missing-draft')
     expect(missingCall.followup).not.toHaveBeenCalled()
-    expect(existsSync(vehHome)).toBe(false)
+    expect(existsSync(join(vehHome, 've', 'meta.json'))).toBe(true)
+    expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
+    expect(existsSync(join(repo, '.memory'))).toBe(false)
 
     // 2. Incomplete draft fails with detailed gate issues and leaves zero lock files or .memory/prompt/
     const incompleteDraft = await createDraft(repo, 'incomplete check draft', { env })
@@ -669,7 +676,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     const incompleteEntries = await readdir(getDraftDir(repo, incompleteDraft.draft_id))
     expect(incompleteEntries.some(e => e.includes('.lock'))).toBe(false)
 
-    // 3. Clean draft passes with formatted summary and zero writes
+    // 3. Clean draft passes with formatted summary and zero repo writes or workspaces.json
     const cleanPrompt = [
       '# Clean Prompt',
       '## 目标\n- Done',
@@ -763,21 +770,27 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     const ctx = makeCtx(repo)
 
     // 1. Ambiguous shorthand fails closed with zero followup and zero disk writes
-    const ambCall = makeInvocation('rev d-1')
+    const ambCall = makeInvocation('re d-1')
     const ambRes = await executeVeCommand(ctx, ambCall.invocation, env)
     expect(ambRes.kind).toBe('error')
-    expect(ambRes.text).toBe('Ambiguous /ve subcommand "rev": matches revise, review.')
+    expect(ambRes.text).toBe('Ambiguous /ve subcommand "re": matches resume, review.')
     expect(ambCall.followup).not.toHaveBeenCalled()
     expect(existsSync(vehHome)).toBe(false)
 
-    // 2. /ve s matches /ve status
+    // 2. /ve s matches /ve status and syncs global seeds
     const shortStatus = await executeVeCommand(ctx, makeInvocation('s').invocation, env)
     const fullStatus = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
     expect(shortStatus.kind).toBe('success')
     expect(shortStatus.text).toBe(fullStatus.text)
     expect(shortStatus.text).toContain('VE Status (read-only)')
+    expect(shortStatus.text).toContain(`Seed Version: ${SEED_VERSION}`)
 
-    // 3. /ve c <draftId> matches /ve check <draftId>
+    // 3. /ve rev uniquely resolves to /ve review
+    const revShort = await executeVeCommand(ctx, makeInvocation('rev').invocation, env)
+    expect(revShort.kind).toBe('success')
+    expect(revShort.text).toContain('No proposals to review')
+
+    // 4. /ve c <draftId> matches /ve check <draftId>
     const cleanPrompt = [
       '# Clean Prompt',
       '## 目标\n- Done',
@@ -800,7 +813,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(shortCheck.text).toContain(`VE Draft Gate Check PASSED for ${readyDraft.draft_id}`)
     expect(shortCheckCall.followup).not.toHaveBeenCalled()
 
-    // 4. /ve d PROP-H1 me approved resolves both subcommand and decision enum end-to-end
+    // 5. /ve d PROP-H1 me approved resolves both subcommand and decision enum end-to-end
     const queueDir = join(repo, '.memory', 've')
     await mkdir(queueDir, { recursive: true })
     await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
@@ -818,7 +831,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(decideCall.followup).not.toHaveBeenCalled()
   })
 
-  it('BUG_REPRO & VALIDATION_AUDIT_REGRESSION: injects repo artifact backlog only into internal Foreman agent.followup (never user CommandResult.text) across all 4 entry points and truncates >5 issues', async () => {
+  it('BUG_REPRO & VALIDATION_AUDIT_REGRESSION: injects repo artifact backlog only into internal Foreman agent.followup (never user CommandResult.text) across all 3 entry points and truncates >5 issues', async () => {
     const ceiling = await makeTempDir('ve-handler-backlog-')
     const repo = join(ceiling, 'repo')
     const runId = '2026-12-03_0001_bad_manifest'
@@ -858,21 +871,20 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     const draftId = /Created draft (\S+)/u.exec(createRes.text ?? '')![1]!
     expect(getFollowupText(createCall.followup)).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
 
-    // 3. /ve resume <draft_id>
+    // 3. /ve resume <draft_id> (both plain and with instruction)
     const resumeCall = makeInvocation(`resume ${draftId}`)
     const resumeRes = await executeVeCommand(ctx, resumeCall.invocation, env)
     expect(resumeRes.kind).toBe('success')
     expect(resumeRes.text).not.toContain('manifest.json')
     expect(getFollowupText(resumeCall.followup)).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
 
-    // 4. /ve revise <draft_id> <instruction>
-    const reviseCall = makeInvocation(`revise ${draftId} tighten scope`)
-    const reviseRes = await executeVeCommand(ctx, reviseCall.invocation, env)
-    expect(reviseRes.kind).toBe('success')
-    expect(reviseRes.text).not.toContain('manifest.json')
-    expect(getFollowupText(reviseCall.followup)).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
+    const resumeInstCall = makeInvocation(`resume ${draftId} tighten scope`)
+    const resumeInstRes = await executeVeCommand(ctx, resumeInstCall.invocation, env)
+    expect(resumeInstRes.kind).toBe('success')
+    expect(resumeInstRes.text).not.toContain('manifest.json')
+    expect(getFollowupText(resumeInstCall.followup)).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
 
-    // 5. After repairing manifest.json, checkRepoArtifacts clears to 0 issues
+    // 4. After repairing manifest.json, checkRepoArtifacts clears to 0 issues
     const sha = 'a'.repeat(64)
     await writeFile(
       join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'),
@@ -911,7 +923,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     const { checkRepoArtifacts } = await import('../src/artifacts.ts')
     expect((await checkRepoArtifacts(repo)).ok).toBe(true)
 
-    // 6. buildForemanFollowupPrompt truncates >5 issues and includes line number when present
+    // 5. buildForemanFollowupPrompt truncates >5 issues and includes line number when present
     const manyIssues = Array.from({ length: 7 }, (_, i) => ({
       kind: 'proposal_queue' as const,
       owner: 'team_lead' as const,
@@ -932,7 +944,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(truncated).not.toContain('Issue 6')
     expect(truncated).toContain('... and 2 more issue(s); call `ve_check_artifacts` to inspect the full list.')
 
-    // 7. <= 5 issues omits truncation footer
+    // 6. <= 5 issues omits truncation footer
     const fewIssues = buildForemanFollowupPrompt({
       headline: 'Standby',
       repoRoot: repo,
@@ -944,7 +956,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(fewIssues).not.toContain('more issue(s)')
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle-1/3/4/7 & R1): rejects /ve audit on FROZEN, rejects --import/.json on /ve audit, wakes Foreman with natural language or arbitrary local review file on both mutable and FROZEN /ve revise, and enforces Foreman no-filler questioning', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle 3): rejects /ve audit on FROZEN with /ve resume guidance, wakes Foreman with natural language or arbitrary local review file on both mutable and FROZEN /ve resume, and enforces Foreman no-filler questioning', async () => {
     const ceiling = await makeTempDir('ve-handler-decouple-')
     const repo = join(ceiling, 'repo')
     await mkdir(repo, { recursive: true })
@@ -959,7 +971,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       return msg.content?.find(c => c.type === 'text')?.text ?? ''
     }
 
-    // 1. Oracle-7 & R1: buildForemanFollowupPrompt enforces no-filler rule, zero review_json_path/--import, and local review guidance
+    // 1. buildForemanFollowupPrompt enforces no-filler rule, zero /ve revise, zero review_json_path/--import
     const standbyPrompt = buildForemanFollowupPrompt({
       headline: 'Standby',
       repoRoot: repo,
@@ -969,6 +981,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(standbyPrompt).toContain('User-questioning discipline (STRICT)')
     expect(standbyPrompt).toContain('不得向用户问废话')
     expect(standbyPrompt).toContain('不得提问任何显而易见的选择给用户')
+    expect(standbyPrompt).not.toContain('/ve revise')
     expect(standbyPrompt).not.toContain('review_json_path')
     expect(standbyPrompt).not.toContain('--import')
 
@@ -984,12 +997,15 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(activePrompt).toContain('User-questioning discipline (STRICT)')
     expect(activePrompt).toContain('不得向用户问废话')
     expect(activePrompt).toContain('不得提问任何显而易见的选择给用户')
-    expect(activePrompt).toContain('/ve revise d-q [instruction]')
+    expect(activePrompt).toContain('/ve resume d-q [instruction]')
     expect(activePrompt).toContain('any local review file in any format')
+    expect(activePrompt).not.toContain('/ve revise')
     expect(activePrompt).not.toContain('review_json_path')
     expect(activePrompt).not.toContain('--import')
 
-    // 2. Mutable draft: /ve revise with natural language and non-.json local review file both advance revision and wake Foreman
+    // 2. Mutable draft: /ve resume with natural language and non-.json local review file both advance revision and wake Foreman
+    // Run /ve status first so global seeds are initialized before createDraft captures basis hashes
+    expect((await executeVeCommand(ctx, makeInvocation('status').invocation, env)).kind).toBe('success')
     const cleanPrompt = [
       '# Clean Prompt',
       '## 目标\n- Done',
@@ -998,21 +1014,21 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       '## Oracle\n- 1+1=2',
       '## DoD\n- Green',
     ].join('\n')
-    const mutableDraft = await createDraft(repo, 'revise wakeup handler', {
+    const mutableDraft = await createDraft(repo, 'resume wakeup handler', {
       initialContent: cleanPrompt,
       effectiveLessonsSha256: sha256Hex('lessons'),
       templateSha256: sha256Hex('template'),
       env,
     })
 
-    const mutableTextCall = makeInvocation(`revise ${mutableDraft.draft_id} 补充异常分支与回滚边界`)
+    const mutableTextCall = makeInvocation(`resume ${mutableDraft.draft_id} 补充异常分支与回滚边界`)
     const mutableTextRes = await executeVeCommand(ctx, mutableTextCall.invocation, env)
     expect(mutableTextRes.kind).toBe('success')
     expect(mutableTextRes.text).not.toContain('review_json_path')
     expect(mutableTextCall.followup).toHaveBeenCalledTimes(1)
     expect(getFollowupText(mutableTextCall.followup)).toContain('Revision instruction: 补充异常分支与回滚边界')
 
-    const mutableMdCall = makeInvocation(`revise ${mutableDraft.draft_id} notes/review.md`)
+    const mutableMdCall = makeInvocation(`resume ${mutableDraft.draft_id} notes/review.md`)
     const mutableMdRes = await executeVeCommand(ctx, mutableMdCall.invocation, env)
     expect(mutableMdRes.kind).toBe('success')
     expect(mutableMdRes.text).not.toContain('review_json_path')
@@ -1030,7 +1046,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       expect(badCall.followup).not.toHaveBeenCalled()
     }
 
-    // 3. Freeze draft -> /ve audit single & --loop rejected with /ve revise <draft_id> [instruction] guidance (zero review_json_path)
+    // 3. Freeze draft -> /ve audit single & --loop rejected with /ve resume <draft_id> [instruction] guidance
     const freezeRes = await executeVeCommand(ctx, makeInvocation(`freeze ${mutableDraft.draft_id}`).invocation, env)
     expect(freezeRes.kind).toBe('success')
 
@@ -1042,13 +1058,14 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       const res = await executeVeCommand(ctx, call.invocation, env)
       expect(res.kind).toBe('error')
       expect(res.text).toContain('FROZEN')
-      expect(res.text).toContain(`/ve revise ${mutableDraft.draft_id} [instruction]`)
+      expect(res.text).toContain(`/ve resume ${mutableDraft.draft_id} [instruction]`)
+      expect(res.text).not.toContain('/ve revise')
       expect(res.text).not.toContain('review_json_path')
       expect(call.followup).not.toHaveBeenCalled()
     }
 
-    // 4. Oracle-3 & R1: /ve revise <frozen_id> <natural_language> supersedes directly and wakes Foreman with instruction
-    const textSupCall = makeInvocation(`revise ${mutableDraft.draft_id} tighten acceptance criteria`)
+    // 4. Oracle 3: /ve resume <frozen_id> <natural_language> supersedes directly and wakes Foreman with instruction
+    const textSupCall = makeInvocation(`resume ${mutableDraft.draft_id} tighten acceptance criteria`)
     const textSupRes = await executeVeCommand(ctx, textSupCall.invocation, env)
     expect(textSupRes.kind).toBe('success')
     expect(textSupRes.text).toContain(`Superseded ${mutableDraft.draft_id} -> new draft`)
@@ -1056,23 +1073,23 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(textSupCall.followup).toHaveBeenCalledTimes(1)
     expect(getFollowupText(textSupCall.followup)).toContain('Revision instruction: tighten acceptance criteria')
 
-    // 5. R1: /ve revise <frozen_id> <non-.json local review file> (e.g. notes/review.md) supersedes directly and wakes Foreman
-    const mdFrozenDraft = await createDraft(repo, 'frozen md review file revise', {
+    // 5. /ve resume <frozen_id> <non-.json local review file> supersedes directly and wakes Foreman
+    const mdFrozenDraft = await createDraft(repo, 'frozen md review file resume', {
       initialContent: cleanPrompt,
       effectiveLessonsSha256: sha256Hex('lessons'),
       templateSha256: sha256Hex('template'),
       env,
     })
     expect((await executeVeCommand(ctx, makeInvocation(`freeze ${mdFrozenDraft.draft_id}`).invocation, env)).kind).toBe('success')
-    const mdSupCall = makeInvocation(`revise ${mdFrozenDraft.draft_id} notes/review.md`)
+    const mdSupCall = makeInvocation(`resume ${mdFrozenDraft.draft_id} notes/review.md`)
     const mdSupRes = await executeVeCommand(ctx, mdSupCall.invocation, env)
     expect(mdSupRes.kind).toBe('success')
     expect(mdSupRes.text).toContain(`Superseded ${mdFrozenDraft.draft_id} -> new draft`)
     expect(mdSupCall.followup).toHaveBeenCalledTimes(1)
     expect(getFollowupText(mdSupCall.followup)).toContain('Revision instruction: notes/review.md')
 
-    // 6. PRESERVATION: internal programmatic structured .json review on FROZEN revise still supersedes & wakes Foreman
-    const secondDraft = await createDraft(repo, 'frozen ready review revise', {
+    // 6. PRESERVATION: structured .json review on FROZEN /ve resume still supersedes & wakes Foreman
+    const secondDraft = await createDraft(repo, 'frozen ready review resume', {
       initialContent: cleanPrompt,
       effectiveLessonsSha256: sha256Hex('lessons'),
       templateSha256: sha256Hex('template'),
@@ -1091,7 +1108,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       verdict: 'READY',
       findings: [],
     }), 'utf8')
-    const jsonSupCall = makeInvocation(`revise ${secondDraft.draft_id} reviews/rev-frozen-ready.json`)
+    const jsonSupCall = makeInvocation(`resume ${secondDraft.draft_id} reviews/rev-frozen-ready.json`)
     const jsonSupRes = await executeVeCommand(ctx, jsonSupCall.invocation, env)
     expect(jsonSupRes.kind).toBe('success')
     expect(jsonSupRes.text).toContain(`Superseded ${secondDraft.draft_id} -> new draft`)
@@ -1099,8 +1116,8 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(getFollowupText(jsonSupCall.followup)).toContain('Imported review: rev-frozen-ready.')
   })
 
-  it('BUG_REPRO (R2): /ve revise <draft_id> without instruction succeeds on mutable and FROZEN drafts (with and without attachments) and wakes Foreman to ask and wait for user input', async () => {
-    const ceiling = await makeTempDir('ve-handler-revise-no-inst-')
+  it('BUG_REPRO (Oracle 3): /ve resume <draft_id> without instruction succeeds on mutable and FROZEN drafts (with and without attachments) and wakes Foreman to ask and wait for user input', async () => {
+    const ceiling = await makeTempDir('ve-handler-resume-no-inst-')
     const repo = join(ceiling, 'repo')
     await mkdir(repo, { recursive: true })
     const env: NodeJS.ProcessEnv = {
@@ -1126,6 +1143,8 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       '## DoD\n- Green',
     ].join('\n')
 
+    expect((await executeVeCommand(ctx, makeInvocation('status').invocation, env)).kind).toBe('success')
+
     // 1. Mutable draft without instruction and without attachments -> no empty version bump, wakes Foreman to ask user
     const mutable = await createDraft(repo, 'mutable no instruction', {
       initialContent: cleanPrompt,
@@ -1133,10 +1152,10 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       templateSha256: sha256Hex('template'),
       env,
     })
-    const mutableCall = makeInvocation(`revise ${mutable.draft_id}`)
+    const mutableCall = makeInvocation(`resume ${mutable.draft_id}`)
     const mutableRes = await executeVeCommand(ctx, mutableCall.invocation, env)
     expect(mutableRes.kind).toBe('success')
-    expect(mutableRes.text).toContain(`Ready to revise draft ${mutable.draft_id} (versions/v001.md)`)
+    expect(mutableRes.text).toContain(`Resumed draft ${mutable.draft_id} (versions/v001.md)`)
     expect((await readDraftState(repo, mutable.draft_id))?.revision).toBe(1)
     expect(mutableCall.followup).toHaveBeenCalledTimes(1)
     const mutableFollowup = getFollowupText(mutableCall.followup)
@@ -1144,7 +1163,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
     expect(mutableFollowup).toContain('wait for their reply before modifying the draft')
 
     // 2. Mutable draft without instruction WITH attachment -> wakes Foreman to inspect attachment first
-    const mutableAttCall = makeInvocation(`revise ${mutable.draft_id}`, { attachments: sampleAttachment })
+    const mutableAttCall = makeInvocation(`resume ${mutable.draft_id}`, { attachments: sampleAttachment })
     const mutableAttRes = await executeVeCommand(ctx, mutableAttCall.invocation, env)
     expect(mutableAttRes.kind).toBe('success')
     expect(mutableAttCall.followup).toHaveBeenCalledTimes(1)
@@ -1154,7 +1173,7 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
 
     // 3. FROZEN draft without instruction -> supersedes to new draft and wakes Foreman to ask user
     expect((await executeVeCommand(ctx, makeInvocation(`freeze ${mutable.draft_id}`).invocation, env)).kind).toBe('success')
-    const frozenCall = makeInvocation(`revise ${mutable.draft_id}`)
+    const frozenCall = makeInvocation(`resume ${mutable.draft_id}`)
     const frozenRes = await executeVeCommand(ctx, frozenCall.invocation, env)
     expect(frozenRes.kind).toBe('success')
     expect(frozenRes.text).toContain(`Superseded ${mutable.draft_id} -> new draft`)
@@ -1171,11 +1190,91 @@ describe('VE command handler (all 10 entry points + cwd chain + attachment gate)
       env,
     })
     expect((await executeVeCommand(ctx, makeInvocation(`freeze ${secondFrozen.draft_id}`).invocation, env)).kind).toBe('success')
-    const frozenAttCall = makeInvocation(`revise ${secondFrozen.draft_id}`, { attachments: sampleAttachment })
+    const frozenAttCall = makeInvocation(`resume ${secondFrozen.draft_id}`, { attachments: sampleAttachment })
     const frozenAttRes = await executeVeCommand(ctx, frozenAttCall.invocation, env)
     expect(frozenAttRes.kind).toBe('success')
     expect(frozenAttRes.text).toContain(`Superseded ${secondFrozen.draft_id} -> new draft`)
     expect(frozenAttCall.followup).toHaveBeenCalledTimes(1)
     expect(getFollowupText(frozenAttCall.followup)).toContain('inspect the attachment(s) first')
+  })
+
+  it('SEED_UPGRADE & BUG_REPRO (Oracle 4 & 5): pre-dispatch ensureSeeds runs before every valid /ve command, upgrades unmodified seeds while preserving user edits and CONSTITUTION.md via sidecars, and never runs on invalid commands', async () => {
+    // 1. Blank VEH_HOME: every valid entry point initializes seeds before dispatch
+    for (const cmd of ['', 'status', 'check missing-id', 'resume missing-id', 'audit missing-id', 'freeze missing-id', 'decide PROP-NONE rejected']) {
+      const ceiling = await makeTempDir('ve-handler-pre-seed-')
+      const vehHome = join(ceiling, 'veh')
+      const repo = join(ceiling, 'repo')
+      await mkdir(repo, { recursive: true })
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        VEH_HOME: vehHome,
+        GIT_CEILING_DIRECTORIES: ceiling,
+      }
+      await executeVeCommand(makeCtx(repo), makeInvocation(cmd).invocation, env)
+      expect(existsSync(join(vehHome, 've', 'meta.json'))).toBe(true)
+      // Read-only commands must never create workspaces.json or repo .memory/
+      if (cmd === '' || cmd === 'status' || cmd.startsWith('check ')) {
+        expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
+        expect(existsSync(join(repo, '.memory'))).toBe(false)
+      }
+    }
+
+    // 2. Outdated SEED_VERSION: /ve status upgrades unmodified seeds and keeps user-modified seed & CONSTITUTION.md via sidecar
+    const upgradeCeiling = await makeTempDir('ve-handler-seed-upgrade-')
+    const upgradeVehHome = join(upgradeCeiling, 'veh')
+    const globalVeDir = join(upgradeVehHome, 've')
+    const upgradeRepo = join(upgradeCeiling, 'repo')
+    await mkdir(globalVeDir, { recursive: true })
+    await mkdir(upgradeRepo, { recursive: true })
+
+    const oldUnmodified = '# Old unmodified 00-kickoff\n'
+    const userModified = '# User customized 01-prompt-spec\n'
+    const userConstitution = '# User immutable constitution\n'
+    await writeFile(join(globalVeDir, '00-kickoff.md'), oldUnmodified, 'utf8')
+    await writeFile(join(globalVeDir, '01-prompt-spec.md'), userModified, 'utf8')
+    await writeFile(join(globalVeDir, CONSTITUTION_FILE), userConstitution, 'utf8')
+    await writeFile(join(globalVeDir, 'meta.json'), JSON.stringify({
+      schema_version: 1,
+      seed_version: '2.0.0',
+      files: {
+        '00-kickoff.md': sha256Hex(oldUnmodified),
+        '01-prompt-spec.md': sha256Hex('# Original unmodified 01-prompt-spec\n'),
+      },
+    }, null, 2), 'utf8')
+
+    const upgradeEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: upgradeVehHome,
+      GIT_CEILING_DIRECTORIES: upgradeCeiling,
+    }
+    const statusCall = makeInvocation('status')
+    const statusRes = await executeVeCommand(makeCtx(upgradeRepo), statusCall.invocation, upgradeEnv)
+    expect(statusRes.kind).toBe('success')
+    expect(statusRes.text).toContain(`Seed Version: ${SEED_VERSION}`)
+    expect(statusCall.followup).not.toHaveBeenCalled()
+    expect(existsSync(join(upgradeRepo, '.memory'))).toBe(false)
+    expect(existsSync(join(globalVeDir, 'workspaces.json'))).toBe(false)
+
+    // Unmodified 00-kickoff.md was upgraded in place; user-edited 01-prompt-spec.md & CONSTITUTION.md were preserved with sidecars
+    const { readFile } = await import('node:fs/promises')
+    expect(await readFile(join(globalVeDir, '00-kickoff.md'), 'utf8')).not.toBe(oldUnmodified)
+    expect(await readFile(join(globalVeDir, '01-prompt-spec.md'), 'utf8')).toBe(userModified)
+    expect(existsSync(join(globalVeDir, `01-prompt-spec.seed-v${SEED_VERSION}.md`))).toBe(true)
+    expect(await readFile(join(globalVeDir, CONSTITUTION_FILE), 'utf8')).toBe(userConstitution)
+    expect(existsSync(join(globalVeDir, `CONSTITUTION.seed-v${SEED_VERSION}.md`))).toBe(true)
+
+    // 3. Invalid commands never call ensureSeeds or create VEH_HOME
+    for (const badCmd of ['unknown', 'revise d-1 fix it', 'status extra', 're d-1']) {
+      const badCeiling = await makeTempDir('ve-handler-bad-cmd-')
+      const badVehHome = join(badCeiling, 'veh')
+      const badEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        VEH_HOME: badVehHome,
+        GIT_CEILING_DIRECTORIES: badCeiling,
+      }
+      const res = await executeVeCommand(makeCtx(badCeiling), makeInvocation(badCmd).invocation, badEnv)
+      expect(res.kind).toBe('error')
+      expect(existsSync(badVehHome)).toBe(false)
+    }
   })
 })

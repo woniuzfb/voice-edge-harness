@@ -28,7 +28,7 @@ import type {
   DraftFreezeResult,
   DraftGateCheckOptions,
   DraftGateCheckResult,
-  DraftReviseResult,
+  DraftResumeResult,
   DraftState,
   DraftStatus,
   ExternalReviewRecord,
@@ -1358,65 +1358,6 @@ export async function syncManualEdit(
 }
 
 /**
- * Resume an existing mutable draft, capturing any manual edits and merging new attachment hashes.
- *
- * @param repoRoot - Absolute repository root path.
- * @param draftId - Draft identifier.
- * @param options - Optional attachment hashes and timestamp.
- * @returns Resumed draft state or error result.
- */
-export async function resumeDraft(
-  repoRoot: string,
-  draftId: string,
-  options?: {
-    readonly attachmentHashes?: readonly string[]
-    readonly now?: Date
-  },
-): Promise<
-  | { readonly ok: true; readonly state: DraftState; readonly capturedManualEdit: boolean }
-  | { readonly ok: false; readonly error: string }
-> {
-  const draftDir = getDraftDir(repoRoot, draftId)
-  if (!existsSync(join(draftDir, 'state.json'))) {
-    return { ok: false, error: `Draft not found: ${draftId}` }
-  }
-
-  return withDraftLock(draftDir, async () => {
-    const now = options?.now ?? new Date()
-    const loaded = await readDraftStateUnlocked(draftDir)
-    if (!loaded.ok) {
-      return { ok: false, error: `Invalid draft state: ${loaded.errors.join('; ')}` }
-    }
-    const existing = loaded.value
-    if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
-      return {
-        ok: false,
-        error: `Draft ${draftId} is in terminal status ${existing.status} and cannot be resumed.`,
-      }
-    }
-
-    const synced = await syncManualEditUnlocked(draftDir, now)
-    if (!synced.ok) {
-      return synced
-    }
-
-    const incomingHashes = options?.attachmentHashes ?? []
-    if (incomingHashes.length === 0) {
-      return { ok: true, state: synced.state, capturedManualEdit: synced.capturedManualEdit }
-    }
-
-    const merged = Array.from(new Set([...synced.state.attachment_hashes, ...incomingHashes]))
-    const nextState: DraftState = {
-      ...synced.state,
-      attachment_hashes: merged,
-      updated_at: now.toISOString(),
-    }
-    await writeDraftState(draftDir, nextState)
-    return { ok: true, state: nextState, capturedManualEdit: synced.capturedManualEdit }
-  })
-}
-
-/**
  * Build the self-contained `--loop` external audit prompt locking the full
  * `ExternalReviewRecord` JSON schema and cross-round closure rules.
  */
@@ -1436,15 +1377,16 @@ function buildAuditLoopPrompt(
     `- allowed_write_dir: \`.memory/foreman/drafts/${draftId}/{versions/,reviews/,state.json,decisions.jsonl}\``,
     '',
     '## Mandatory Loop Protocol',
-    '1. Cross-blind review first, then cross-confirmation for singleton findings only: dispatch 2 fresh-context, read-only, non-spawning reviewers (`reviewer-arch-r<k>` and `reviewer-exec-r<k>`) per round for parallel independent cross-blind review (交叉盲审) of the same target without seeing each other\'s conclusions. When both agree (`READY`) with 0 P0/P1/P2 findings and no disagreements/open questions, skip cross-examination and converge immediately; only when singleton findings (落单问题) or disagreements remain after blind review, run 1 round of concurrent cross-examination / cross-confirmation (交叉确认). Any adopted or persisted finding MUST be independently detected by both reviewers or confirmed by both reviewers via cross-confirmation.',
-    '2. Verify `prompt_sha256` before and after each review round; on `PROMPT_HASH_MISMATCH`, halt immediately and do not create a new version.',
-    '3. Persist `reviews/rev-<ts>-r<k>.md` and `reviews/rev-<ts>-r<k>.json` after every round.',
-    '4. Re-review vs Fresh-Pair boundary & convergence rules: (a) Re-review (复审) verifying fixes to previously reported issues MUST return to the original reviewer who raised those findings to confirm closure; (b) Fresh-Pair review MUST dispatch brand-new context reviewers with zero prior-findings context (严禁注入任何此前审查出的问题上下文) for a truly independent blind review. Stop with `READY` when `P0 == 0 && P1 == 0` and no pending confirmed real `P2` remain; when `P0/P1` exist, fix them together with confirmed real, low-cost, in-scope `P2` into immutable `versions/v(NNN+1).md`, update `state.json`/`reviews/`, return to the original reviewer for fix re-review when verifying closure, and rotate to a new Fresh-Pair (with zero prior-findings context) for independent blind audit; when only confirmed real `P2` remain, fix them into immutable `versions/v(NNN+1).md` and close after a light re-check; mark only purely subjective style or out-of-scope `P2` as `REJECTED / DEFERRED` with explicit rationale.',
-    `5. Circuit breakers: stop immediately when reaching max_rounds (${maxRounds}), encountering a human architecture trade-off, or observing the same issue oscillate across 2 consecutive rounds.`,
-    '6. Hard boundary: never modify repository source code, `.memory/ve/`, `~/.veh/ve/`, or auto-freeze into `.memory/prompt/`.',
-    `7. Mandatory gate self-check (\`ve_check_draft\`): invoke the strictly read-only, lock-free, zero-write tool \`ve_check_draft\` with \`draft_id: "${draftId}"\` (sharing the exact same 7 freeze gates + Draft Execution Guard evaluator as \`/ve freeze\`) at two checkpoints:`,
-    '   - **Intermediate rounds** (after writing a new immutable `versions/v(NNN+1).md` and updating `state.json`/`reviews/`, before rotating to the next Fresh-Pair): Draft Execution Guard, Gate 1, Gate 2, Gate 3 JSON syntax & `ExternalReviewRecord` schema validity, Gate 4, Gate 5, and Gate 6 MUST all pass. Fix any such failure on the spot by incrementing to a new immutable `versions/v(NNN+1).md` (or fixing `state.json` / only the current round\'s newly written `reviews/rev-<ts>-r<k>.json` if it has a JSON syntax or `ExternalReviewRecord` schema error — NEVER overwrite any historical completed round\'s `reviews/*.json`) and re-running `ve_check_draft`. Do NOT stall the loop or tamper with historical reviews over expected intermediate Gate 3 notices (`historical blocking P0/P1 ... is OPEN`) that await the next Fresh-Pair verification; proceed to the next Fresh-Pair round normally.',
-    '   - **Final closure** (after the new Fresh-Pair confirms convergence and persists a `verdict: "READY"` review bound to the latest `current_version_sha256`, before exiting the loop): re-run `ve_check_draft` and require 100% pass across all 7 gates + Draft Execution Guard (`ok: true`, including Gate 3 with all P0/P1 closed and zero `NEEDS_RECONFIRM`).',
+    '1. Mandatory 2-reviewer swapped-focus blind review & cross-examination: dispatch 2 fresh-context, read-only, non-spawning reviewers (`reviewer-arch-r<k>` and `reviewer-exec-r<k>`) with distinct focuses per round for parallel independent blind review (交叉盲审) without seeing each other\'s conclusions. Regardless of whether Round 1 finds any defects (无论首轮是否审出问题), you MUST dispatch the same 2 reviewers to swap focuses (交叉互换 Focus) and run a second independent blind review (still without seeing each other\'s conclusions) so both focuses are independently audited by both reviewers. Only after BOTH original-focus and swapped-focus blind reviews finish with 0 P0/P1/P2 findings and zero disagreements/open questions may the round be treated as a clean 0 P0/P1/P2 pass; whenever any defect or disagreement is found, run concurrent cross-examination / cross-confirmation (交叉盘问 / 交叉确认) to deduplicate and confirm the final fix list. Any adopted or persisted finding MUST be independently detected by both reviewers or confirmed by both reviewers via cross-examination.',
+    '2. Mandatory `wait_agent` discipline (STRICT): after dispatching reviewers or any subagent, as long as any spawned subagent is still running, Audit Lead MUST keep calling `wait_agent` to wait for completion and MUST NEVER exit the current turn or interrupt the conversation prematurely (派发子代理/外审员后，只要仍有运行中的子代理未完成，必须调用 `wait_agent` 持续等待，严禁主动退出当前轮次或中断对话).',
+    '3. Verify `prompt_sha256` before and after each review round; on `PROMPT_HASH_MISMATCH`, halt immediately and do not create a new version.',
+    '4. Persist `reviews/rev-<ts>-r<k>.md` and `reviews/rev-<ts>-r<k>.json` after every round.',
+    '5. Mandatory fix, original-2-reviewer re-review, and Fresh-Pair 0 P0/P1/P2 closure: (a) Only after cross-examination confirms the final fix list, apply the agreed fixes into a new immutable `versions/v(NNN+1).md` and update `state.json`/`reviews/`; (b) Fix re-review (复审) MUST return to the original 2 reviewers who raised those findings to confirm every agreed issue is truly fixed and closed; (c) Once the original 2 reviewers confirm all fixes have passed re-review, Audit Lead MUST dispatch a brand-new Fresh-Pair of strictly read-only reviewers with zero prior-findings context (严禁注入任何此前审查出的问题上下文) to execute a full blind review including swapped-focus re-audit (各自 Focus 独立盲审 -> 无论是否审出问题强制交叉互换 Focus 再盲审一遍) — NEVER skip Fresh-Pair or close without a full Fresh-Pair 0 P0/P1/P2 pass; (d) The loop may close with `READY` ONLY when the Fresh-Pair swapped-focus blind audit confirms 0 P0/P1/P2 findings and zero disagreements/open questions (mark only purely subjective style or out-of-scope `P2` as `REJECTED / DEFERRED` with explicit rationale after cross-examination). If the Fresh-Pair detects any new defect, continue through cross-examination -> fix -> original-2-reviewer re-review -> next Fresh-Pair within `max_rounds`.',
+    `6. Circuit breakers: stop immediately when reaching max_rounds (${maxRounds}), encountering a human architecture trade-off, or observing the same issue oscillate across 2 consecutive rounds.`,
+    '7. Hard boundary: never modify repository source code, `.memory/ve/`, `~/.veh/ve/`, or auto-freeze into `.memory/prompt/`.',
+    `8. Mandatory gate self-check (\`ve_check_draft\`): invoke the strictly read-only, lock-free, zero-write tool \`ve_check_draft\` with \`draft_id: "${draftId}"\` (sharing the exact same 7 freeze gates + Draft Execution Guard evaluator as \`/ve freeze\`) at two checkpoints:`,
+    '   - **Intermediate rounds** (after writing a new immutable `versions/v(NNN+1).md` and updating `state.json`/`reviews/`, before original-2-reviewer fix re-review and rotating to the next Fresh-Pair): Draft Execution Guard, Gate 1, Gate 2, Gate 3 JSON syntax & `ExternalReviewRecord` schema validity, Gate 4, Gate 5, and Gate 6 MUST all pass. Fix any such failure on the spot by incrementing to a new immutable `versions/v(NNN+1).md` (or fixing `state.json` / only the current round\'s newly written `reviews/rev-<ts>-r<k>.json` if it has a JSON syntax or `ExternalReviewRecord` schema error — NEVER overwrite any historical completed round\'s `reviews/*.json`) and re-running `ve_check_draft`. Do NOT stall the loop or tamper with historical reviews over expected intermediate Gate 3 notices (`historical blocking P0/P1 ... is OPEN`) that await the next Fresh-Pair verification; proceed to original-2-reviewer fix re-review and then the next zero-prior-findings Fresh-Pair round normally.',
+    '   - **Final closure** (after the new Fresh-Pair confirms 0 P0/P1/P2 convergence and persists a `verdict: "READY"` review bound to the latest `current_version_sha256`, before exiting the loop): re-run `ve_check_draft` and require 100% pass across all 7 gates + Draft Execution Guard (`ok: true`, including Gate 3 with all P0/P1 closed and zero `NEEDS_RECONFIRM`).',
     '   - **Human-only escalations (`Gate 7 / BASIS_STALE`)**: NEVER forge `basis_override_ack` (`acknowledged_by: "user"` is strictly reserved for human confirmation). If `ve_check_draft` reports `Gate 7 (BASIS_STALE)` or any unresolved item requiring a human decision, record it in `open_blockers` and stop the loop immediately.',
     '',
     '## Mandatory ExternalReviewRecord JSON Schema (`reviews/rev-{ts}-r{k}.json`)',
@@ -1473,7 +1415,7 @@ function buildAuditLoopPrompt(
     '',
     '### Cross-Round Closure Convention',
     '- When a finding from an earlier round is fixed in a newer immutable version, record `status: "FIXED"` together with `fixed_in_version: "versions/vNNN.md"` (do NOT encode the version inside `status`).',
-    '- Each new round MUST bind `prompt_sha256` to the latest immutable `versions/vNNN.md` and emit `verdict: "READY"` with `start_sha256_verified: true`, `end_sha256_verified: true`, and zero blocking P0/P1 findings once converged.',
+    '- Each new round MUST bind `prompt_sha256` to the latest immutable `versions/vNNN.md`, and final loop convergence MUST emit `verdict: "READY"` with `start_sha256_verified: true`, `end_sha256_verified: true`, and `0 P0/P1/P2` confirmed by a zero-prior-findings Fresh-Pair swapped-focus blind audit.',
     '',
     '### Valid JSON Example',
     '```json',
@@ -1509,7 +1451,7 @@ function buildAuditLoopPrompt(
  * `audit_loop_prompt_vNNN.md`) inside `<draftDir>/reviews/`, never inside `.memory/prompt/`.
  *
  * - Mutable drafts automatically ingest disk hash drift into a new immutable version before generating the prompt.
- * - `FROZEN` drafts are strictly rejected in both single-round and `--loop` modes (use `/ve revise`).
+ * - `FROZEN` drafts are strictly rejected in both single-round and `--loop` modes (use `/ve resume`).
  * - `SUPERSEDED` and `CLOSED` terminal drafts are rejected in both single-round and `--loop` modes.
  *
  * @param repoRoot - Absolute repository root path.
@@ -1550,14 +1492,14 @@ export async function generateAuditPrompt(
     if (existing.status === 'FROZEN') {
       return {
         ok: false,
-        error: `Draft ${draftId} is FROZEN and cannot be audited; /ve audit only applies to mutable drafts. Use \`/ve revise ${draftId} [instruction]\` to archive and derive a new draft.`,
+        error: `Draft ${draftId} is FROZEN and cannot be audited; /ve audit only applies to mutable drafts. Use \`/ve resume ${draftId} [instruction]\` to archive and derive a new draft.`,
       }
     }
 
     if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
       return {
         ok: false,
-        error: `Draft ${draftId} is in status ${existing.status}; /ve audit is only allowed for mutable drafts. Use \`/ve revise ${draftId} [instruction]\` for FROZEN drafts.`,
+        error: `Draft ${draftId} is in status ${existing.status}; /ve audit is only allowed for mutable drafts. Use \`/ve resume ${draftId} [instruction]\` for FROZEN drafts.`,
       }
     }
 
@@ -1601,9 +1543,11 @@ export async function generateAuditPrompt(
       `- prompt_sha256: \`${effectiveHash}\``,
       `- review_output_dir: \`.memory/foreman/drafts/${draftId}/reviews/\``,
       '',
-      '## Review Protocol Guardrails',
-      '- Re-review vs Fresh-Pair: Re-review (复审) verifying fixes MUST return to the original reviewer who raised those findings; Fresh-Pair review MUST dispatch brand-new context reviewers with zero prior-findings context (严禁注入任何此前审查出的问题上下文) for an independent blind review.',
-      '- Cross-blind review first, then cross-confirmation: both reviewers MUST run independent cross-blind review (交叉盲审) without seeing each other\'s conclusions; only singleton findings (落单问题) or disagreements trigger concurrent cross-confirmation (交叉确认), and any adopted/persisted finding MUST be detected or confirmed by both reviewers.',
+      '## Review Protocol Guardrails (Strictly Read-Only Single-Round Audit)',
+      '- Mandatory `wait_agent` discipline (STRICT): after dispatching reviewers, as long as any spawned reviewer is still running, Audit Lead MUST keep calling `wait_agent` to wait for completion and MUST NEVER exit the current turn or interrupt the conversation prematurely (派发外审员后，只要仍有运行中的子代理未完成，必须调用 `wait_agent` 持续等待，严禁主动退出当前轮次或中断对话).',
+      '- Step 1 — Independent blind review + mandatory swapped-focus blind review: dispatch 2 read-only reviewers with distinct focuses for Round 1 independent blind review (交叉盲审) without seeing each other\'s conclusions. Regardless of whether Round 1 finds any defects (无论首轮是否审出问题), you MUST dispatch the same 2 reviewers to swap focuses (交叉互换 Focus) and run a second independent blind review (still without seeing each other\'s conclusions).',
+      '- Step 2 — Cross-examination for confirmed findings: after both original-focus and swapped-focus blind reviews complete, whenever any defect or disagreement is found, run concurrent cross-examination / cross-confirmation (交叉盘问 / 交叉确认) so every adopted or persisted finding is independently detected by both reviewers or confirmed by both reviewers via cross-examination.',
+      '- Strict read-only boundary & downstream closure ownership: single-round `/ve audit` is STRICTLY READ-ONLY — NEVER modify repository source code, draft versions (`versions/vNNN.md`), `state.json`, or weights. All subsequent draft fixes, original-2-reviewer fix re-review (原 2 位审员复审), and zero-prior-findings Fresh-Pair swapped-focus blind audit (`0 P0/P1/P2` closure, 严禁注入任何此前审查出的问题上下文) belong downstream to `/ve resume` + `/ve audit --loop`.',
       '',
       template,
     ].join('\n')
@@ -1808,8 +1752,9 @@ async function supersedeFrozenDraftUnlocked(
     readonly newContent?: string
     readonly revisionInstruction?: string
     readonly review?: ExternalReviewRecord
+    readonly env?: NodeJS.ProcessEnv
   },
-): Promise<DraftReviseResult> {
+): Promise<DraftResumeResult> {
   const expectedHash = resolveEffectivePromptHash(existing)
   const shortSha = expectedHash.slice(0, 8)
   const archivedRel = resolveArchiveExportRelPath(repoRoot, existing.draft_id, shortSha)
@@ -1842,7 +1787,7 @@ async function supersedeFrozenDraftUnlocked(
       : strippedBody
 
   const derived = await createDraft(repoRoot, existing.requirement, {
-    attachmentHashes: [...existing.attachment_hashes, ...(opts.attachmentHashes ?? [])],
+    attachmentHashes: Array.from(new Set([...existing.attachment_hashes, ...(opts.attachmentHashes ?? [])])),
     basisHashes: existing.frozen_basis_hashes,
     effectiveLessonsSha256: existing.effective_lessons_sha256,
     templateSha256: existing.template_sha256,
@@ -1850,6 +1795,7 @@ async function supersedeFrozenDraftUnlocked(
     now: opts.now,
     initialContent,
     parentDraftId: existing.draft_id,
+    ...(opts.env === undefined ? {} : { env: opts.env }),
   })
 
   if (opts.review !== undefined) {
@@ -1873,6 +1819,7 @@ async function supersedeFrozenDraftUnlocked(
   return {
     ok: true,
     state: derived,
+    capturedManualEdit: false,
     supersededFrom: existing.draft_id,
     archivedExportPath: archivedRel,
     ...(opts.review === undefined ? {} : { importedReviewId: opts.review.review_id }),
@@ -1880,26 +1827,32 @@ async function supersedeFrozenDraftUnlocked(
 }
 
 /**
- * Import an external read-only review JSON (enforcing `prompt_sha256` match and
- * handling `FROZEN -> SUPERSEDED` archival + derivation) or revise a mutable/frozen
- * draft with a text revision instruction.
+ * Resume or revise a foreman draft (`/ve resume <draft_id> [instruction]`):
+ * - Rejects terminal statuses (`SUPERSEDED` / `CLOSED`) Fail-Closed.
+ * - Pre-validates non-empty `instruction` for external review JSON path safety,
+ *   missing single-token `.json` paths, and `ExternalReviewRecord` hash/schema
+ *   strictly before any archive, derivation, or disk write.
+ * - Archives and derives a new mutable draft when resuming a `FROZEN` draft.
+ * - Captures manual edits on mutable drafts, deduplicates/merges attachment hashes
+ *   across every mutable success branch, imports external reviews, or appends
+ *   `<!-- Revision note: ... -->` into a new immutable version.
  *
  * @param repoRoot - Absolute repository root path.
  * @param draftId - Target draft identifier.
- * @param target - External review JSON path or revision instruction text.
- * @param options - Optional replacement content, attachment hashes, and clock.
- * @returns Revised or newly derived draft state, or an error result.
+ * @param options - Optional revision instruction, replacement content, attachment hashes, clock, and env.
+ * @returns Resumed, revised, or newly derived draft state, or a Fail-Closed error result.
  */
-export async function reviseDraft(
+export async function resumeDraft(
   repoRoot: string,
   draftId: string,
-  target?: string,
   options?: {
+    readonly instruction?: string
     readonly newContent?: string
     readonly attachmentHashes?: readonly string[]
     readonly now?: Date
+    readonly env?: NodeJS.ProcessEnv
   },
-): Promise<DraftReviseResult> {
+): Promise<DraftResumeResult> {
   const now = options?.now ?? new Date()
   const draftDir = getDraftDir(repoRoot, draftId)
   if (!existsSync(join(draftDir, 'state.json'))) {
@@ -1912,21 +1865,23 @@ export async function reviseDraft(
       return { ok: false, error: `Invalid draft state: ${loaded.errors.join('; ')}` }
     }
     const existing = loaded.value
-    const trimmedTarget = target?.trim() ?? ''
+    if (existing.status !== 'FROZEN' && !MUTABLE_DRAFT_STATUSES.has(existing.status)) {
+      return {
+        ok: false,
+        error: `Draft ${draftId} is in terminal status ${existing.status} and cannot be resumed.`,
+      }
+    }
 
-    if (trimmedTarget.length === 0) {
+    const trimmedInstruction = options?.instruction?.trim() ?? ''
+
+    if (trimmedInstruction.length === 0) {
       if (existing.status === 'FROZEN') {
         return supersedeFrozenDraftUnlocked(repoRoot, draftDir, existing, {
           now,
           ...(options?.attachmentHashes === undefined ? {} : { attachmentHashes: options.attachmentHashes }),
           ...(options?.newContent === undefined ? {} : { newContent: options.newContent }),
+          ...(options?.env === undefined ? {} : { env: options.env }),
         })
-      }
-      if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
-        return {
-          ok: false,
-          error: `Draft ${draftId} is ${existing.status}; only mutable drafts accept direct revisions.`,
-        }
       }
       const synced = await syncManualEditUnlocked(draftDir, now)
       if (!synced.ok) {
@@ -1934,6 +1889,7 @@ export async function reviseDraft(
       }
       const baseState = synced.state
       const incomingHashes = options?.attachmentHashes ?? []
+      const mergedHashes = Array.from(new Set([...baseState.attachment_hashes, ...incomingHashes]))
       if (options?.newContent !== undefined) {
         const written = await writeNextVersionUnlocked(draftDir, baseState.revision, options.newContent)
         if (!written.ok) {
@@ -1945,28 +1901,31 @@ export async function reviseDraft(
           revision: written.revision,
           current_version_file: written.file,
           current_version_sha256: written.sha256,
-          attachment_hashes: Array.from(new Set([...baseState.attachment_hashes, ...incomingHashes])),
+          attachment_hashes: mergedHashes,
           updated_at: now.toISOString(),
         }
         await writeDraftState(draftDir, nextState)
         return { ok: true, state: nextState, capturedManualEdit: synced.capturedManualEdit }
       }
+      if (incomingHashes.length === 0) {
+        return { ok: true, state: baseState, capturedManualEdit: synced.capturedManualEdit }
+      }
       const nextState: DraftState = {
         ...baseState,
-        attachment_hashes: Array.from(new Set([...baseState.attachment_hashes, ...incomingHashes])),
+        attachment_hashes: mergedHashes,
         updated_at: now.toISOString(),
       }
       await writeDraftState(draftDir, nextState)
       return { ok: true, state: nextState, capturedManualEdit: synced.capturedManualEdit }
     }
 
-    const resolvedReview = await resolveReviewJsonPath(repoRoot, draftDir, trimmedTarget)
+    const resolvedReview = await resolveReviewJsonPath(repoRoot, draftDir, trimmedInstruction)
     if (resolvedReview.kind === 'error') {
       return { ok: false, error: resolvedReview.error }
     }
 
     if (resolvedReview.kind === 'ok') {
-      const validated = await loadAndValidateExternalReview(resolvedReview.absPath, trimmedTarget, draftId, existing)
+      const validated = await loadAndValidateExternalReview(resolvedReview.absPath, trimmedInstruction, draftId, existing)
       if (!validated.ok) {
         return validated
       }
@@ -1977,15 +1936,9 @@ export async function reviseDraft(
           now,
           ...(options?.attachmentHashes === undefined ? {} : { attachmentHashes: options.attachmentHashes }),
           ...(options?.newContent === undefined ? {} : { newContent: options.newContent }),
+          ...(options?.env === undefined ? {} : { env: options.env }),
           review,
         })
-      }
-
-      if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
-        return {
-          ok: false,
-          error: `Draft ${draftId} is in immutable terminal status ${existing.status}.`,
-        }
       }
 
       const synced = await syncManualEditUnlocked(draftDir, now)
@@ -1996,6 +1949,7 @@ export async function reviseDraft(
       let nextState: DraftState = {
         ...synced.state,
         status: review.verdict === 'READY' ? 'READY_TO_FREEZE' : 'EXTERNAL_REVIEW',
+        attachment_hashes: Array.from(new Set([...synced.state.attachment_hashes, ...(options?.attachmentHashes ?? [])])),
         updated_at: now.toISOString(),
       }
 
@@ -2018,11 +1972,16 @@ export async function reviseDraft(
         { mode: 0o600 },
       )
       await writeDraftState(draftDir, nextState)
-      return { ok: true, state: nextState, importedReviewId: review.review_id }
+      return {
+        ok: true,
+        state: nextState,
+        capturedManualEdit: synced.capturedManualEdit,
+        importedReviewId: review.review_id,
+      }
     }
 
-    if (!/\s/u.test(trimmedTarget) && trimmedTarget.endsWith('.json')) {
-      return { ok: false, error: `Review JSON file not found: ${trimmedTarget}` }
+    if (!/\s/u.test(trimmedInstruction) && trimmedInstruction.endsWith('.json')) {
+      return { ok: false, error: `Review JSON file not found: ${trimmedInstruction}` }
     }
 
     if (existing.status === 'FROZEN') {
@@ -2030,15 +1989,9 @@ export async function reviseDraft(
         now,
         ...(options?.attachmentHashes === undefined ? {} : { attachmentHashes: options.attachmentHashes }),
         ...(options?.newContent === undefined ? {} : { newContent: options.newContent }),
-        revisionInstruction: trimmedTarget,
+        ...(options?.env === undefined ? {} : { env: options.env }),
+        revisionInstruction: trimmedInstruction,
       })
-    }
-
-    if (!MUTABLE_DRAFT_STATUSES.has(existing.status)) {
-      return {
-        ok: false,
-        error: `Draft ${draftId} is ${existing.status}; only mutable drafts accept direct revisions.`,
-      }
     }
 
     const synced = await syncManualEditUnlocked(draftDir, now)
@@ -2047,7 +2000,7 @@ export async function reviseDraft(
     }
     const baseState = synced.state
     const prevContent = await readFile(join(draftDir, baseState.current_version_file), 'utf8')
-    const nextContent = options?.newContent ?? `${prevContent.trimEnd()}\n\n<!-- Revision note: ${trimmedTarget} -->\n`
+    const nextContent = options?.newContent ?? `${prevContent.trimEnd()}\n\n<!-- Revision note: ${trimmedInstruction} -->\n`
     const written = await writeNextVersionUnlocked(draftDir, baseState.revision, nextContent)
     if (!written.ok) {
       return written
@@ -2063,7 +2016,7 @@ export async function reviseDraft(
       updated_at: now.toISOString(),
     }
     await writeDraftState(draftDir, nextState)
-    return { ok: true, state: nextState }
+    return { ok: true, state: nextState, capturedManualEdit: synced.capturedManualEdit }
   })
 }
 

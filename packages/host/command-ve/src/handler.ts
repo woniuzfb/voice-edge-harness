@@ -1,5 +1,5 @@
 /**
- * Command execution handler wiring all 10 `/ve` entry points, `cwd` resolution,
+ * Command execution handler wiring all 9 `/ve` entry points, `cwd` resolution,
  * attachment gating, Broker/Draft/Seed operations, and `agent.followup` submission.
  *
  * @module @deepseek-ai/dsh-command-ve/handler
@@ -28,7 +28,6 @@ import {
   generateAuditPrompt,
   getDraftDir,
   resumeDraft,
-  reviseDraft,
 } from './drafts.ts'
 import { sha256Hex } from './path-safety.ts'
 import { ensureSeeds } from './seeds.ts'
@@ -113,7 +112,7 @@ function hashAttachments(invocation: CommandInvocation): string[] {
 
 /**
  * Build a self-contained Foreman wake-up prompt injected via `agent.followup`
- * for `/ve task`, `/ve resume`, and `/ve revise` so fresh sessions immediately
+ * for `/ve task` and `/ve resume` so fresh sessions immediately
  * receive Foreman redlines, global/repo weight paths, draft paths, and pending
  * proposal reminders.
  *
@@ -139,9 +138,9 @@ export function buildForemanFollowupPrompt(params: {
   const draftLines = hasDraft
     ? [
       `  - Active draft directory: ${params.draftDir} (state.json, decisions.jsonl, ${params.versionFile})`,
-      `  - Immutable draft versions (STRICT): NEVER edit or overwrite any existing \`versions/vNNN.md\` in place (including \`${params.versionFile}\`); any draft refinement or revision MUST create the next immutable version \`versions/v(NNN+1).md\` (preserving the \`DRAFT_ONLY\` header) and update \`state.json\` accordingly (or advance via \`/ve revise ${params.draftId} [instruction]\`).`,
+      `  - Immutable draft versions (STRICT): NEVER edit or overwrite any existing \`versions/vNNN.md\` in place (including \`${params.versionFile}\`); any draft refinement or revision MUST create the next immutable version \`versions/v(NNN+1).md\` (preserving the \`DRAFT_ONLY\` header) and update \`state.json\` accordingly (or advance via \`/ve resume ${params.draftId} [instruction]\`).`,
       `  - Per-round gate self-check (MANDATORY): after generating or revising \`versions/vNNN.md\` and updating \`state.json\`, BEFORE reporting back to the user, you MUST call the read-only tool \`ve_check_draft\` (single source of truth shared with \`/ve freeze\`, passing \`draft_id: "${params.draftId}"\`) to validate all 7 freeze gates + Draft Execution Guard. Calling read-only \`ve_check_draft\` does NOT violate Hard Redline #2 (\`NEVER run tests or reproduction commands\`). If any fixable gate violation is reported, immediately write the next immutable \`versions/v(NNN+1).md\`, sync \`state.json\`, and re-run \`ve_check_draft\` until cleared before replying (record only genuine user-decision items in \`open_blockers\`).`,
-      `  - Revision inputs (natural language or any local review file): when the user's \`/ve revise\` instruction contains natural-language feedback, references any local review file in any format (e.g. \`.md\`, \`.txt\`, \`.json\`), or mentions external review findings, proactively read those referenced files and any existing review records under \`${params.draftDir}/reviews/\` to address every confirmed issue in the next immutable version.`,
+      `  - Revision inputs (natural language or any local review file): when the user's \`/ve resume\` instruction contains natural-language feedback, references any local review file in any format (e.g. \`.md\`, \`.txt\`, \`.json\`), or mentions external review findings, proactively read those referenced files and any existing review records under \`${params.draftDir}/reviews/\` to address every confirmed issue in the next immutable version.`,
       [
         '  - Executable verification commands in DoD (language-agnostic): after reading repo `AGENTS.md`,',
         'build scripts, and hook configs read-only, write concrete executable test, typecheck, and',
@@ -149,7 +148,7 @@ export function buildForemanFollowupPrompt(params: {
         '(since `git commit` is forbidden, never rely on commit hooks as a fallback).',
       ].join(' '),
       `- ${proposalLine}`,
-      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve check ${params.draftId}\`, \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve revise ${params.draftId} [instruction]\`, or \`/ve freeze ${params.draftId}\`.`,
+      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve check ${params.draftId}\`, \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve resume ${params.draftId} [instruction]\`, or \`/ve freeze ${params.draftId}\`.`,
     ]
     : [
       '  - Active draft: none yet (standby intake mode; do NOT create an empty draft prematurely).',
@@ -200,7 +199,7 @@ export function buildForemanFollowupPrompt(params: {
 }
 
 /**
- * Execute one `/ve` slash command invocation across all 10 entry points.
+ * Execute one `/ve` slash command invocation across all 9 entry points.
  *
  * @param ctx - Active Cordis context.
  * @param invocation - Command invocation payload from `@deepseek-ai/dsh-commands`.
@@ -216,6 +215,9 @@ export async function executeVeCommand(
   if (!parsed.ok) {
     return { kind: 'error', text: parsed.error }
   }
+
+  const globalVeDir = getGlobalVeDir(env)
+  await ensureSeeds(globalVeDir)
 
   const cwd = resolveInvocationCwd(ctx, invocation)
   const { command } = parsed
@@ -234,8 +236,6 @@ export async function executeVeCommand(
     }
     case 'task': {
       const repoRoot = await resolveRepoRoot(cwd, env)
-      const globalVeDir = getGlobalVeDir(env)
-      await ensureSeeds(globalVeDir)
       await reconcileDecisionJournal(env)
       await registerWorkspace(repoRoot, env)
       if (command.requirement === undefined) {
@@ -294,60 +294,24 @@ export async function executeVeCommand(
     }
     case 'resume': {
       const repoRoot = await resolveRepoRoot(cwd, env)
-      const globalVeDir = getGlobalVeDir(env)
       const resumed = await resumeDraft(repoRoot, command.draftId, {
+        ...(command.instruction === undefined ? {} : { instruction: command.instruction }),
         attachmentHashes: hashAttachments(invocation),
+        env,
       })
       if (!resumed.ok) {
         return { kind: 'error', text: resumed.error }
       }
-      const noteText = command.note === undefined ? '' : ` Note: ${command.note}`
       const editText = resumed.capturedManualEdit ? ' (manual edit captured into new version)' : ''
-      const status = await getVeStatus(repoRoot, env)
-      const artifactCheck = await checkRepoArtifacts(repoRoot)
-      invocation.agent.followup(createUserMessage({
-        content: [
-          ...invocation.attachments,
-          {
-            type: 'text',
-            text: buildForemanFollowupPrompt({
-              headline: `Resumed foreman draft ${resumed.state.draft_id} at ${resumed.state.current_version_file}${editText}.${noteText}`,
-              repoRoot,
-              globalVeDir,
-              draftId: resumed.state.draft_id,
-              draftDir: getDraftDir(repoRoot, resumed.state.draft_id),
-              versionFile: resumed.state.current_version_file,
-              pendingProposalCount: status.pendingProposalCount,
-              repoArtifactIssues: artifactCheck.issues,
-            }),
-          },
-        ],
-        source: { kind: 'user' },
-      }))
-      return {
-        kind: 'success',
-        text: `Resumed draft ${resumed.state.draft_id} (${resumed.state.current_version_file})${editText}.`,
-      }
-    }
-    case 'revise': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
-      const globalVeDir = getGlobalVeDir(env)
-      const revised = await reviseDraft(repoRoot, command.draftId, command.target, {
-        attachmentHashes: hashAttachments(invocation),
-      })
-      if (!revised.ok) {
-        return { kind: 'error', text: revised.error }
-      }
-      const editText = revised.capturedManualEdit ? ' (manual edit captured into new version)' : ''
-      const summary = revised.supersededFrom !== undefined
-        ? `Superseded ${revised.supersededFrom} -> new draft ${revised.state.draft_id} (archived ${revised.archivedExportPath}).`
-        : command.target === undefined
-          ? `Ready to revise draft ${revised.state.draft_id} (${revised.state.current_version_file})${editText}.`
-          : `Revised draft ${revised.state.draft_id} -> ${revised.state.current_version_file}.`
-      const followupHeadline = revised.importedReviewId !== undefined
-        ? `${summary} Imported review: ${revised.importedReviewId}.`
-        : command.target !== undefined
-          ? `${summary} Revision instruction: ${command.target}`
+      const summary = resumed.supersededFrom !== undefined
+        ? `Superseded ${resumed.supersededFrom} -> new draft ${resumed.state.draft_id} (archived ${resumed.archivedExportPath}).`
+        : command.instruction === undefined
+          ? `Resumed draft ${resumed.state.draft_id} (${resumed.state.current_version_file})${editText}.`
+          : `Resumed draft ${resumed.state.draft_id} -> ${resumed.state.current_version_file}${editText}.`
+      const followupHeadline = resumed.importedReviewId !== undefined
+        ? `${summary} Imported review: ${resumed.importedReviewId}.`
+        : command.instruction !== undefined
+          ? `${summary} Revision instruction: ${command.instruction}`
           : invocation.attachments.length > 0
             ? `${summary} No text revision instruction was provided, but attachment(s) are included; inspect the attachment(s) first and ask concise clarifying questions only if needed before revising the draft.`
             : `${summary} No revision instruction was provided yet; proactively ask the user concisely what they want to revise or supplement, and wait for their reply before modifying the draft.`
@@ -362,9 +326,9 @@ export async function executeVeCommand(
               headline: followupHeadline,
               repoRoot,
               globalVeDir,
-              draftId: revised.state.draft_id,
-              draftDir: getDraftDir(repoRoot, revised.state.draft_id),
-              versionFile: revised.state.current_version_file,
+              draftId: resumed.state.draft_id,
+              draftDir: getDraftDir(repoRoot, resumed.state.draft_id),
+              versionFile: resumed.state.current_version_file,
               pendingProposalCount: status.pendingProposalCount,
               repoArtifactIssues: artifactCheck.issues,
             }),
@@ -414,7 +378,6 @@ export async function executeVeCommand(
     }
     case 'review': {
       const repoRoot = await resolveRepoRoot(cwd, env)
-      await ensureSeeds(getGlobalVeDir(env))
       await reconcileDecisionJournal(env)
       const summary = await reviewProposals(repoRoot, {
         includeDeferred: command.includeDeferred,

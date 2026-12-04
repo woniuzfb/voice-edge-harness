@@ -59,25 +59,28 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
     })
   })
 
-  it('parses resume and revise with and without attachments and validates missing args', () => {
+  it('parses resume with optional instruction/attachments and rejects removed revise subcommand', () => {
     expect(parseVeCommand('resume d-1', true)).toEqual({
       ok: true,
       command: { kind: 'resume', draftId: 'd-1' },
     })
     expect(parseVeCommand('resume d-1 continue with tests', true)).toEqual({
       ok: true,
-      command: { kind: 'resume', draftId: 'd-1', note: 'continue with tests' },
+      command: { kind: 'resume', draftId: 'd-1', instruction: 'continue with tests' },
+    })
+    expect(parseVeCommand('resume d-1 reviews/rev-1.json', true)).toEqual({
+      ok: true,
+      command: { kind: 'resume', draftId: 'd-1', instruction: 'reviews/rev-1.json' },
     })
     expect(parseVeCommand('resume').ok).toBe(false)
 
-    expect(parseVeCommand('revise d-1 reviews/rev-1.json', true)).toEqual({
-      ok: true,
-      command: { kind: 'revise', draftId: 'd-1', target: 'reviews/rev-1.json' },
-    })
-    expect(parseVeCommand('revise d-1', true)).toEqual({
-      ok: true,
-      command: { kind: 'revise', draftId: 'd-1' },
-    })
+    const removedRevise = parseVeCommand('revise d-1 fix it')
+    expect(removedRevise.ok).toBe(false)
+    if (!removedRevise.ok) {
+      expect(removedRevise.error).toContain('Unknown /ve subcommand "revise".')
+      expect(removedRevise.error).toContain(VE_USAGE)
+      expect(removedRevise.error).not.toContain('/ve revise')
+    }
     expect(parseVeCommand('revise').ok).toBe(false)
   })
 
@@ -164,7 +167,7 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
     expect(parseVeCommand('unknown-cmd').ok).toBe(false)
   })
 
-  it('validates draft_id safety across resume, revise, audit, check, and freeze', () => {
+  it('validates draft_id safety across resume, audit, check, and freeze', () => {
     expect(isSafeDraftId('2026-11-28_1200_auth_fix')).toBe(true)
     expect(isSafeDraftId('draft_v1.2')).toBe(true)
     expect(isSafeDraftId('')).toBe(false)
@@ -180,7 +183,7 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
     for (const badId of badIds) {
       for (const cmd of [
         `resume ${badId}`,
-        `revise ${badId} update note`,
+        `resume ${badId} update note`,
         `audit ${badId}`,
         `audit ${badId} --loop --max-rounds 2`,
         `check ${badId}`,
@@ -202,14 +205,14 @@ describe('unambiguous prefix shorthand resolution', () => {
     expect(resolveUniquePrefix('check', ['check', 'check_all'])).toEqual({ kind: 'match', value: 'check' })
     expect(resolveUniquePrefix('CHECK', ['check', 'check_all'])).toEqual({ kind: 'match', value: 'check' })
     expect(resolveUniquePrefix('DE', ['decide', 'status'])).toEqual({ kind: 'match', value: 'decide' })
-    expect(resolveUniquePrefix('re', ['resume', 'revise', 'review'])).toEqual({
+    expect(resolveUniquePrefix('re', ['resume', 'review'])).toEqual({
       kind: 'ambiguous',
-      matches: ['resume', 'revise', 'review'],
+      matches: ['resume', 'review'],
     })
     expect(resolveUniquePrefix('xyz', ['task', 'status'])).toEqual({ kind: 'none' })
   })
 
-  it('BUG_REPRO: resolves unambiguous level-1 subcommand prefixes case-insensitively', () => {
+  it('BUG_REPRO (Oracle 1): resolves unambiguous level-1 subcommand prefixes case-insensitively including rev/revi -> review and res -> resume', () => {
     expect(parseVeCommand('d PROP-01 merged_global')).toEqual({
       ok: true,
       command: { kind: 'decide', propId: 'PROP-01', decision: 'merged_global' },
@@ -242,29 +245,43 @@ describe('unambiguous prefix shorthand resolution', () => {
     expect(parseVeCommand('f d-1')).toEqual({ ok: true, command: { kind: 'freeze', draftId: 'd-1' } })
     expect(parseVeCommand('s')).toEqual({ ok: true, command: { kind: 'status' } })
     expect(parseVeCommand('res d-1')).toEqual({ ok: true, command: { kind: 'resume', draftId: 'd-1' } })
-    expect(parseVeCommand('revis d-1 note')).toEqual({
+    expect(parseVeCommand('res d-1 note')).toEqual({
       ok: true,
-      command: { kind: 'revise', draftId: 'd-1', target: 'note' },
+      command: { kind: 'resume', draftId: 'd-1', instruction: 'note' },
+    })
+    expect(parseVeCommand('rev')).toEqual({
+      ok: true,
+      command: { kind: 'review', includeDeferred: false },
+    })
+    expect(parseVeCommand('revi')).toEqual({
+      ok: true,
+      command: { kind: 'review', includeDeferred: false },
     })
     expect(parseVeCommand('revie')).toEqual({
       ok: true,
       command: { kind: 'review', includeDeferred: false },
     })
-    expect(parseVeCommand('revie --include-deferred')).toEqual({
+    expect(parseVeCommand('rev --include-deferred')).toEqual({
       ok: true,
       command: { kind: 'review', includeDeferred: true },
     })
   })
 
-  it('BUG_REPRO: fails closed on ambiguous level-1 subcommand prefixes and lists all conflicting candidates', () => {
+  it('BUG_REPRO (Oracle 1): fails closed on ambiguous level-1 subcommand prefixes (r/re -> resume, review) and rejects removed revise', () => {
     for (const [input, expected] of [
-      ['r', 'Ambiguous /ve subcommand "r": matches resume, revise, review.'],
-      ['re', 'Ambiguous /ve subcommand "re": matches resume, revise, review.'],
-      ['RE', 'Ambiguous /ve subcommand "RE": matches resume, revise, review.'],
-      ['rev d-1', 'Ambiguous /ve subcommand "rev": matches revise, review.'],
-      ['revi d-1', 'Ambiguous /ve subcommand "revi": matches revise, review.'],
+      ['r', 'Ambiguous /ve subcommand "r": matches resume, review.'],
+      ['re', 'Ambiguous /ve subcommand "re": matches resume, review.'],
+      ['RE', 'Ambiguous /ve subcommand "RE": matches resume, review.'],
     ] as const) {
       expect(parseVeCommand(input)).toEqual({ ok: false, error: expected })
+    }
+
+    const reviseErr = parseVeCommand('revise d-1 fix it')
+    expect(reviseErr.ok).toBe(false)
+    if (!reviseErr.ok) {
+      expect(reviseErr.error).toContain('Unknown /ve subcommand "revise".')
+      expect(reviseErr.error).toContain(VE_USAGE)
+      expect(reviseErr.error).not.toContain('/ve revise')
     }
   })
 
@@ -320,7 +337,7 @@ describe('unambiguous prefix shorthand resolution', () => {
     })
   })
 
-  it('BUG_REPRO: enforces attachment gate using canonical subcommand names and rejects ambiguous/unknown commands with attachments', () => {
+  it('BUG_REPRO (Oracle 2): enforces attachment gate using canonical subcommand names (only /ve task and /ve resume) and rejects ambiguous/unknown commands with attachments', () => {
     expect(parseVeCommand('t review auth middleware', true)).toEqual({
       ok: true,
       command: { kind: 'task', requirement: 'review auth middleware' },
@@ -329,9 +346,14 @@ describe('unambiguous prefix shorthand resolution', () => {
       ok: true,
       command: { kind: 'resume', draftId: 'd-1' },
     })
-    expect(parseVeCommand('revis d-1 note', true)).toEqual({
+    expect(parseVeCommand('res d-1 note', true)).toEqual({
       ok: true,
-      command: { kind: 'revise', draftId: 'd-1', target: 'note' },
+      command: { kind: 'resume', draftId: 'd-1', instruction: 'note' },
+    })
+
+    expect(parseVeCommand('', true)).toEqual({
+      ok: false,
+      error: 'Attachments are only allowed for /ve task and /ve resume.',
     })
 
     for (const [input, canonical] of [
@@ -340,33 +362,43 @@ describe('unambiguous prefix shorthand resolution', () => {
       ['f d-1', 'freeze'],
       ['c d-1', 'check'],
       ['a d-1', 'audit'],
+      ['rev', 'review'],
       ['revie', 'review'],
     ] as const) {
-      expect(parseVeCommand(input, true)).toEqual({
+      const res = parseVeCommand(input, true)
+      expect(res).toEqual({
         ok: false,
-        error: `Attachments are not allowed for /ve ${canonical}. Only /ve task, /ve resume, and /ve revise accept attachments.`,
+        error: `Attachments are not allowed for /ve ${canonical}. Only /ve task and /ve resume accept attachments.`,
       })
+      if (!res.ok) {
+        expect(res.error).not.toContain('/ve revise')
+      }
     }
 
     expect(parseVeCommand('r d-1', true)).toEqual({
       ok: false,
-      error: 'Ambiguous /ve subcommand "r": matches resume, revise, review.',
+      error: 'Ambiguous /ve subcommand "r": matches resume, review.',
     })
-    expect(parseVeCommand('rev d-1', true)).toEqual({
+    expect(parseVeCommand('re d-1', true)).toEqual({
       ok: false,
-      error: 'Ambiguous /ve subcommand "rev": matches revise, review.',
+      error: 'Ambiguous /ve subcommand "re": matches resume, review.',
     })
     const unknownWithAtt = parseVeCommand('unknown-cmd', true)
     expect(unknownWithAtt.ok).toBe(false)
     if (!unknownWithAtt.ok) {
       expect(unknownWithAtt.error).toContain('Unknown /ve subcommand "unknown-cmd".')
     }
+    const reviseWithAtt = parseVeCommand('revise d-1 note', true)
+    expect(reviseWithAtt.ok).toBe(false)
+    if (!reviseWithAtt.ok) {
+      expect(reviseWithAtt.error).toContain('Unknown /ve subcommand "revise".')
+    }
   })
 
   it('PRESERVATION: rejects unsafe draft_id and keeps exact --flag matching under shorthand subcommands', () => {
     for (const cmd of [
       'res ../escape',
-      'revis ../escape note',
+      'res ../escape note',
       'a ../escape',
       'c ../escape',
       'f ../escape',
@@ -392,17 +424,17 @@ describe('unambiguous prefix shorthand resolution', () => {
   })
 })
 
-describe('/ve audit & /ve revise user CLI boundary (R1/R2: zero review_json_path / --import & optional instruction)', () => {
-  it('BUG_REPRO: VE_USAGE exposes /ve revise <draft_id> [instruction], keeps /ve resume intact, and omits review_json_path/--import', () => {
-    expect(VE_USAGE).toContain('/ve resume <draft_id> [note]')
-    expect(VE_USAGE).toContain('/ve revise <draft_id> [instruction]')
+describe('/ve audit & /ve resume user CLI boundary (Oracle 1/2: zero /ve revise, review_json_path, or --import)', () => {
+  it('BUG_REPRO: VE_USAGE exposes /ve resume <draft_id> [instruction], omits /ve revise, and omits review_json_path/--import', () => {
+    expect(VE_USAGE).toContain('/ve resume <draft_id> [instruction]')
     expect(VE_USAGE).toContain('/ve audit <draft_id> [--loop [--max-rounds N]]')
+    expect(VE_USAGE).not.toContain('/ve revise')
     expect(VE_USAGE).not.toContain('review_json_path')
     expect(VE_USAGE).not.toContain('instruction_or_review_path')
     expect(VE_USAGE).not.toContain('--import')
   })
 
-  it('BUG_REPRO & PRESERVATION: rejects --import and positional .json tokens on /ve audit while accepting empty, natural language, or arbitrary local review file paths on /ve revise', () => {
+  it('BUG_REPRO & PRESERVATION: rejects --import and positional .json tokens on /ve audit while accepting empty, natural language, or arbitrary local review file paths on /ve resume', () => {
     for (const badAudit of [
       'audit d-1 --import reviews/rev-1.json',
       'audit d-1 reviews/rev-1.json',
@@ -419,21 +451,21 @@ describe('/ve audit & /ve revise user CLI boundary (R1/R2: zero review_json_path
       }
     }
 
-    expect(parseVeCommand('revise d-1')).toEqual({
+    expect(parseVeCommand('resume d-1')).toEqual({
       ok: true,
-      command: { kind: 'revise', draftId: 'd-1' },
+      command: { kind: 'resume', draftId: 'd-1' },
     })
-    expect(parseVeCommand('revis d-1')).toEqual({
+    expect(parseVeCommand('res d-1')).toEqual({
       ok: true,
-      command: { kind: 'revise', draftId: 'd-1' },
+      command: { kind: 'resume', draftId: 'd-1' },
     })
-    expect(parseVeCommand('revise d-1 notes/review.md', true)).toEqual({
+    expect(parseVeCommand('resume d-1 notes/review.md', true)).toEqual({
       ok: true,
-      command: { kind: 'revise', draftId: 'd-1', target: 'notes/review.md' },
+      command: { kind: 'resume', draftId: 'd-1', instruction: 'notes/review.md' },
     })
-    expect(parseVeCommand('revise d-1 请按 notes/review.md 中的意见补充回滚边界')).toEqual({
+    expect(parseVeCommand('resume d-1 请按 notes/review.md 中的意见补充回滚边界')).toEqual({
       ok: true,
-      command: { kind: 'revise', draftId: 'd-1', target: '请按 notes/review.md 中的意见补充回滚边界' },
+      command: { kind: 'resume', draftId: 'd-1', instruction: '请按 notes/review.md 中的意见补充回滚边界' },
     })
   })
 })

@@ -1,7 +1,8 @@
 // Keyless assembled-browser coverage for the /ve command over the shipped Web
 // bundles and the real host wire. The command plane settles without a model
-// turn: `/ve status` is strictly read-only, leaves the isolated VEH_HOME
-// untouched on disk, and renders its status report as a persistent command row.
+// turn: `/ve status` syncs unmodified global `$VEH_HOME/ve` seeds at entry,
+// leaves repo `.memory/` and `workspaces.json` untouched on disk, and renders
+// its status report as a persistent command row.
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -158,8 +159,10 @@ describe('web e2e: /ve command status', () => {
     await input.fill('/ve status')
     await input.press('Enter')
     await page.getByText(/VE Status \(read-only\)/).waitFor({ timeout: 10_000 })
-    await page.getByText(/Seed Version: uninitialized/).waitFor({ timeout: 10_000 })
-    expect(existsSync(vehHomeDir)).toBe(false)
+    await page.getByText(/Seed Version: 2\.10\.0/).waitFor({ timeout: 10_000 })
+    expect(existsSync(join(vehHomeDir, 've', 'meta.json'))).toBe(true)
+    expect(existsSync(join(vehHomeDir, 've', 'workspaces.json'))).toBe(false)
+    expect(existsSync(join(scaffold.workspaceCwd, '.memory'))).toBe(false)
     await expect.poll(() => input.textContent(), { timeout: 10_000 }).toBe('')
     await expect.poll(() => page.getByRole('button', { name: 'Add files or run commands' }).isEnabled(), { timeout: 10_000 }).toBe(true)
 

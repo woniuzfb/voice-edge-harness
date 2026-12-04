@@ -8,7 +8,6 @@
 export type VeSubcommandName =
   | 'task'
   | 'resume'
-  | 'revise'
   | 'audit'
   | 'check'
   | 'freeze'
@@ -19,12 +18,11 @@ export type VeSubcommandName =
 /** Allowed proposal decision kinds for `/ve decide`. */
 export type VeDecisionKind = 'merged_global' | 'local_only' | 'rejected' | 'deferred'
 
-/** Parsed representation of any `/ve` invocation (bare + 9 named subcommands). */
+/** Parsed representation of any `/ve` invocation (bare + 8 named subcommands). */
 export type ParsedVeCommand =
   | { readonly kind: 'bare' }
   | { readonly kind: 'task'; readonly requirement?: string }
-  | { readonly kind: 'resume'; readonly draftId: string; readonly note?: string }
-  | { readonly kind: 'revise'; readonly draftId: string; readonly target?: string }
+  | { readonly kind: 'resume'; readonly draftId: string; readonly instruction?: string }
   | {
     readonly kind: 'audit'
     readonly draftId: string
@@ -629,15 +627,15 @@ export type DraftAuditResult =
     readonly error: string
   }
 
-/** Result of revising a draft or importing an external review (`/ve revise`). */
-export type DraftReviseResult =
+/** Result of resuming or revising a draft, or importing an external review (`/ve resume`). */
+export type DraftResumeResult =
   | {
     readonly ok: true
     readonly state: DraftState
+    readonly capturedManualEdit: boolean
     readonly supersededFrom?: string
     readonly archivedExportPath?: string
     readonly importedReviewId?: string
-    readonly capturedManualEdit?: boolean
   }
   | {
     readonly ok: false

@@ -11,8 +11,7 @@ export const VE_USAGE = [
   'Usage:',
   '  /ve',
   '  /ve task [requirement]',
-  '  /ve resume <draft_id> [note]',
-  '  /ve revise <draft_id> [instruction]',
+  '  /ve resume <draft_id> [instruction]',
   '  /ve audit <draft_id> [--loop [--max-rounds N]]',
   '  /ve check <draft_id>',
   '  /ve freeze <draft_id>',
@@ -33,7 +32,6 @@ export type PrefixResolution<T extends string> =
 const VE_SUBCOMMANDS: readonly VeSubcommandName[] = [
   'task',
   'resume',
-  'revise',
   'audit',
   'check',
   'freeze',
@@ -49,7 +47,7 @@ const VE_DECISION_KINDS: readonly VeDecisionKind[] = [
   'deferred',
 ]
 
-const ATTACHMENT_ALLOWED_COMMANDS: ReadonlySet<VeSubcommandName> = new Set(['task', 'resume', 'revise'])
+const ATTACHMENT_ALLOWED_COMMANDS: ReadonlySet<VeSubcommandName> = new Set(['task', 'resume'])
 const SAFE_DRAFT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u
 
 /**
@@ -273,8 +271,8 @@ function parseDecideArgs(rest: string): VeCliParseResult {
 /**
  * Parse a `/ve` slash command input string and enforce attachment gating.
  *
- * Only `task`, `resume`, and `revise` permit attachments. Bare `/ve`, `audit`,
- * `check`, `freeze`, `review`, `decide`, and `status` immediately reject attachments.
+ * Only `task` and `resume` permit attachments. Bare `/ve`, `audit`, `check`,
+ * `freeze`, `review`, `decide`, and `status` immediately reject attachments.
  * Reserved subcommand words inside `/ve task ...` (such as `/ve task review auth middleware`)
  * always route to `task`.
  *
@@ -288,7 +286,7 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
     if (hasAttachments) {
       return {
         ok: false,
-        error: 'Attachments are only allowed for /ve task, /ve resume, and /ve revise.',
+        error: 'Attachments are only allowed for /ve task and /ve resume.',
       }
     }
     return { ok: true, command: { kind: 'bare' } }
@@ -309,7 +307,7 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
   if (hasAttachments && !ATTACHMENT_ALLOWED_COMMANDS.has(subcommand)) {
     return {
       ok: false,
-      error: `Attachments are not allowed for /ve ${subcommand}. Only /ve task, /ve resume, and /ve revise accept attachments.`,
+      error: `Attachments are not allowed for /ve ${subcommand}. Only /ve task and /ve resume accept attachments.`,
     }
   }
 
@@ -327,7 +325,7 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
       if (rest.length === 0) {
         return { ok: false, error: 'Missing <draft_id> for /ve resume.' }
       }
-      const [draftId, note] = splitFirstToken(rest)
+      const [draftId, instruction] = splitFirstToken(rest)
       if (!isSafeDraftId(draftId)) {
         return { ok: false, error: `Invalid draft_id: ${draftId}` }
       }
@@ -336,24 +334,7 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
         command: {
           kind: 'resume',
           draftId,
-          ...(note.length === 0 ? {} : { note }),
-        },
-      }
-    }
-    case 'revise': {
-      if (rest.length === 0) {
-        return { ok: false, error: 'Missing <draft_id> for /ve revise.' }
-      }
-      const [draftId, target] = splitFirstToken(rest)
-      if (!isSafeDraftId(draftId)) {
-        return { ok: false, error: `Invalid draft_id: ${draftId}` }
-      }
-      return {
-        ok: true,
-        command: {
-          kind: 'revise',
-          draftId,
-          ...(target.length === 0 ? {} : { target }),
+          ...(instruction.length === 0 ? {} : { instruction }),
         },
       }
     }

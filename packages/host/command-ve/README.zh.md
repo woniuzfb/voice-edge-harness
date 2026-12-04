@@ -36,30 +36,29 @@ kind: "package-reference"
 
 ### 命令参考
 
-全部 10 个入口均按会话工作目录（依次为 `workingDirectory` 服务、`session.header.cwd`、`process.cwd()`）解析目标仓库根目录，并在 `getVehHome()` 下定位全局 VE 权重（`$VEH_HOME/ve` 或 `~/.veh/ve`）。
+全部 9 个入口均按会话工作目录（依次为 `workingDirectory` 服务、`session.header.cwd`、`process.cwd()`）解析目标仓库根目录，在 `getVehHome()` 下定位全局 VE 权重（`$VEH_HOME/ve` 或 `~/.veh/ve`），并在分发任意有效命令前先通过 `ensureSeeds` 同步未修改的全局种子文件（非法命令与被附件门控拦截的调用会立即返回且零写盘）。
 
 | 输入 | 结果 |
 |---|---|
-| `/ve` | 返回只读状态快照以及用法说明 |
-| `/ve status` | 返回只读状态快照（VEH 主目录、仓库根目录、种子版本、活动草稿、待处理日志项与提案计数） |
-| `/ve task [requirement]` | 确保全局种子就绪、对账决策日志、注册工作区、可选在 `.memory/foreman/drafts/<draft_id>/` 下创建新草稿、只读巡检本仓 VE 产物，并向 Agent 提交 Foreman 唤醒追问消息 |
-| `/ve resume <draft_id> [note]` | 恢复已有草稿，将人工编辑捕获为新的不可变版本，只读巡检本仓 VE 产物，并提交 Foreman 唤醒追问消息 |
-| `/ve revise <draft_id> [instruction]` | 基于可选的补充说明、任意格式本地评审文件（不要求格式）或附件将可变草稿推进到新的不可变版本（或直接取代已 `FROZEN` 定稿并派生新草稿，无需先运行 `/ve audit`；未提供 `instruction` 时唤醒包工头提问等待用户补充），只读巡检本仓 VE 产物，并必然提交 Foreman 唤醒追问消息 |
-| `/ve audit <draft_id> [--loop [--max-rounds N]]` | 仅用于可变草稿（拒绝已 `FROZEN` 定稿并指引改用 `/ve revise <draft_id> [instruction]`）：生成单轮或多轮外部审计提示词（`--max-rounds` 默认为 `5`） |
-| `/ve check <draft_id>` | 对全部 7 项冻结检查与草稿执行守卫运行只读、无锁预检 |
+| `/ve` | 入口先同步未修改的全局种子，再返回状态快照以及用法说明（不写 `.memory/`、不注册工作区、不建草稿锁、不触发模型调用） |
+| `/ve status` | 入口先同步未修改的全局种子，再返回状态快照（VEH 主目录、仓库根目录、种子版本、活动草稿、待处理日志项与提案计数），不写 `.memory/`、不注册工作区、不建草稿锁、不触发模型调用 |
+| `/ve task [requirement]` | 对账决策日志、注册工作区、可选在 `.memory/foreman/drafts/<draft_id>/` 下创建新草稿、只读巡检本仓 VE 产物，并向 Agent 提交 Foreman 唤醒追问消息 |
+| `/ve resume <draft_id> [instruction]` | 恢复可变草稿，将人工编辑捕获为新的不可变版本，并基于可选的补充说明、任意格式本地评审文件（不要求格式）或附件推进草稿（对已 `FROZEN` 定稿则直接归档旧导出文件并派生新可变草稿，无需先运行 `/ve audit`；未提供 `instruction` 时唤醒包工头提问等待用户补充），只读巡检本仓 VE 产物，并必然提交 Foreman 唤醒追问消息 |
+| `/ve audit <draft_id> [--loop [--max-rounds N]]` | 仅用于可变草稿（拒绝已 `FROZEN` 定稿并指引改用 `/ve resume <draft_id> [instruction]`）：生成单轮或多轮外部审计提示词（`--max-rounds` 默认为 `5`） |
+| `/ve check <draft_id>` | 入口先同步未修改的全局种子，再对全部 7 项冻结检查与草稿执行守卫运行无锁预检，不写 `.memory/`、不注册工作区、不触发模型调用（底层 `checkDraftGates` 函数与 `ve_check_draft` 工具仍保持严格无锁零写盘） |
 | `/ve freeze <draft_id>` | 校验全部冻结检查并将冻结后的提示词导出至 `.memory/prompt/` |
 | `/ve review [--include-deferred]` | 扫描已注册仓库并汇总待审阅（及可选的已暂缓）回传提案；向用户输出时屏蔽非用户改动造成的校验告警，同时在磁盘无损保留文件并在 `reviewProposals().warnings` 中保留 Host Broker 诊断信息 |
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | 记录持久化提案裁决；`deferred` 必须提供 `--next-review-at <ISO>` |
 
 **无冲突前缀短表达规则：**
-- 一级子命令与 `/ve decide` 决策枚举值均支持大小写不敏感的唯一无冲突前缀短表达（例如 `/ve d`、`/ve de` 解析为 `/ve decide`，`m`、`me`、`merge` 解析为 `merged_global`）。
-- 当输入前缀匹配多个候选时（例如 `r`、`re`、`rev`、`revi`），命令会立即拒绝执行并列出冲突候选项。
+- 一级子命令与 `/ve decide` 决策枚举值均支持大小写不敏感的唯一无冲突前缀短表达（例如 `/ve d`、`/ve de` 解析为 `/ve decide`，`/ve rev` 唯一解析为 `/ve review`，`/ve res` 唯一解析为 `/ve resume`，`m`、`me`、`merge` 解析为 `merged_global`）。
+- 当输入前缀匹配多个候选时（例如匹配 `resume` 与 `review` 的 `r`、`re`），命令会立即拒绝执行并列出冲突候选项。
 - 所有 `--` 长选项标志（`--loop`、`--max-rounds`、`--include-deferred`、`--next-review-at`）以及动态参数（`draft_id`、`prop_id` 等）保持精确匹配。
 - 附件门禁基于解析后的规范子命令生效，歧义短表达或受限子命令的短表达携带附件时一律拒绝。
 
 ### 附件校验
 
-`/ve` 声明了 `input.attachments = true`，`parseVeCommand` 仅允许 `/ve task`、`/ve resume` 和 `/ve revise` 携带附件。单独的 `/ve` 以及 `audit`、`check`、`freeze`、`review`、`decide`、`status` 会在任何状态变更前立即拒绝附件。
+`/ve` 声明了 `input.attachments = true`，`parseVeCommand` 仅允许 `/ve task` 与 `/ve resume` 携带附件。单独的 `/ve` 以及 `audit`、`check`、`freeze`、`review`、`decide`、`status` 会在同步种子或任何状态变更前立即拒绝附件。
 
 ### 可选的 `ve_check_draft` 与 `ve_check_artifacts` 工具
 
@@ -106,15 +105,15 @@ kind: "package-reference"
 <a id="model-experience"></a>
 ## 模型体验
 
-### 来自 `/ve task`、`/ve resume` 与 `/ve revise` 的 Foreman 唤醒追问
+### 来自 `/ve task` 与 `/ve resume` 的 Foreman 唤醒追问
 
 #### 模型可见内容
 
-当用户运行 `/ve task`、`/ve resume` 或 `/ve revise` 时，处理器会先只读运行 `checkRepoArtifacts(repoRoot)`，再调用 `invocation.agent.followup` 提交一条用户消息，其中包含已接纳的附件以及由 `buildForemanFollowupPrompt` 构造的文本。该文本说明仓库根目录、全局与仓库级 VE 权重路径、7 条 Foreman 红线、包工头提问约束（不得向用户问废话、不得提问任何显而易见的选择给用户）、存在草稿时的活动草稿目录与版本文件，以及待审阅提案计数。若本仓存在遗漏的 VE 产物校验异常，仅会在内部 `agent.followup` 中追加摘要（最多 5 条并附截断提示要求调用 `ve_check_artifacts`）——绝不暴露在用户可见的 `CommandResult.text` 中——并授权 Foreman 在严守 7 条红线的前提下就地修复本仓遗漏 VE 产物。只读与管理子命令（`/ve`、`status`、`audit`、`check`、`freeze`、`review`、`decide`）直接向 UI 返回命令输出，不提交模型消息，且 `/ve review` 对用户隐藏非用户改动造成的校验告警。
+当用户运行 `/ve task` 或 `/ve resume` 时，处理器会先只读运行 `checkRepoArtifacts(repoRoot)`，再调用 `invocation.agent.followup` 提交一条用户消息，其中包含已接纳的附件以及由 `buildForemanFollowupPrompt` 构造的文本。该文本说明仓库根目录、全局与仓库级 VE 权重路径、7 条 Foreman 红线、包工头提问约束（不得向用户问废话、不得提问任何显而易见的选择给用户）、存在草稿时的活动草稿目录与版本文件，以及待审阅提案计数。若本仓存在遗漏的 VE 产物校验异常，仅会在内部 `agent.followup` 中追加摘要（最多 5 条并附截断提示要求调用 `ve_check_artifacts`）——绝不暴露在用户可见的 `CommandResult.text` 中——并授权 Foreman 在严守 7 条红线的前提下就地修复本仓遗漏 VE 产物。仓库只读与管理子命令（`/ve`、`status`、`audit`、`check`、`freeze`、`review`、`decide`）直接向 UI 返回命令输出，不提交模型消息，且 `/ve review` 对用户隐藏非用户改动造成的校验告警。
 
 #### Token 影响
 
-每次 `/ve task`、`/ve resume` 或 `/ve revise` 调用都会向会话历史追加一条用户消息，包含唤醒提示词文本（存在本仓遗漏产物异常时附带上限 5 条的内部摘要）及任何附加的图片或文件块。其余 `/ve` 子命令与被拒绝的调用不增加任何模型 token。
+每次 `/ve task` 或 `/ve resume` 调用都会向会话历史追加一条用户消息，包含唤醒提示词文本（存在本仓遗漏产物异常时附带上限 5 条的内部摘要）及任何附加的图片或文件块。其余 `/ve` 子命令与被拒绝的调用不增加任何模型 token。
 
 #### KV Cache 影响
 

@@ -23,7 +23,7 @@ import {
 } from '../src/broker.ts'
 import { createDraft } from '../src/drafts.ts'
 import { sha256Hex } from '../src/path-safety.ts'
-import { CONSTITUTION_FILE, ensureSeeds } from '../src/seeds.ts'
+import { CONSTITUTION_FILE, ensureSeeds, SEED_VERSION } from '../src/seeds.ts'
 import type { ProposalRecord, RunManifest } from '../src/types.ts'
 
 const execFileAsync = promisify(execFile)
@@ -182,7 +182,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     const beforeVeh = await snapshotTree(vehHome)
     const beforeRepo = await snapshotTree(repo)
     const snap = await getVeStatus(repo, env)
-    expect(snap.seedVersion).toBe('2.9.0')
+    expect(snap.seedVersion).toBe(SEED_VERSION)
     expect(snap.activeDrafts.length).toBe(1)
     expect(snap.pendingProposalCount).toBe(1)
     expect(await snapshotTree(vehHome)).toEqual(beforeVeh)

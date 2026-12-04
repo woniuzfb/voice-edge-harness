@@ -21,7 +21,6 @@ import {
   readDraftState,
   resolveEffectivePromptHash,
   resumeDraft,
-  reviseDraft,
   slugifyTask,
   splitFrozenBodyAndSummary,
   stripDraftHeaderLines,
@@ -156,7 +155,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(content).toContain('max_rounds: `3`')
       expect(content).toContain('PROMPT_HASH_MISMATCH')
       expect(content).toContain('concurrent cross-examination')
-      expect(content).toContain('confirmed real `P2`')
+      expect(content).toContain('Fresh-Pair 0 P0/P1/P2')
       expect(content).toContain('REJECTED / DEFERRED')
       expect(content).toContain('ve_check_draft')
       expect(content).toContain(`draft_id: "${draft.draft_id}"`)
@@ -177,7 +176,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(content).toContain('open_blockers')
     }
 
-    // Freeze draft, then both single-round and --loop audit are rejected with /ve revise guidance
+    // Freeze draft, then both single-round and --loop audit are rejected with /ve resume guidance
     const frozen = await freezeDraft(repo, draft.draft_id, { env })
     expect(frozen.ok).toBe(true)
 
@@ -185,21 +184,25 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     expect(frozenSingle.ok).toBe(false)
     if (!frozenSingle.ok) {
       expect(frozenSingle.error).toContain('FROZEN')
-      expect(frozenSingle.error).toContain(`/ve revise ${draft.draft_id} [instruction]`)
+      expect(frozenSingle.error).toContain(`/ve resume ${draft.draft_id} [instruction]`)
       expect(frozenSingle.error).not.toContain('review_json_path')
+      expect(frozenSingle.error).not.toContain('/ve revise')
     }
 
     const frozenLoop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 3 })
     expect(frozenLoop.ok).toBe(false)
     if (!frozenLoop.ok) {
       expect(frozenLoop.error).toContain('FROZEN')
-      expect(frozenLoop.error).toContain(`/ve revise ${draft.draft_id} [instruction]`)
+      expect(frozenLoop.error).toContain(`/ve resume ${draft.draft_id} [instruction]`)
       expect(frozenLoop.error).not.toContain('review_json_path')
+      expect(frozenLoop.error).not.toContain('/ve revise')
     }
 
-    // Terminal draft cannot be resumed or frozen again
-    expect((await resumeDraft(repo, draft.draft_id)).ok).toBe(false)
+    // Frozen draft cannot be frozen again; resuming it supersedes it, and terminal SUPERSEDED cannot be resumed
     expect((await freezeDraft(repo, draft.draft_id, { env })).ok).toBe(false)
+    const supersededOnResume = await resumeDraft(repo, draft.draft_id, { env })
+    expect(supersededOnResume.ok).toBe(true)
+    expect((await resumeDraft(repo, draft.draft_id, { env })).ok).toBe(false)
 
     // Missing draft fails audit and freeze
     expect((await generateAuditPrompt(repo, 'no-such-draft')).ok).toBe(false)
@@ -359,13 +362,14 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     })
 
     // Direct text revision on mutable draft
-    const textRev = await reviseDraft(repo, draft.draft_id, 'add edge case details')
+    const textRev = await resumeDraft(repo, draft.draft_id, { instruction: 'add edge case details' })
     expect(textRev.ok).toBe(true)
     if (textRev.ok) {
       expect(textRev.state.revision).toBe(2)
+      expect(textRev.capturedManualEdit).toBe(false)
     }
 
-    // Import valid READY review on mutable draft with newContent
+    // Import valid READY review on mutable draft with newContent and attachmentHashes
     const draftDir = getDraftDir(repo, draft.draft_id)
     const currentAfterRev = (await readDraftState(repo, draft.draft_id))!
     const readyReviewPath = join(draftDir, 'reviews', 'rev-ready.json')
@@ -380,16 +384,21 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       findings: [],
     }
     await writeFile(readyReviewPath, JSON.stringify(readyReview, null, 2))
-    const importedMutable = await reviseDraft(repo, draft.draft_id, readyReviewPath, {
+    const reviewAttHash = sha256Hex('mutable-review-attachment')
+    const importedMutable = await resumeDraft(repo, draft.draft_id, {
+      instruction: readyReviewPath,
       newContent: CLEAN_PROMPT,
+      attachmentHashes: [reviewAttHash, reviewAttHash],
     })
     expect(importedMutable.ok).toBe(true)
     if (importedMutable.ok) {
       expect(importedMutable.state.status).toBe('READY_TO_FREEZE')
       expect(importedMutable.importedReviewId).toBe('rev-ready')
+      expect(importedMutable.capturedManualEdit).toBe(false)
+      expect(importedMutable.state.attachment_hashes).toEqual([reviewAttHash])
     }
 
-    // Import FIX_BEFORE_FREEZE review without newContent sets EXTERNAL_REVIEW
+    // Import FIX_BEFORE_FREEZE review without newContent sets EXTERNAL_REVIEW and deduplicates attachments
     const afterReady = (await readDraftState(repo, draft.draft_id))!
     const fixReviewRel = 'reviews/rev-fix.json'
     const fixReview: ExternalReviewRecord = {
@@ -403,10 +412,16 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       findings: [],
     }
     await writeFile(join(draftDir, fixReviewRel), JSON.stringify(fixReview, null, 2))
-    const importedFix = await reviseDraft(repo, draft.draft_id, fixReviewRel)
+    const fixAttHash = sha256Hex('mutable-fix-review-attachment')
+    const importedFix = await resumeDraft(repo, draft.draft_id, {
+      instruction: fixReviewRel,
+      attachmentHashes: [reviewAttHash, fixAttHash],
+    })
     expect(importedFix.ok).toBe(true)
     if (importedFix.ok) {
       expect(importedFix.state.status).toBe('EXTERNAL_REVIEW')
+      expect(importedFix.capturedManualEdit).toBe(false)
+      expect(importedFix.state.attachment_hashes).toEqual([reviewAttHash, fixAttHash])
     }
 
     // Freeze the draft
@@ -427,7 +442,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       verdict: 'SUPERSEDE_AND_REVISE',
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
-    const mismatchRes = await reviseDraft(repo, draft.draft_id, badHashReviewPath)
+    const mismatchRes = await resumeDraft(repo, draft.draft_id, { instruction: badHashReviewPath, env })
     expect(mismatchRes.ok).toBe(false)
     if (!mismatchRes.ok) {
       expect(mismatchRes.error).toContain('PROMPT_HASH_MISMATCH')
@@ -446,11 +461,14 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
 
-    const superseded = await reviseDraft(repo, draft.draft_id, supersedePath, {
+    const superseded = await resumeDraft(repo, draft.draft_id, {
+      instruction: supersedePath,
       now: new Date('2026-11-28T13:05:00Z'),
+      env,
     })
     expect(superseded.ok).toBe(true)
     if (superseded.ok) {
+      expect(superseded.capturedManualEdit).toBe(false)
       expect(superseded.supersededFrom).toBe(draft.draft_id)
       expect(superseded.archivedExportPath).toBe(`.memory/prompt/archive/${draft.draft_id}_superseded_${shortSha}.md`)
       expect(existsSync(join(repo, superseded.archivedExportPath!))).toBe(true)
@@ -463,7 +481,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(oldAfter.superseded_by).toBe(superseded.state.draft_id)
     }
 
-    // Importing a review against SUPERSEDED draft fails with immutable terminal status error
+    // Importing a review against SUPERSEDED draft fails with terminal status error
     const supersededTerminalReviewPath = join(draftDir, 'reviews', 'rev-superseded-terminal.json')
     await writeFile(supersededTerminalReviewPath, JSON.stringify({
       review_id: 'rev-superseded-terminal',
@@ -475,15 +493,15 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       verdict: 'READY',
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
-    const terminalRev = await reviseDraft(repo, draft.draft_id, supersededTerminalReviewPath)
+    const terminalRev = await resumeDraft(repo, draft.draft_id, { instruction: supersededTerminalReviewPath })
     expect(terminalRev.ok).toBe(false)
     if (!terminalRev.ok) {
-      expect(terminalRev.error).toContain('immutable terminal status SUPERSEDED')
+      expect(terminalRev.error).toContain('terminal status SUPERSEDED')
     }
-    // Missing draft fails revise
-    expect((await reviseDraft(repo, 'missing-draft', 'note')).ok).toBe(false)
-    // Missing .json path falls through to text revision error on SUPERSEDED
-    expect((await reviseDraft(repo, draft.draft_id, 'missing.json')).ok).toBe(false)
+    // Missing draft fails resume
+    expect((await resumeDraft(repo, 'missing-draft', { instruction: 'note' })).ok).toBe(false)
+    // Missing .json path fails on SUPERSEDED
+    expect((await resumeDraft(repo, draft.draft_id, { instruction: 'missing.json' })).ok).toBe(false)
   })
 
   it('enforces getDraftDir safety, live computeBasisHashes drift detection, Gate 7 ack runtime guard, and null-export supersede', async () => {
@@ -574,7 +592,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       verdict: 'SUPERSEDE_AND_REVISE',
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
-    const supNull = await reviseDraft(repo, draft.draft_id, revPath)
+    const supNull = await resumeDraft(repo, draft.draft_id, { instruction: revPath, env })
     expect(supNull.ok).toBe(true)
     if (supNull.ok) {
       const expectedArchivePath = `.memory/prompt/archive/${draft.draft_id}_superseded_${draft.current_version_sha256.slice(0, 8)}.md`
@@ -772,7 +790,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
       verdict: 'SUPERSEDE_AND_REVISE',
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
-    expect((await reviseDraft(repo, draft.draft_id, badOldHashRev)).ok).toBe(false)
+    expect((await resumeDraft(repo, draft.draft_id, { instruction: badOldHashRev, env })).ok).toBe(false)
 
     // Supersede with frozen_export_sha256 -> derived child draft has no old FROZEN_PROOF
     const okSupRev = join(draftDir, 'reviews', 'rev-ok-sup.json')
@@ -786,8 +804,10 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
       verdict: 'SUPERSEDE_AND_REVISE',
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
-    const supRes = await reviseDraft(repo, draft.draft_id, okSupRev, {
+    const supRes = await resumeDraft(repo, draft.draft_id, {
+      instruction: okSupRev,
       now: new Date('2026-11-28T15:10:00Z'),
+      env,
     })
     expect(supRes.ok).toBe(true)
     if (!supRes.ok) return
@@ -847,7 +867,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
     expect(auditLegacy.ok).toBe(false)
     if (!auditLegacy.ok) {
       expect(auditLegacy.error).toContain('FROZEN')
-      expect(auditLegacy.error).toContain(`/ve revise ${draft.draft_id}`)
+      expect(auditLegacy.error).toContain(`/ve resume ${draft.draft_id}`)
     }
 
     const revPath = join(draftDir, 'reviews', 'rev-missing-export.json')
@@ -862,8 +882,10 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
 
-    const supMissing = await reviseDraft(repo, draft.draft_id, revPath, {
+    const supMissing = await resumeDraft(repo, draft.draft_id, {
+      instruction: revPath,
       now: new Date('2026-11-28T16:05:00Z'),
+      env,
     })
     expect(supMissing.ok).toBe(true)
     if (supMissing.ok) {
@@ -1070,13 +1092,13 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
 
     expect(await syncManualEdit(repo, draft.draft_id)).toBeNull()
 
-    const conflictTextRevise = await reviseDraft(repo, draft.draft_id, 'direct revise hits conflict')
+    const conflictTextRevise = await resumeDraft(repo, draft.draft_id, { instruction: 'direct revise hits conflict' })
     expect(conflictTextRevise.ok).toBe(false)
     if (!conflictTextRevise.ok) expect(conflictTextRevise.error).toContain('Version file conflict: versions/v004.md')
 
-    // Restore v003.md so syncManualEdit succeeds, then direct text revise & review+newContent hit v004 conflict
+    // Restore v003.md so syncManualEdit succeeds, then direct text resume & review+newContent hit v004 conflict
     await writeFile(join(draftDir, 'versions/v003.md'), editedV2, 'utf8')
-    const conflictDirectAfterRestore = await reviseDraft(repo, draft.draft_id, 'direct revise hits v004')
+    const conflictDirectAfterRestore = await resumeDraft(repo, draft.draft_id, { instruction: 'direct revise hits v004' })
     expect(conflictDirectAfterRestore.ok).toBe(false)
     if (!conflictDirectAfterRestore.ok) expect(conflictDirectAfterRestore.error).toContain('Version file conflict: versions/v004.md')
 
@@ -1091,7 +1113,10 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
       verdict: 'FIX_BEFORE_FREEZE',
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
-    const conflictReviewNewContent = await reviseDraft(repo, draft.draft_id, validRevPath, { newContent: CLEAN_PROMPT })
+    const conflictReviewNewContent = await resumeDraft(repo, draft.draft_id, {
+      instruction: validRevPath,
+      newContent: CLEAN_PROMPT,
+    })
     expect(conflictReviewNewContent.ok).toBe(false)
     if (!conflictReviewNewContent.ok) expect(conflictReviewNewContent.error).toContain('Version file conflict: versions/v004.md')
 
@@ -1108,7 +1133,7 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     expect(missingLoop.ok).toBe(false)
     if (!missingLoop.ok) expect(missingLoop.error).toContain('versions/v003.md')
 
-    const missingReviewSync = await reviseDraft(repo, draft.draft_id, validRevPath)
+    const missingReviewSync = await resumeDraft(repo, draft.draft_id, { instruction: validRevPath })
     expect(missingReviewSync.ok).toBe(false)
     if (!missingReviewSync.ok) expect(missingReviewSync.error).toContain('versions/v003.md')
 
@@ -1136,39 +1161,43 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     const frozenSync = await syncManualEdit(repo, draft.draft_id)
     expect(frozenSync?.capturedManualEdit).toBe(false)
 
-    // 2. Tamper v001.md on FROZEN draft -> resumeDraft rejects BEFORE writing v002.md or updating state.json
+    // 2. Tamper v001.md on terminal CLOSED draft -> resumeDraft rejects BEFORE writing v002.md or updating state.json
     const originalV1 = await readFile(join(draftDir, 'versions/v001.md'), 'utf8')
-    const stateBeforeResume = await readFile(join(draftDir, 'state.json'), 'utf8')
-    await writeFile(join(draftDir, 'versions/v001.md'), '# Tampered on FROZEN\n', 'utf8')
-    const frozenResume = await resumeDraft(repo, draft.draft_id)
-    expect(frozenResume.ok).toBe(false)
+    const stateBeforeClosed = await readFile(join(draftDir, 'state.json'), 'utf8')
+    const closedState: DraftState = { ...frozen.state, status: 'CLOSED' }
+    await writeFile(join(draftDir, 'state.json'), `${JSON.stringify(closedState, null, 2)}\n`, 'utf8')
+    const closedStateRaw = await readFile(join(draftDir, 'state.json'), 'utf8')
+    await writeFile(join(draftDir, 'versions/v001.md'), '# Tampered on CLOSED\n', 'utf8')
+    const closedResume = await resumeDraft(repo, draft.draft_id)
+    expect(closedResume.ok).toBe(false)
     expect(existsSync(join(draftDir, 'versions/v002.md'))).toBe(false)
-    expect(await readFile(join(draftDir, 'state.json'), 'utf8')).toBe(stateBeforeResume)
+    expect(await readFile(join(draftDir, 'state.json'), 'utf8')).toBe(closedStateRaw)
     await writeFile(join(draftDir, 'versions/v001.md'), originalV1, 'utf8')
+    await writeFile(join(draftDir, 'state.json'), stateBeforeClosed, 'utf8')
 
-    // 3. FROZEN rejects both single-round and --loop audit with /ve revise guidance (v2 and legacy)
+    // 3. FROZEN rejects both single-round and --loop audit with /ve resume guidance (v2 and legacy)
     const exportAbs = join(repo, frozen.exportPath)
     const frozenSingleReject = await generateAuditPrompt(repo, draft.draft_id)
     expect(frozenSingleReject.ok).toBe(false)
     if (!frozenSingleReject.ok) {
       expect(frozenSingleReject.error).toContain('FROZEN')
-      expect(frozenSingleReject.error).toContain(`/ve revise ${draft.draft_id}`)
+      expect(frozenSingleReject.error).toContain(`/ve resume ${draft.draft_id}`)
     }
     const frozenLoopReject = await generateAuditPrompt(repo, draft.draft_id, { loop: true })
     expect(frozenLoopReject.ok).toBe(false)
     if (!frozenLoopReject.ok) {
       expect(frozenLoopReject.error).toContain('FROZEN')
-      expect(frozenLoopReject.error).toContain(`/ve revise ${draft.draft_id}`)
+      expect(frozenLoopReject.error).toContain(`/ve resume ${draft.draft_id}`)
     }
 
-    // Remove export and v001 to verify reviseDraft FROZEN archive fallback rejects cleanly when both are missing
+    // Remove export and v001 to verify resumeDraft FROZEN archive fallback rejects cleanly when both are missing
     await rm(exportAbs)
     const legacyState: DraftState = { ...frozen.state }
     delete (legacyState as { frozen_export_sha256?: string | null }).frozen_export_sha256
     await writeFile(join(draftDir, 'state.json'), `${JSON.stringify(legacyState, null, 2)}\n`, 'utf8')
     await rm(join(draftDir, 'versions/v001.md'))
 
-    // reviseDraft FROZEN archive fallback rejects cleanly when both export and current_version_file are missing
+    // resumeDraft FROZEN archive fallback rejects cleanly when both export and current_version_file are missing
     const supMissingRevPath = join(draftDir, 'reviews', 'rev-sup-missing-v1.json')
     await writeFile(supMissingRevPath, JSON.stringify({
       review_id: 'rev-sup-missing-v1',
@@ -1180,7 +1209,7 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
       verdict: 'SUPERSEDE_AND_REVISE',
       findings: [],
     } satisfies ExternalReviewRecord, null, 2))
-    const supMissingRes = await reviseDraft(repo, draft.draft_id, supMissingRevPath)
+    const supMissingRes = await resumeDraft(repo, draft.draft_id, { instruction: supMissingRevPath, env })
     expect(supMissingRes.ok).toBe(false)
     if (!supMissingRes.ok) expect(supMissingRes.error).toContain('Draft version file missing')
 
@@ -1299,7 +1328,8 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(loadedDirectly[0]?.review_id).toBe(r1.review_id)
 
     // Revise to v002
-    const revised = await reviseDraft(repo, draft.draft_id, 'fix r1 findings', {
+    const revised = await resumeDraft(repo, draft.draft_id, {
+      instruction: 'fix r1 findings',
       newContent: `${CLEAN_PROMPT}\n<!-- fixed r1 -->\n`,
     })
     expect(revised.ok).toBe(true)
@@ -1396,7 +1426,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(evaluateFreezeGates(revised.state, normalizedV2, [histClosedOnly, r2FixOnly]).ok).toBe(true)
   })
 
-  it('Oracle-6 (BUG_REPRO): enforces malformed JSON/Schema fail-fast, NEEDS_RECONFIRM persistence, current-version conservative union, and reviseDraft schema guards', async () => {
+  it('Oracle-6 (BUG_REPRO): enforces malformed JSON/Schema fail-fast, NEEDS_RECONFIRM persistence, current-version conservative union, and resumeDraft schema guards', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'gate3 strict priority', {
@@ -1561,12 +1591,12 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       expect(joined).not.toContain('finding undefined')
     }
 
-    // 5. reviseDraft rejects malformed JSON, invalid schema, draft_id mismatch, and unsafe review_id
-    const revBadJson = await reviseDraft(repo, draft.draft_id, 'reviews/02-broken.json')
+    // 5. resumeDraft rejects malformed JSON, invalid schema, draft_id mismatch, and unsafe review_id
+    const revBadJson = await resumeDraft(repo, draft.draft_id, { instruction: 'reviews/02-broken.json' })
     expect(revBadJson.ok).toBe(false)
     if (!revBadJson.ok) expect(revBadJson.error).toContain('Invalid review JSON syntax')
 
-    const revBadSchema = await reviseDraft(repo, draft.draft_id, 'reviews/03-custom.json')
+    const revBadSchema = await resumeDraft(repo, draft.draft_id, { instruction: 'reviews/03-custom.json' })
     expect(revBadSchema.ok).toBe(false)
     if (!revBadSchema.ok) expect(revBadSchema.error).toContain('Invalid review schema')
 
@@ -1576,7 +1606,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       draft_id: 'other-draft-id',
       prompt_sha256: v1Hash,
     })))
-    const revWrongDraft = await reviseDraft(repo, draft.draft_id, wrongDraftPath)
+    const revWrongDraft = await resumeDraft(repo, draft.draft_id, { instruction: wrongDraftPath })
     expect(revWrongDraft.ok).toBe(false)
     if (!revWrongDraft.ok) expect(revWrongDraft.error).toContain('draft_id mismatch')
 
@@ -1586,7 +1616,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       draft_id: draft.draft_id,
       prompt_sha256: v1Hash,
     })))
-    const revUnsafeId = await reviseDraft(repo, draft.draft_id, unsafeReviewIdPath)
+    const revUnsafeId = await resumeDraft(repo, draft.draft_id, { instruction: unsafeReviewIdPath })
     expect(revUnsafeId.ok).toBe(false)
     if (!revUnsafeId.ok) expect(revUnsafeId.error).toContain('Invalid review_id')
 
@@ -1596,7 +1626,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(freezeNoReviewsDir.ok).toBe(true)
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle-1): Fail-Closes all 5 readDraftStateUnlocked callers and readDraftState/readDraftReviews on corrupted JSON/schema', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle-1): Fail-Closes all readDraftStateUnlocked callers and readDraftState/readDraftReviews on corrupted JSON/schema', async () => {
     const repo = await mkdtemp(join(tmpdir(), 've-draft-corrupt-state-'))
     tempDirs.push(repo)
     const env = await makeIsolatedEnv()
@@ -1610,7 +1640,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(await syncManualEdit(repo, draft.draft_id)).toBeNull()
     expect((await resumeDraft(repo, draft.draft_id)).ok).toBe(false)
     expect((await generateAuditPrompt(repo, draft.draft_id)).ok).toBe(false)
-    expect((await reviseDraft(repo, draft.draft_id, 'fix')).ok).toBe(false)
+    expect((await resumeDraft(repo, draft.draft_id, { instruction: 'fix' })).ok).toBe(false)
     expect((await freezeDraft(repo, draft.draft_id, { env })).ok).toBe(false)
 
     // Schema-invalid state.json (missing/bad fields)
@@ -1665,7 +1695,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(gateRes.failures.some(f => f.includes('Gate 7'))).toBe(true)
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle-3 & Oracle-4): wraps frozen export in dynamic copyable fence, stays bijective, supports standalone inner copy Preflight, and embeds zero-defect cross-exam exemption in --loop', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle-3 & Oracle-4): wraps frozen export in dynamic copyable fence, stays bijective, supports standalone inner copy Preflight, and enforces swapped-focus blind review without zero-defect exemption in --loop', async () => {
     const repo = await mkdtemp(join(tmpdir(), 've-oracle34-frozen-'))
     tempDirs.push(repo)
     const bodyWithFourTicks = [
@@ -1691,13 +1721,14 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       basisHashes: {},
     })
 
-    // Oracle-3: --loop audit prompt preserves "concurrent cross-examination" and adds zero-defect skip rule
+    // Oracle 7: --loop audit prompt preserves "concurrent cross-examination" and enforces swapped-focus blind review before 0 P0/P1/P2 pass
     const loopAudit = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 3 })
     expect(loopAudit.ok).toBe(true)
     if (loopAudit.ok) {
       const loopText = await readFile(join(repo, loopAudit.promptPath), 'utf8')
       expect(loopText).toContain('concurrent cross-examination')
-      expect(loopText).toContain('skip cross-examination and converge immediately')
+      expect(loopText).toContain('BOTH original-focus and swapped-focus blind reviews finish with 0 P0/P1/P2')
+      expect(loopText).not.toContain('skip cross-examination and converge immediately')
     }
 
     // Oracle-4: freezeDraft wraps in 5-backtick dynamic fence because body contains 4-backtick run
@@ -1765,7 +1796,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       verdict: 'SUPERSEDE_AND_REVISE',
       findings: [],
     }), 'utf8')
-    const derived = await reviseDraft(repo, draft.draft_id, supReview)
+    const derived = await resumeDraft(repo, draft.draft_id, { instruction: supReview })
     expect(derived.ok).toBe(true)
     if (derived.ok) {
       const derivedV1 = await readFile(join(getDraftDir(repo, derived.state.draft_id), 'versions/v001.md'), 'utf8')
@@ -2566,11 +2597,11 @@ describe('Gate 1 precision placeholder detection, diagnostic details & read-only
   })
 })
 
-describe('Oracle-1..6: audit/revise decoupling, archive collision safety, importAuditReview, path security & blind-review guardrails', () => {
-  it('BUG_REPRO (Oracle-3): allows direct text reviseDraft on FROZEN draft with atomic archive, stripped FROZEN_PROOF, revision note, and collision-safe archive naming', async () => {
+describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path security & blind-review/wait_agent guardrails', () => {
+  it('BUG_REPRO (Oracle 3): allows direct text resumeDraft on FROZEN draft with atomic archive, stripped FROZEN_PROOF, revision note, env forwarding, and collision-safe archive naming', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
-    const draft = await createDraft(repo, 'frozen direct text revise', {
+    const draft = await createDraft(repo, 'frozen direct text resume', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
@@ -2588,13 +2619,16 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
     await mkdir(join(repo, '.memory', 'prompt', 'archive'), { recursive: true })
     await writeFile(join(repo, firstArchiveRel), '# Prior archived history\n', 'utf8')
 
-    const revised = await reviseDraft(repo, draft.draft_id, 'add rollback boundary and update package.json', {
+    const revised = await resumeDraft(repo, draft.draft_id, {
+      instruction: 'add rollback boundary and update package.json',
       now: new Date('2026-12-04T01:05:00Z'),
+      env,
     })
     expect(revised.ok).toBe(true)
     if (!revised.ok) return
 
     const expectedSecondArchive = `.memory/prompt/archive/${draft.draft_id}_superseded_${shortSha}_2.md`
+    expect(revised.capturedManualEdit).toBe(false)
     expect(revised.supersededFrom).toBe(draft.draft_id)
     expect(revised.archivedExportPath).toBe(expectedSecondArchive)
     expect(revised.importedReviewId).toBeUndefined()
@@ -2615,7 +2649,7 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
     expect(derivedV1).toContain('<!-- Revision note: add rollback boundary and update package.json -->')
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle-4): accepts READY and FIX_BEFORE_FREEZE review JSON on FROZEN reviseDraft, rejects missing single-token .json paths Fail-Closed, and preserves PROMPT_HASH_MISMATCH guards', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle 3): accepts READY and FIX_BEFORE_FREEZE review JSON on FROZEN resumeDraft, rejects missing single-token .json paths Fail-Closed before archiving, and preserves PROMPT_HASH_MISMATCH guards', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
 
@@ -2631,12 +2665,16 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
       if (!frozen.ok) return
 
       // Missing single-token .json fails closed without superseding or creating archive
-      const missingRes = await reviseDraft(repo, draft.draft_id, 'reviews/does-not-exist.json')
+      const missingRes = await resumeDraft(repo, draft.draft_id, {
+        instruction: 'reviews/does-not-exist.json',
+        env,
+      })
       expect(missingRes.ok).toBe(false)
       if (!missingRes.ok) {
         expect(missingRes.error).toContain('Review JSON file not found')
       }
       expect((await readDraftState(repo, draft.draft_id))?.status).toBe('FROZEN')
+      expect(existsSync(join(repo, frozen.exportPath))).toBe(true)
 
       const draftDir = getDraftDir(repo, draft.draft_id)
       const revPath = join(draftDir, 'reviews', `rev-${verdict.toLowerCase()}.json`)
@@ -2651,9 +2689,10 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
         findings: [],
       } satisfies ExternalReviewRecord, null, 2), 'utf8')
 
-      const sup = await reviseDraft(repo, draft.draft_id, revPath)
+      const sup = await resumeDraft(repo, draft.draft_id, { instruction: revPath, env })
       expect(sup.ok).toBe(true)
       if (sup.ok) {
+        expect(sup.capturedManualEdit).toBe(false)
         expect(sup.supersededFrom).toBe(draft.draft_id)
         expect(sup.importedReviewId).toBe(`rev-${verdict.toLowerCase()}`)
         expect(existsSync(join(getDraftDir(repo, sup.state.draft_id), 'reviews', `rev-${verdict.toLowerCase()}.json`))).toBe(true)
@@ -2667,16 +2706,19 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
       templateSha256: TEMPLATE_HASH,
       env,
     })
-    const mutableMissing = await reviseDraft(repo, mutable.draft_id, 'nonexistent.json')
+    const mutableMissing = await resumeDraft(repo, mutable.draft_id, { instruction: 'nonexistent.json' })
     expect(mutableMissing.ok).toBe(false)
     if (!mutableMissing.ok) {
       expect(mutableMissing.error).toContain('Review JSON file not found')
     }
-    const naturalLang = await reviseDraft(repo, mutable.draft_id, 'please update package.json')
+    const naturalLang = await resumeDraft(repo, mutable.draft_id, { instruction: 'please update package.json' })
     expect(naturalLang.ok).toBe(true)
+    if (naturalLang.ok) {
+      expect(naturalLang.capturedManualEdit).toBe(false)
+    }
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle-4 path security): blocks escaping paths, NUL bytes, symlink leaf, symlink parent dir, and non-regular files while supporting canonical and lexical repo paths', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle 3 path security): blocks escaping paths, NUL bytes, symlink leaf, symlink parent dir, and non-regular files while supporting canonical and lexical repo paths', async () => {
     const outer = await makeRepo()
     const repo = join(outer, 'repo')
     await mkdir(repo, { recursive: true })
@@ -2700,19 +2742,19 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
       findings: [],
     }
 
-    // 1. Outside absolute path & relative escape rejected Fail-Closed in reviseDraft
+    // 1. Outside absolute path & relative escape rejected Fail-Closed in resumeDraft
     const outsideFile = join(outer, 'outside-review.json')
     await writeFile(outsideFile, JSON.stringify(validRecord), 'utf8')
-    const absEscape = await reviseDraft(repo, draft.draft_id, outsideFile)
+    const absEscape = await resumeDraft(repo, draft.draft_id, { instruction: outsideFile })
     expect(absEscape.ok).toBe(false)
     if (!absEscape.ok) expect(absEscape.error).toContain('escapes repository root')
 
-    const relEscape = await reviseDraft(repo, draft.draft_id, '../../../../../outside-review.json')
+    const relEscape = await resumeDraft(repo, draft.draft_id, { instruction: '../../../../../outside-review.json' })
     expect(relEscape.ok).toBe(false)
     if (!relEscape.ok) expect(relEscape.error).toContain('escapes repository root')
 
     // 2. NUL byte rejected Fail-Closed
-    const nulRes = await reviseDraft(repo, draft.draft_id, 'reviews/evil\0.json')
+    const nulRes = await resumeDraft(repo, draft.draft_id, { instruction: 'reviews/evil\0.json' })
     expect(nulRes.ok).toBe(false)
     if (!nulRes.ok) expect(nulRes.error).toContain('NUL byte')
 
@@ -2721,13 +2763,13 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
     await writeFile(realInsideFile, JSON.stringify(validRecord), 'utf8')
     const symlinkOutsideLeaf = join(draftDir, 'reviews', 'link-outside.json')
     await symlink(outsideFile, symlinkOutsideLeaf)
-    const symOutRes = await reviseDraft(repo, draft.draft_id, 'reviews/link-outside.json')
+    const symOutRes = await resumeDraft(repo, draft.draft_id, { instruction: 'reviews/link-outside.json' })
     expect(symOutRes.ok).toBe(false)
     if (!symOutRes.ok) expect(symOutRes.error).toContain('symlink')
 
     const symlinkInsideLeaf = join(draftDir, 'reviews', 'link-inside.json')
     await symlink(realInsideFile, symlinkInsideLeaf)
-    const symInRes = await reviseDraft(repo, draft.draft_id, 'reviews/link-inside.json')
+    const symInRes = await resumeDraft(repo, draft.draft_id, { instruction: 'reviews/link-inside.json' })
     expect(symInRes.ok).toBe(false)
     if (!symInRes.ok) expect(symInRes.error).toContain('symlink')
 
@@ -2736,25 +2778,25 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
     await mkdir(outsideSubdir, { recursive: true })
     await writeFile(join(outsideSubdir, 'nested.json'), JSON.stringify(validRecord), 'utf8')
     await symlink(outsideSubdir, join(draftDir, 'reviews', 'link-dir'))
-    const symDirRes = await reviseDraft(repo, draft.draft_id, 'reviews/link-dir/nested.json')
+    const symDirRes = await resumeDraft(repo, draft.draft_id, { instruction: 'reviews/link-dir/nested.json' })
     expect(symDirRes.ok).toBe(false)
     if (!symDirRes.ok) expect(symDirRes.error).toContain('symlink')
 
     // 5. Directory ending in .json rejected as non-regular file
     await mkdir(join(draftDir, 'reviews', 'not-a-file.json'), { recursive: true })
-    const dirRes = await reviseDraft(repo, draft.draft_id, 'reviews/not-a-file.json')
+    const dirRes = await resumeDraft(repo, draft.draft_id, { instruction: 'reviews/not-a-file.json' })
     expect(dirRes.ok).toBe(false)
     if (!dirRes.ok) expect(dirRes.error).toContain('regular file')
 
     // 6. PRESERVATION: canonicalized absolute path (macOS /var vs /private/var) succeeds against lexical repoRoot
     const canonicalLeaf = await realpath(realInsideFile)
-    const canonicalImport = await reviseDraft(repo, draft.draft_id, canonicalLeaf)
+    const canonicalImport = await resumeDraft(repo, draft.draft_id, { instruction: canonicalLeaf })
     expect(canonicalImport.ok).toBe(true)
-    const lexicalImport = await reviseDraft(repo, draft.draft_id, realInsideFile)
+    const lexicalImport = await resumeDraft(repo, draft.draft_id, { instruction: realInsideFile })
     expect(lexicalImport.ok).toBe(true)
   })
 
-  it('BUG_REPRO (Oracle-2, Oracle-5 & Oracle-6): single-round and --loop audit prompts enforce Re-review vs Fresh-Pair zero-prior-findings boundary and cross-blind-first cross-confirmation order', async () => {
+  it('BUG_REPRO (Oracle 6 & 7): single-round (Mode B) and --loop (Mode A) audit prompts enforce wait_agent discipline, mandatory swapped-focus blind review, cross-examination, original-2-reviewer re-review, and Fresh-Pair 0 P0/P1/P2 closure', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'blind review protocol check', {
@@ -2770,21 +2812,57 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
     expect(loop.ok).toBe(true)
     if (!single.ok || !loop.ok) return
 
-    for (const promptPath of [single.promptPath, loop.promptPath]) {
-      const text = await readFile(join(repo, promptPath), 'utf8')
-      expect(text).toContain('original reviewer')
-      expect(text).toContain('zero prior-findings context')
-      expect(text).toContain('严禁注入任何此前审查出的问题上下文')
-      expect(text).toContain('交叉盲审')
-      expect(text).toContain('落单问题')
-      expect(text).toContain('交叉确认')
-    }
+    const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
+    // Mode A positive sentinels
+    expect(loopText).toContain('wait_agent')
+    expect(loopText).toContain('MUST NEVER exit the current turn')
+    expect(loopText).toContain('严禁主动退出当前轮次或中断对话')
+    expect(loopText).toContain('无论首轮是否审出问题')
+    expect(loopText).toContain('交叉互换 Focus')
+    expect(loopText).toContain('交叉盲审')
+    expect(loopText).toContain('交叉盘问')
+    expect(loopText).toContain('交叉确认')
+    expect(loopText).toContain('original 2 reviewers')
+    expect(loopText).toContain('zero prior-findings context')
+    expect(loopText).toContain('严禁注入任何此前审查出的问题上下文')
+    expect(loopText).toContain('0 P0/P1/P2')
+    // Preserve Gate 3 machine gate description
+    expect(loopText).toContain('historical blocking P0/P1 ... is OPEN')
+    expect(loopText).toContain('Gate 3 with all P0/P1 closed and zero `NEEDS_RECONFIRM`')
+    // Mode A negative sentinels (no weakened closure or removed /ve revise)
+    expect(loopText).not.toContain('light re-check')
+    expect(loopText).not.toContain('skip cross-examination')
+    expect(loopText).not.toContain('singleton findings only')
+    expect(loopText).not.toContain('/ve revise')
+
+    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
+    const singleHeaderEnd = singleText.indexOf('\n# ')
+    const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
+    // Mode B positive sentinels
+    expect(singleGuardrails).toContain('wait_agent')
+    expect(singleGuardrails).toContain('MUST NEVER exit the current turn')
+    expect(singleGuardrails).toContain('严禁主动退出当前轮次或中断对话')
+    expect(singleGuardrails).toContain('无论首轮是否审出问题')
+    expect(singleGuardrails).toContain('交叉互换 Focus')
+    expect(singleGuardrails).toContain('交叉盲审')
+    expect(singleGuardrails).toContain('交叉盘问')
+    expect(singleGuardrails).toContain('交叉确认')
+    expect(singleGuardrails).toContain('STRICTLY READ-ONLY')
+    expect(singleGuardrails).toContain('原 2 位审员复审')
+    expect(singleGuardrails).toContain('0 P0/P1/P2')
+    expect(singleGuardrails).toContain('严禁注入任何此前审查出的问题上下文')
+    expect(singleGuardrails).toContain('/ve resume')
+    expect(singleGuardrails).toContain('/ve audit --loop')
+    // Mode B negative sentinels on guardrail section
+    expect(singleGuardrails).not.toContain('light re-check')
+    expect(singleGuardrails).not.toContain('only singleton findings')
+    expect(singleGuardrails).not.toContain('/ve revise')
   })
 
-  it('BUG_REPRO (R2): reviseDraft without instruction syncs manual edits & merges attachments without empty version bump on mutable drafts, supersedes cleanly without empty Revision note on FROZEN, and rejects terminal drafts', async () => {
+  it('BUG_REPRO (Oracle 3): resumeDraft without instruction syncs manual edits & merges attachments without empty version bump on mutable drafts, supersedes cleanly without empty Revision note on FROZEN, and rejects terminal drafts', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
-    const draft = await createDraft(repo, 'revise optional instruction', {
+    const draft = await createDraft(repo, 'resume optional instruction', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
@@ -2794,7 +2872,7 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
 
     // 1. Mutable draft without instruction and no manual edits -> no empty v002 created, attachment hashes merged
     const attHash1 = sha256Hex('att-1')
-    const noInstClean = await reviseDraft(repo, draft.draft_id, undefined, {
+    const noInstClean = await resumeDraft(repo, draft.draft_id, {
       attachmentHashes: [attHash1],
       now: new Date('2026-12-04T02:01:00Z'),
     })
@@ -2805,11 +2883,12 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
       expect(noInstClean.state.attachment_hashes).toContain(attHash1)
     }
 
-    // 2. Mutable draft with disk manual edit and whitespace-only target -> captures manual edit into v002
+    // 2. Mutable draft with disk manual edit and whitespace-only instruction -> captures manual edit into v002
     const draftDir = getDraftDir(repo, draft.draft_id)
     const manualBody = `${CLEAN_PROMPT}\n- Manual tweak\n`
     await writeFile(join(draftDir, 'versions/v001.md'), manualBody, 'utf8')
-    const noInstEdited = await reviseDraft(repo, draft.draft_id, '   ', {
+    const noInstEdited = await resumeDraft(repo, draft.draft_id, {
+      instruction: '   ',
       now: new Date('2026-12-04T02:02:00Z'),
     })
     expect(noInstEdited.ok).toBe(true)
@@ -2823,12 +2902,14 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
     expect(frozen.ok).toBe(true)
     if (!frozen.ok) return
     const attHash2 = sha256Hex('att-2')
-    const frozenNoInst = await reviseDraft(repo, draft.draft_id, undefined, {
+    const frozenNoInst = await resumeDraft(repo, draft.draft_id, {
       attachmentHashes: [attHash2],
       now: new Date('2026-12-04T02:05:00Z'),
+      env,
     })
     expect(frozenNoInst.ok).toBe(true)
     if (!frozenNoInst.ok) return
+    expect(frozenNoInst.capturedManualEdit).toBe(false)
     expect(frozenNoInst.supersededFrom).toBe(draft.draft_id)
     expect(frozenNoInst.state.parent_draft_id).toBe(draft.draft_id)
     expect(frozenNoInst.state.attachment_hashes).toContain(attHash1)
@@ -2839,7 +2920,7 @@ describe('Oracle-1..6: audit/revise decoupling, archive collision safety, import
     expect(derivedV1).not.toContain('<!-- Revision note:')
 
     // 4. SUPERSEDED terminal draft without instruction -> Fail-Closed rejected
-    const termNoInst = await reviseDraft(repo, draft.draft_id)
+    const termNoInst = await resumeDraft(repo, draft.draft_id)
     expect(termNoInst.ok).toBe(false)
     if (!termNoInst.ok) {
       expect(termNoInst.error).toContain('SUPERSEDED')

@@ -17,7 +17,7 @@
 - button "Bad response"
 - button "Branch into a new conversation"
 - text: {{clock}}
-- 'button "ve VE Status (read-only) VEH Home: <veh-home> Repo Root: <workspace>/workspace Seed Version: uninitialized Active drafts: none Pending journal entries: 0 Pending proposals: 0 Active deferred proposals: 0"'
+- 'button "/ve status VE Status (read-only) VEH Home: <veh-home> Repo Root: <workspace>/workspace Seed Version: 2.10.0 Active drafts: none Pending journal entries: 0 Pending proposals: 0 Active deferred proposals: 0"'
 - textbox "Message or run a task, / commands, @ files or sessions"
 - button "Add files or run commands"
 - 'button "Access mode, current: Workspace Write"': Workspace Write

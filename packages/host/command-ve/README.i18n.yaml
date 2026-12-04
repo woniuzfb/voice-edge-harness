@@ -18,11 +18,11 @@
   en: c45602f68dd27932
   zh: f65ca0b02aca2805
 /deepseek-ai-dsh-command-ve/use-this-package/command-reference:
-  en: d10c6bf0873ad696
-  zh: 831b03f857ee670b
+  en: afa31496a209c02b
+  zh: 6defc0361d10c2ff
 /deepseek-ai-dsh-command-ve/use-this-package/attachment-validation:
-  en: ec2d18f4729a3f47
-  zh: 95808c5e42f371bf
+  en: cc59ca460999ee0d
+  zh: 7ab714428c93e009
 /deepseek-ai-dsh-command-ve/use-this-package/optional-ve-check-draft-and-ve-check-artifacts-tools:
   en: 5a785970d409ccfd
   zh: 177479b7d6fec668
@@ -38,16 +38,16 @@
 /deepseek-ai-dsh-command-ve/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
-/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise:
-  en: 94086d4a1946af84
-  zh: 3da065a2d82cc50e
-/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/what-the-model-sees:
-  en: e1574f32ee02a63d
-  zh: 42387d360a3c3a2a
-/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/token-effect:
-  en: ecc46a9d6c4048cb
-  zh: 672fd395eac4554e
-/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-ve-resume-and-ve-revise/kv-cache-effect:
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume:
+  en: f178cd48257a8030
+  zh: 3546d84c03d2bd9b
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/what-the-model-sees:
+  en: de41fb03eef391be
+  zh: 307f9995c1a03535
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/token-effect:
+  en: b48a9b0b99e9d0a6
+  zh: 303803279da0b192
+/deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/kv-cache-effect:
   en: 463326297c06b83b
   zh: 2e869187f95b68d6
 /deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools:
