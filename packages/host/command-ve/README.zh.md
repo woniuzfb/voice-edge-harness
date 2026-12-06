@@ -109,7 +109,7 @@ kind: "package-reference"
 
 #### 模型可见内容
 
-当用户运行 `/ve task` 或 `/ve resume` 时，处理器会先只读运行 `checkRepoArtifacts(repoRoot)`，再调用 `invocation.agent.followup` 提交一条用户消息，其中包含已接纳的附件以及由 `buildForemanFollowupPrompt` 构造的文本。该文本说明仓库根目录、全局与仓库级 VE 权重路径、7 条 Foreman 红线、包工头提问约束（不得向用户问废话、不得提问任何显而易见的选择给用户）、存在草稿时的活动草稿目录与版本文件，以及待审阅提案计数。若本仓存在遗漏的 VE 产物校验异常，仅会在内部 `agent.followup` 中追加摘要（最多 5 条并附截断提示要求调用 `ve_check_artifacts`）——绝不暴露在用户可见的 `CommandResult.text` 中——并授权 Foreman 在严守 7 条红线的前提下就地修复本仓遗漏 VE 产物。仓库只读与管理子命令（`/ve`、`status`、`audit`、`check`、`freeze`、`review`、`decide`）直接向 UI 返回命令输出，不提交模型消息，且 `/ve review` 对用户隐藏非用户改动造成的校验告警。
+当用户运行 `/ve task` 或 `/ve resume` 时，处理器会先只读运行 `checkRepoArtifacts(repoRoot)`，再调用 `invocation.agent.followup` 提交一条用户消息，其中包含已接纳的附件以及由 `buildForemanFollowupPrompt` 构造的文本。该文本说明仓库根目录、全局与仓库级 VE 权重路径、7 条 Foreman 红线与三层写权限分层（永久绝对红线、跨多轮持久生效的无用户明确授权禁改任何仓库文件约束——即使用户未重复提醒亦持续生效、以及 VE 协议已授权的本仓治理范围含 `.memory/ve/03-lessons.md` / `ARCHIVE.md` 自治与由包工头专属提交 `.memory/ve/pending_global_backprop.jsonl` 提案并逐条给出 `merged_global` / `local_only` 建议）、包工头提问约束（不得向用户问废话、不得提问任何显而易见的选择给用户）、存在草稿时的活动草稿目录与版本文件，以及待审阅提案计数。内置种子同时确立双作用域 lessons 隔离（本仓取消上限、要求完整上下文与文档链接并由包工头完全自治，全局 `$VEH_HOME/ve/` 由 Host Broker 独占）、仅白名单放开 Audit / 实施 Team Lead 追加本仓 `.memory/ve/03-lessons.md` 并禁止直写 `pending_global_backprop.jsonl`、补齐 Audit 与实施 Team Lead 完结后返工流程，以及强化 Fresh-Pair 零修正历史泄漏盲审与小改动一轮审完 Fail-Closed 判定准则。若本仓存在遗漏的 VE 产物校验异常，仅会在内部 `agent.followup` 中追加摘要（最多 5 条并附截断提示要求调用 `ve_check_artifacts`）——绝不暴露在用户可见的 `CommandResult.text` 中——并授权 Foreman 在严守 7 条红线的前提下就地修复本仓遗漏 VE 产物。仓库只读与管理子命令（`/ve`、`status`、`audit`、`check`、`freeze`、`review`、`decide`）直接向 UI 返回命令输出，不提交模型消息，且 `/ve review` 对用户隐藏非用户改动造成的校验告警。
 
 #### Token 影响
 

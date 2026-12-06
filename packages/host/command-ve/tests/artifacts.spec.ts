@@ -526,3 +526,149 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     }
   })
 })
+
+describe('BUG_REPRO (R2): Proposal queue ownership calibrated to foreman', () => {
+  it('BUG_REPRO (R2): attributes all 4 checkProposalQueue error branches to owner foreman and formats [foreman/...] prefix', async () => {
+    const root = await makeTempDir('ve-art-r2-prop-owner-')
+    const outside = join(root, 'outside')
+    await mkdir(outside, { recursive: true })
+    await writeFile(join(outside, 'secret.jsonl'), '{}\n', 'utf8')
+
+    // Branch 1: path_safety_violation (symlinked pending_global_backprop.jsonl)
+    const repoSym = join(root, 'repo-sym')
+    await mkdir(join(repoSym, '.memory', 've'), { recursive: true })
+    await symlink(join(outside, 'secret.jsonl'), join(repoSym, '.memory', 've', 'pending_global_backprop.jsonl'))
+
+    const symResult = await checkRepoArtifacts(repoSym)
+    const symIssue = symResult.issues.find(i => i.kind === 'proposal_queue' && i.code === 'path_safety_violation')
+    expect(symIssue).toBeDefined()
+    expect(symIssue?.owner).toBe('foreman')
+    expect(formatRepoArtifactsReport(symResult)).toContain('[foreman/path_safety_violation]')
+
+    // Branches 2, 3, 4: invalid_json, schema_invalid, invalid_target_path, constitution_forbidden
+    const repoContent = join(root, 'repo-content')
+    await mkdir(join(repoContent, '.memory', 've'), { recursive: true })
+    await writeFile(
+      join(repoContent, '.memory', 've', 'pending_global_backprop.jsonl'),
+      [
+        '{not-valid-json',
+        JSON.stringify({ prop_id: 'P-SCHEMA', target_file: '03-lessons.md', status: 'unreviewed' }),
+        JSON.stringify({
+          prop_id: 'P-ESCAPE',
+          run_id: 'draft:2026-12-06_1750_demo',
+          target_file: '../escape.md',
+          summary: 'escape',
+          patch: '- x',
+          status: 'unreviewed',
+        }),
+        JSON.stringify({
+          prop_id: 'P-CONST',
+          run_id: 'draft:2026-12-06_1750_demo',
+          target_file: 'CONSTITUTION.md',
+          summary: 'touch constitution',
+          patch: '- x',
+          status: 'unreviewed',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const contentResult = await checkRepoArtifacts(repoContent)
+    const propIssues = contentResult.issues.filter(i => i.kind === 'proposal_queue')
+    expect(propIssues.length).toBeGreaterThanOrEqual(4)
+    expect(propIssues.every(i => i.owner === 'foreman')).toBe(true)
+
+    for (const code of ['invalid_json', 'schema_invalid', 'invalid_target_path', 'constitution_forbidden'] as const) {
+      const issue = propIssues.find(i => i.code === code)
+      expect(issue, `expected proposal_queue issue ${code}`).toBeDefined()
+      expect(issue?.owner, `proposal_queue issue ${code} must be owned by foreman`).toBe('foreman')
+    }
+
+    const report = formatRepoArtifactsReport(contentResult)
+    expect(report).toContain('[foreman/invalid_json]')
+    expect(report).toContain('[foreman/schema_invalid]')
+    expect(report).toContain('[foreman/invalid_target_path]')
+    expect(report).toContain('[foreman/constitution_forbidden]')
+    expect(report).not.toContain('[team_lead/invalid_json]')
+    expect(report).not.toContain('[team_lead/schema_invalid]')
+    expect(report).not.toContain('[team_lead/invalid_target_path]')
+    expect(report).not.toContain('[team_lead/constitution_forbidden]')
+  })
+
+  it('CONTRACT_REGRESSION (R3): finalized run post-finalize rework appends attempts/verifications, keeps selected_candidate A under DEGRADED_FAILED, and passes checkRepoArtifacts', async () => {
+    const repo = await makeTempDir('ve-art-r3-rework-')
+    const runId = '2026-12-06_1750_rework_demo'
+    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    await mkdir(runDir, { recursive: true })
+
+    const reworkedManifest = makeValidManifest({
+      run_id: runId,
+      lifecycle_state: 'finalized',
+      status: {
+        implementation_status: 'LOCAL_PASS',
+        runtime_verification: 'PASS',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'DEGRADED_FAILED',
+      },
+      final_outcome: 'PASS_WITHOUT_DEGRADED',
+      selected_candidate: 'A',
+      selected_attempt_id: 'att-a2-rework',
+      attempts: [
+        {
+          attempt_id: 'att-a1',
+          candidate: 'A',
+          parent_attempt_id: null,
+          tree_sha256: SHA,
+        },
+        {
+          attempt_id: 'att-a2-rework',
+          candidate: 'A',
+          parent_attempt_id: 'att-a1',
+          tree_sha256: 'b'.repeat(64),
+        },
+      ],
+      comparisons: [
+        {
+          comparison_id: 'cmp-1',
+          a_attempt_id: 'att-a1',
+          b_attempt_id: 'att-b1',
+          status: 'DEGRADED_FAILED',
+          root_cause_verifiability: 'UNVERIFIED',
+          evidence_gap: false,
+          verdict: 'SKIPPED',
+          report_path: '04_compare_team_vs_degraded.md',
+        },
+      ],
+      verifications: [
+        {
+          verification_id: 'ver-1',
+          attempt_id: 'att-a1',
+          kind: 'runtime',
+          status: 'PASS',
+        },
+        {
+          verification_id: 'ver-2-rework',
+          attempt_id: 'att-a2-rework',
+          kind: 'runtime',
+          status: 'PASS',
+        },
+      ],
+      new_proposal_ids: [],
+    })
+
+    await writeFile(join(runDir, 'manifest.json'), JSON.stringify(reworkedManifest, null, 2), 'utf8')
+    const validResult = await checkRepoArtifacts(repo, { runId })
+    expect(validResult.ok).toBe(true)
+    expect(validResult.issues).toEqual([])
+
+    // Negative check: violating state-machine constraint (selecting 'B' under DEGRADED_FAILED) is caught
+    await writeFile(
+      join(runDir, 'manifest.json'),
+      JSON.stringify({ ...reworkedManifest, selected_candidate: 'B' }, null, 2),
+      'utf8',
+    )
+    const invalidResult = await checkRepoArtifacts(repo, { runId })
+    expect(invalidResult.ok).toBe(false)
+    expect(invalidResult.issues.some(i => i.code === 'state_machine_invalid')).toBe(true)
+  })
+})

@@ -2927,3 +2927,202 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     }
   })
 })
+
+describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completion rework, and Fresh-Pair / small-change discipline', () => {
+  it('BUG_REPRO (R2): single-round and --loop audit prompts whitelist repo-local 03-lessons.md (+ history backup) while keeping other .memory/ve/ files forbidden', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'audit r2 lessons whitelist', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const single = await generateAuditPrompt(repo, draft.draft_id)
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
+    expect(single.ok).toBe(true)
+    expect(loop.ok).toBe(true)
+    if (!single.ok || !loop.ok) return
+
+    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
+    const singleHeaderEnd = singleText.indexOf('\n# ')
+    const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
+    const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
+
+    for (const [label, content] of [
+      ['single-round guardrail', singleGuardrails],
+      ['--loop prompt', loopText],
+    ] as const) {
+      // Whitelisted repo-local lessons + pre-write history backup
+      expect(content, `${label} must whitelist .memory/ve/03-lessons.md`).toContain('.memory/ve/03-lessons.md')
+      expect(content, `${label} must require pre-write backup to .memory/ve/history/`).toContain('.memory/ve/history/')
+
+      // Must NOT blanket-forbid all of .memory/ve/
+      expect(content, `${label} must not blanket-forbid all of .memory/ve/`).not.toContain('never modify repository source code, `.memory/ve/`')
+
+      // Must still strictly forbid other .memory/ve/ files and global ~/.veh/ve/
+      expect(content, `${label} must still forbid .memory/ve/pending_global_backprop.jsonl`).toContain('pending_global_backprop.jsonl')
+      expect(content, `${label} must still forbid 03-lessons.stats.json`).toContain('03-lessons.stats.json')
+      expect(content, `${label} must still forbid ARCHIVE.md`).toContain('ARCHIVE.md')
+      expect(content, `${label} must still forbid ~/.veh/ve/`).toContain('~/.veh/ve/')
+
+      // Regular closure (excluding Post-completion rework section) must mandate detailed repo-local lessons on confirmed defects
+      const reworkIdx = content.indexOf('Post-completion rework protocol')
+      expect(reworkIdx, `${label} must contain Post-completion rework protocol section`).toBeGreaterThan(0)
+      const regularSection = content.slice(0, reworkIdx)
+      expect(regularSection, `${label} regular closure must require appending detailed lessons to .memory/ve/03-lessons.md`).toMatch(
+        /(?:MUST|必须)[\s\S]{0,360}\.memory\/ve\/03-lessons\.md/,
+      )
+      expect(regularSection, `${label} regular closure lessons must include context and review/version links`).toMatch(
+        /reviews\/<review_id>\.md[\s\S]{0,80}versions\/vNNN\.md/,
+      )
+    }
+  })
+
+  it('BUG_REPRO (R3): single-round and --loop audit prompts define post-completion rework workflow (independent verification, FROZEN hard block, False Positive .md-only, mandatory lesson)', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'audit r3 post-completion rework', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const single = await generateAuditPrompt(repo, draft.draft_id)
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
+    expect(single.ok).toBe(true)
+    expect(loop.ok).toBe(true)
+    if (!single.ok || !loop.ok) return
+
+    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
+    const singleHeaderEnd = singleText.indexOf('\n# ')
+    const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
+    const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
+
+    for (const [label, content] of [
+      ['single-round guardrail', singleGuardrails],
+      ['--loop prompt', loopText],
+    ] as const) {
+      const reworkIdx = content.indexOf('Post-completion rework protocol')
+      expect(reworkIdx, `${label} must contain Post-completion rework protocol section`).toBeGreaterThan(0)
+      const reworkSection = content.slice(reworkIdx)
+
+      expect(reworkSection, `${label} rework must distinguish Confirmed vs False Positive`).toMatch(/Confirmed/)
+      expect(reworkSection, `${label} rework must distinguish False Positive`).toMatch(/False Positive/)
+      expect(reworkSection, `${label} rework must hard-block FROZEN drafts and direct user to /ve resume`).toMatch(/FROZEN[\s\S]{0,260}\/ve resume/)
+      expect(reworkSection, `${label} rework must specify False Positive writes only .md and forbids new .json`).toMatch(/False Positive[\s\S]{0,240}\.md[\s\S]{0,160}\.json/)
+      expect(reworkSection, `${label} rework must mandate appending post-rework lesson to .memory/ve/03-lessons.md`).toContain('.memory/ve/03-lessons.md')
+      expect(reworkSection, `${label} rework lesson must include review/version doc links`).toMatch(/reviews\/<review_id>\.md[\s\S]{0,80}versions\/vNNN\.md/)
+    }
+  })
+
+  it('BUG_REPRO (R4): single-round and --loop audit prompts forbid leaking Lead edits to Fresh-Pair, forbid extra focus restrictions, and define <= 120-line Fail-Closed single-round criteria', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'audit r4 fresh-pair and small-change', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const single = await generateAuditPrompt(repo, draft.draft_id)
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
+    expect(single.ok).toBe(true)
+    expect(loop.ok).toBe(true)
+    if (!single.ok || !loop.ok) return
+
+    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
+    const singleHeaderEnd = singleText.indexOf('\n# ')
+    const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
+    const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
+
+    for (const [label, content] of [
+      ['single-round guardrail', singleGuardrails],
+      ['--loop prompt', loopText],
+    ] as const) {
+      expect(content, `${label} must forbid mentioning Lead edits or edit history to Fresh-Pair`).toMatch(
+        /(修正过的内容|历史修改脉络|Lead.*修正|what.*Lead.*edited|edit history)/i,
+      )
+      expect(content, `${label} must forbid restricting Fresh-Pair review scope beyond Focus split`).toMatch(
+        /(除\s*Focus.*外.*严禁|beyond.*Focus.*split|严禁额外限制)/i,
+      )
+      expect(content, `${label} must specify <= 120 lines full target document threshold for single-round review`).toMatch(
+        /(?:≤|<=)\s*120\s*(?:行|lines)/i,
+      )
+      expect(content, `${label} must specify Fail-Closed single-round review criteria`).toMatch(
+        /Fail-Closed/i,
+      )
+    }
+  })
+
+  it('CONTRACT_REGRESSION (R3): appending a single-round rework review with OPEN P1 after an existing READY review blocks checkDraftGates and freezeDraft', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'single round rework gate3 block', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const draftDir = getDraftDir(repo, draft.draft_id)
+    const reviewsDir = join(draftDir, 'reviews')
+    await mkdir(reviewsDir, { recursive: true })
+
+    // Initial READY review bound to v001 sha256 -> passes all gates
+    const readyReview: ExternalReviewRecord = {
+      review_id: 'rev-20261206-1800-r1',
+      draft_id: draft.draft_id,
+      target_state: 'DRAFT',
+      prompt_sha256: draft.current_version_sha256,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      findings: [],
+    }
+    await writeFile(join(reviewsDir, 'rev-20261206-1800-r1.json'), JSON.stringify(readyReview, null, 2), 'utf8')
+    const beforeRework = await checkDraftGates(repo, draft.draft_id, { env })
+    expect(beforeRework.ok).toBe(true)
+
+    // Single-round post-completion rework appends non-overwriting FIX_BEFORE_FREEZE review with OPEN P1
+    const reworkReview: ExternalReviewRecord = {
+      review_id: 'rev-20261206-1800-r1-rework-1',
+      draft_id: draft.draft_id,
+      target_state: 'DRAFT',
+      prompt_sha256: draft.current_version_sha256,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      findings: [
+        {
+          finding_id: 'F-RW-01',
+          severity: 'P1',
+          location: 'versions/v001.md:10-12',
+          summary: 'Confirmed post-audit gap from external review',
+          evidence: 'Missing explicit edge-case contract',
+          suggestion: 'Add edge-case contract in next version via /ve resume',
+          status: 'OPEN',
+          fixed_in_version: null,
+          rationale: '',
+        },
+      ],
+    }
+    await writeFile(
+      join(reviewsDir, 'rev-20261206-1800-r1-rework-1.json'),
+      JSON.stringify(reworkReview, null, 2),
+      'utf8',
+    )
+
+    const afterRework = await checkDraftGates(repo, draft.draft_id, { env })
+    expect(afterRework.ok).toBe(false)
+    if (!afterRework.ok) {
+      expect(afterRework.failures.some(f => f.includes('Gate 3'))).toBe(true)
+    }
+
+    const freezeBlocked = await freezeDraft(repo, draft.draft_id, { env })
+    expect(freezeBlocked.ok).toBe(false)
+  })
+})

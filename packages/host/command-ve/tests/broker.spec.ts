@@ -1185,4 +1185,50 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
       kept: [keptEntries[0]!, keptEntries[2]!],
     })
   })
+
+  it('CONTRACT_REGRESSION (R2): Foreman draft:<draft_id> proposal passes reviewProposals and decideProposal merged_global end-to-end', async () => {
+    const ceiling = await makeTempDir('ve-broker-foreman-prop-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+
+    await ensureSeeds(getGlobalVeDir(env))
+    await registerWorkspace(repo, env, new Date('2026-12-06T10:00:00Z'))
+
+    await writePendingProposals(repo, [
+      {
+        prop_id: 'PROP-FOREMAN-E2E-01',
+        run_id: 'draft:2026-12-06_1750_foreman_prop',
+        target_file: '03-lessons.md',
+        summary: 'Foreman-submitted cross-repo proposal without implementation run_id',
+        patch: '- global:L-999 | ring: 01 | when: draft-audit | action: Always verify full target document size before single-round review.',
+        status: 'unreviewed',
+      },
+    ])
+
+    const reviewed = await reviewProposals(repo, { env })
+    expect(reviewed.warnings ?? []).toEqual([])
+    expect(reviewed.proposals).toHaveLength(1)
+    expect(reviewed.proposals[0]?.prop_id).toBe('PROP-FOREMAN-E2E-01')
+    expect(reviewed.proposals[0]?.run_id).toBe('draft:2026-12-06_1750_foreman_prop')
+
+    const decided = await decideProposal('PROP-FOREMAN-E2E-01', 'merged_global', { env })
+    expect(decided.ok).toBe(true)
+    if (decided.ok) {
+      expect(decided.stage).toBe('source_synced')
+    }
+
+    const globalLessons = await readFile(join(getGlobalVeDir(env), '03-lessons.md'), 'utf8')
+    expect(globalLessons).toContain('global:L-999')
+
+    const localQueue = await readFile(join(repo, '.memory', 've', 'pending_global_backprop.jsonl'), 'utf8')
+    const syncedLine = JSON.parse(localQueue.trim()) as ProposalRecord
+    expect(syncedLine.status).toBe('merged_global')
+    expect(syncedLine.decision_id).toBeTruthy()
+  })
 })

@@ -926,7 +926,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     // 5. buildForemanFollowupPrompt truncates >5 issues and includes line number when present
     const manyIssues = Array.from({ length: 7 }, (_, i) => ({
       kind: 'proposal_queue' as const,
-      owner: 'team_lead' as const,
+      owner: 'foreman' as const,
       file: '.memory/ve/pending_global_backprop.jsonl',
       code: 'schema_invalid',
       message: `Issue ${i + 1}`,
@@ -1275,6 +1275,90 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       const res = await executeVeCommand(makeCtx(badCeiling), makeInvocation(badCmd).invocation, badEnv)
       expect(res.kind).toBe('error')
       expect(existsSync(badVehHome)).toBe(false)
+    }
+  })
+})
+
+describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent multi-turn constraint, and repo-local lessons/props governance', () => {
+  it('BUG_REPRO (R1): buildForemanFollowupPrompt enforces persistent multi-turn no-unauthorized-edit constraint and three-tier write boundary in both standby intake and active draft modes', () => {
+    const standbyPrompt = buildForemanFollowupPrompt({
+      headline: 'VE Foreman standby intake',
+      repoRoot: '/tmp/demo-repo',
+      globalVeDir: '/tmp/veh/ve',
+      pendingProposalCount: 0,
+    })
+
+    const activePrompt = buildForemanFollowupPrompt({
+      headline: 'VE Foreman active draft',
+      repoRoot: '/tmp/demo-repo',
+      globalVeDir: '/tmp/veh/ve',
+      draftId: '2026-12-06_1750_demo',
+      draftDir: '/tmp/demo-repo/.memory/foreman/drafts/2026-12-06_1750_demo',
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 1,
+    })
+
+    for (const [mode, prompt] of [
+      ['standby intake', standbyPrompt],
+      ['active draft', activePrompt],
+    ] as const) {
+      // Persistent multi-turn constraint: NEVER modify repo files without explicit user authorization
+      expect(prompt, `${mode} must forbid modifying files without explicit user authorization`).toMatch(
+        /(without explicit user authorization|未经用户明确授权)/i,
+      )
+      expect(prompt, `${mode} must state multi-turn persistence even when user does not repeat reminders`).toMatch(
+        /(multi-turn|subsequent turns|follow-up turns|多轮)/i,
+      )
+      expect(prompt, `${mode} must state constraint persists when reminder is not repeated`).toMatch(
+        /(not repeat|without repeating|未重复|未再次提醒)/i,
+      )
+
+      // Three-tier write permission boundary
+      expect(prompt, `${mode} must explicitly separate Tier 1 permanent redlines`).toMatch(
+        /(Tier 1|第一层|永久.*红线|Permanent.*Redline)/i,
+      )
+      expect(prompt, `${mode} must explicitly separate Tier 2 no-unauthorized repo file edits`).toMatch(
+        /(Tier 2|第二层|无.*授权.*严禁|No Unauthorized)/i,
+      )
+      expect(prompt, `${mode} must explicitly separate Tier 3 VE-authorized repo-local governance`).toMatch(
+        /(Tier 3|第三层|VE 协议.*授权|Authorized Repo-Local)/i,
+      )
+    }
+  })
+
+  it('BUG_REPRO (R2): buildForemanFollowupPrompt grants repo-local lessons autonomy and assigns props submission + disclosure to Foreman', () => {
+    const standbyPrompt = buildForemanFollowupPrompt({
+      headline: 'VE Foreman standby intake',
+      repoRoot: '/tmp/demo-repo',
+      globalVeDir: '/tmp/veh/ve',
+      pendingProposalCount: 0,
+    })
+
+    const activePrompt = buildForemanFollowupPrompt({
+      headline: 'VE Foreman active draft',
+      repoRoot: '/tmp/demo-repo',
+      globalVeDir: '/tmp/veh/ve',
+      draftId: '2026-12-06_1750_demo',
+      draftDir: '/tmp/demo-repo/.memory/foreman/drafts/2026-12-06_1750_demo',
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 0,
+    })
+
+    for (const [mode, prompt] of [
+      ['standby intake', standbyPrompt],
+      ['active draft', activePrompt],
+    ] as const) {
+      expect(prompt, `${mode} must authorize Foreman repo-local 03-lessons.md governance`).toContain('.memory/ve/03-lessons.md')
+      expect(prompt, `${mode} must authorize Foreman props submission to pending_global_backprop.jsonl`).toContain('.memory/ve/pending_global_backprop.jsonl')
+      expect(prompt, `${mode} must mention draft:<draft_id> or foreman: provenance when submitting props without an implementation run_id`).toMatch(
+        /draft:<draft_id>|foreman:/,
+      )
+      expect(prompt, `${mode} must require Foreman to disclose props and recommend merged_global vs local_only`).toMatch(
+        /merged_global/,
+      )
+      expect(prompt, `${mode} must require Foreman to recommend local_only option when disclosing props`).toMatch(
+        /local_only/,
+      )
     }
   })
 })

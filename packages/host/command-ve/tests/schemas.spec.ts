@@ -565,4 +565,36 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     }, 'm')
     expect(badStatsExtra.ok).toBe(false)
   })
+
+  it('CONTRACT_REGRESSION (R2): validateProposalRecord accepts Foreman draft:<draft_id> and foreman:<ts> run_id provenance and rejects empty run_id', () => {
+    const draftProvenance = validateProposalRecord({
+      prop_id: 'PROP-FOREMAN-DRAFT-01',
+      run_id: 'draft:2026-12-06_1750_demo',
+      target_file: '03-lessons.md',
+      summary: 'Cross-repo Foreman lesson proposal from draft review',
+      patch: '- Verify scope isolation before freezing drafts.',
+      status: 'unreviewed',
+    }, 'p')
+    expect(draftProvenance.ok).toBe(true)
+
+    const foremanProvenance = validateProposalRecord({
+      prop_id: 'PROP-FOREMAN-GOV-01',
+      run_id: 'foreman:2026-12-06_1750',
+      target_file: '04-compare-backprop.md',
+      summary: 'Cross-repo governance proposal from Foreman',
+      patch: '- Clarify proposal ownership.',
+      status: 'unreviewed',
+    }, 'p')
+    expect(foremanProvenance.ok).toBe(true)
+
+    const emptyRunId = validateProposalRecord({
+      prop_id: 'PROP-FOREMAN-EMPTY',
+      run_id: '   ',
+      target_file: '03-lessons.md',
+      summary: 'Missing provenance',
+      patch: '- Should fail closed',
+      status: 'unreviewed',
+    }, 'p')
+    expect(emptyRunId.ok).toBe(false)
+  })
 })

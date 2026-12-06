@@ -216,7 +216,7 @@ async function checkProposalQueue(
   if (inspected.kind !== 'ok' || !inspected.stats.isFile()) {
     issues.push({
       kind: 'proposal_queue',
-      owner: 'team_lead',
+      owner: 'foreman',
       file: inspected.relPath,
       code: 'path_safety_violation',
       message: `Unsafe or non-regular file at ${relPath} (symlinks and directories are forbidden).`,
@@ -234,7 +234,7 @@ async function checkProposalQueue(
     const isJsonError = warning.includes('invalid JSON syntax.')
     issues.push({
       kind: 'proposal_queue',
-      owner: 'team_lead',
+      owner: 'foreman',
       file: relPath,
       code: isJsonError ? 'invalid_json' : 'schema_invalid',
       message: warning,
@@ -249,7 +249,7 @@ async function checkProposalQueue(
     if (!pathCheck.valid) {
       issues.push({
         kind: 'proposal_queue',
-        owner: 'team_lead',
+        owner: 'foreman',
         file: relPath,
         code: 'invalid_target_path',
         line: entry.lineNumber,
@@ -261,7 +261,7 @@ async function checkProposalQueue(
     if (pathCheck.normalizedPath.toUpperCase() === CONSTITUTION_FILE.toUpperCase()) {
       issues.push({
         kind: 'proposal_queue',
-        owner: 'team_lead',
+        owner: 'foreman',
         file: relPath,
         code: 'constitution_forbidden',
         line: entry.lineNumber,
