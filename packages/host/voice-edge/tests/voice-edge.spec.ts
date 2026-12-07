@@ -23,8 +23,15 @@ import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import type { ListActivityContributor, SearchScopeContributor } from '@deepseek-ai/dsh-api-session-controller'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionEventExtractorDescriptor } from '@deepseek-ai/dsh-session-query'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
+import type {
+  SessionArchiveState,
+  SessionDeleteRecoveryToken,
+  SessionDeleteState,
+} from '@deepseek-ai/dsh-workspace'
 import * as VoiceEdge from '../src/index.ts'
 
 const TOKEN = 'test-secret'
@@ -1227,4 +1234,474 @@ describe('voice-edge bridge over a real Loader composition', () => {
     expect(resumed.status).toBe(200)
     expect(resumed.payload['harness_session_id']).toBe(String(origSid))
   }, 60_000)
+
+  it('exposes read-only ctx.voiceEdge and enforces archiving/archived/delete-tombstone 409 admission', async () => {
+    const ctx = await boot()
+    const key = 'archive-tombstone-key'
+    const sid = sessionIdFor(key)
+    const otherKey = 'secondary-candidate-key'
+    const otherSid = sessionIdFor(otherKey)
+
+    expect(ctx.voiceEdge.isMirrorSession(sid)).toBe(true)
+    expect(ctx.voiceEdge.isMirrorSession(SessionId('standard-session-1'))).toBe(false)
+    expect(ctx.voiceEdge.hasActiveTools(sid)).toBe(false)
+    expect(ctx.voiceEdge.getSessionState(sid)).toEqual({
+      bound: false,
+      activeTools: 0,
+      hasPendingBind: false,
+    })
+
+    const archiveStates = new Map<SessionId, SessionArchiveState>()
+    const deleteStates = new Map<SessionId, SessionDeleteState>()
+    const activeTokens = new Map<SessionId, SessionDeleteRecoveryToken>()
+    let recoverCalls = 0
+    let failRecovery = false
+
+    ctx.provide('workspaceRegistry', {
+      get archivedSessionIds() {
+        return [...archiveStates.entries()]
+          .filter(([, state]) => state === 'archived')
+          .map(([id]) => id)
+      },
+      getSessionArchiveState: (id: SessionId) => archiveStates.get(id),
+      getSessionDeleteState: (id: SessionId) => deleteStates.get(id),
+      isValidRecoveryToken: (id: SessionId, token: unknown) => token !== undefined && activeTokens.get(id) === token,
+      recoverFailedDelete: async <T>(
+        id: SessionId,
+        recoverFn: (token: SessionDeleteRecoveryToken) => Promise<T>,
+      ): Promise<T> => {
+        recoverCalls += 1
+        if (failRecovery) throw new Error('simulated recovery failure')
+        const token: SessionDeleteRecoveryToken = { sessionId: id }
+        deleteStates.set(id, 'recovering')
+        activeTokens.set(id, token)
+        try {
+          const value = await recoverFn(token)
+          deleteStates.delete(id)
+          return value
+        } catch (error) {
+          deleteStates.set(id, 'delete-failed')
+          throw error
+        } finally {
+          if (activeTokens.get(id) === token) activeTokens.delete(id)
+        }
+      },
+    } as never)
+
+    const bound = await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })
+    expect(bound.status).toBe(200)
+    expect(ctx.voiceEdge.getSessionState(sid)).toEqual({
+      bound: true,
+      activeTools: 0,
+      hasPendingBind: false,
+    })
+
+    // Archiving TOCTOU window: all HTTP write endpoints return 409 session_archiving.
+    archiveStates.set(sid, 'archiving')
+    const archivingEvent = await post(ctx, '/event', {
+      conversation_key: key,
+      type: 'voice-edge/sync',
+      request_id: 'r1',
+      model: 'm',
+      messages: [{ role: 'user', text: 'hello' }],
+    })
+    expect(archivingEvent.status).toBe(409)
+    expect(archivingEvent.payload).toMatchObject({
+      synced: false,
+      error: { type: 'session_archiving' },
+    })
+
+    const archivingTool = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'c1',
+      name: 've_echo',
+      arguments: { value: 'hi' },
+    })
+    expect(archivingTool.status).toBe(409)
+    expect(archivingTool.payload).toMatchObject({
+      synced: false,
+      error: { type: 'session_archiving' },
+    })
+
+    // Secondary candidate (boot_key) in archiving state also blocks /session/bind.
+    const archivingBind = await post(ctx, '/session/bind', {
+      conversation_key: otherKey,
+      boot_key: key,
+      model: 'm',
+    })
+    expect(archivingBind.status).toBe(409)
+    expect(archivingBind.payload).toMatchObject({
+      synced: false,
+      error: { type: 'session_archiving' },
+    })
+
+    // Committed archived state -> 409 session_archived.
+    archiveStates.set(sid, 'archived')
+    const archivedEvent = await post(ctx, '/event', {
+      conversation_key: key,
+      type: 'voice-edge/model-event',
+      text: 'reply',
+    })
+    expect(archivedEvent.status).toBe(409)
+    expect(archivedEvent.payload).toMatchObject({
+      synced: false,
+      error: { type: 'session_archived' },
+    })
+    archiveStates.delete(sid)
+
+    // Delete tombstones: deleting & cleanup-pending -> 409 session_deleting.
+    for (const state of ['deleting', 'cleanup-pending'] as const) {
+      deleteStates.set(sid, state)
+      const resBind = await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })
+      expect(resBind.status).toBe(409)
+      expect(resBind.payload).toMatchObject({ synced: false, error: { type: 'session_deleting' } })
+      const resEvt = await post(ctx, '/event', { conversation_key: key, type: 'voice-edge/model-event', text: 'x' })
+      expect(resEvt.status).toBe(409)
+      expect(resEvt.payload).toMatchObject({ synced: false, error: { type: 'session_deleting' } })
+      const resTool = await post(ctx, '/tool/execute', {
+        conversation_key: key,
+        call_id: `del-${state}`,
+        name: 've_echo',
+        arguments: { value: 'x' },
+      })
+      expect(resTool.status).toBe(409)
+      expect(resTool.payload).toMatchObject({ synced: false, error: { type: 'session_deleting' } })
+    }
+
+    // recovering -> 409 session_recovery_required on all endpoints.
+    deleteStates.set(sid, 'recovering')
+    const recBind = await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })
+    expect(recBind.status).toBe(409)
+    expect(recBind.payload).toMatchObject({ synced: false, error: { type: 'session_recovery_required' } })
+
+    // delete-failed -> 409 session_recovery_required on /event and /tool/execute,
+    // controlled recovery on /session/bind (503 on failure, 200 on success).
+    deleteStates.set(sid, 'delete-failed')
+    const dfEvent = await post(ctx, '/event', { conversation_key: key, type: 'voice-edge/model-event', text: 'x' })
+    expect(dfEvent.status).toBe(409)
+    expect(dfEvent.payload).toMatchObject({ synced: false, error: { type: 'session_recovery_required' } })
+    const dfTool = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'df-1',
+      name: 've_echo',
+      arguments: { value: 'x' },
+    })
+    expect(dfTool.status).toBe(409)
+    expect(dfTool.payload).toMatchObject({ synced: false, error: { type: 'session_recovery_required' } })
+
+    failRecovery = true
+    const failedRecBind = await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })
+    expect(failedRecBind.status).toBe(503)
+    expect(deleteStates.get(sid)).toBe('delete-failed')
+
+    failRecovery = false
+    const okRecBind = await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })
+    expect(okRecBind.status).toBe(200)
+    expect(recoverCalls).toBe(2)
+    expect(deleteStates.has(sid)).toBe(false)
+    expect(ctx.voiceEdge.getSessionState(sid).bound).toBe(true)
+    expect(ctx.voiceEdge.getSessionState(otherSid).bound).toBe(false)
+  })
+
+  it('re-checks archive/delete admission in createConversation before appending default session/title', async () => {
+    const ctx = await boot()
+    const key = 'pre-title-check-key'
+    const sid = sessionIdFor(key)
+    const archiveStates = new Map<SessionId, SessionArchiveState>()
+
+    ctx.provide('workspaceRegistry', {
+      archivedSessionIds: [],
+      getSessionArchiveState: (id: SessionId) => archiveStates.get(id),
+      getSessionDeleteState: () => undefined,
+    } as never)
+
+    const appendedTypes: string[] = []
+    let disposedCount = 0
+    const origCreate = ctx.agents.create.bind(ctx.agents)
+    ctx.agents.create = async (options: Parameters<typeof ctx.agents.create>[0]) => {
+      const handle = await origCreate(options)
+      const session = handle.agent.session
+      const origAppend = session.append.bind(session)
+      session.append = ((type: Parameters<typeof session.append>[0], data: Parameters<typeof session.append>[1]) => {
+        appendedTypes.push(type)
+        return origAppend(type, data)
+      }) as typeof session.append
+      const origDispose = handle.dispose.bind(handle)
+      handle.dispose = async () => {
+        disposedCount += 1
+        await origDispose()
+      }
+      // Transition to 'archiving' right after create resolves and BEFORE default title append.
+      archiveStates.set(sid, 'archiving')
+      return handle
+    }
+
+    const res = await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })
+    expect(res.status).toBe(409)
+    expect(res.payload).toMatchObject({
+      synced: false,
+      error: { type: 'session_archiving' },
+    })
+    expect(appendedTypes).not.toContain('session/title')
+    expect(disposedCount).toBe(1)
+    expect(ctx.agents.get(sid)).toBeUndefined()
+    expect(ctx.voiceEdge.getSessionState(sid).bound).toBe(false)
+  })
+
+  it('indexes all candidateSessionIds on shared pendingBinds and drains/stops cleanly on workspace lifecycle events', async () => {
+    const ctx = await boot()
+    const bootKey = 'pending-boot-key'
+    const fullKey = 'pending-full-key'
+    const bootSid = sessionIdFor(bootKey)
+    const fullSid = sessionIdFor(fullKey)
+
+    let releaseCreate!: () => void
+    let createEntered!: () => void
+    const createEnteredPromise = new Promise<void>((resolve) => { createEntered = resolve })
+    const createGate = new Promise<void>((resolve) => { releaseCreate = resolve })
+    const origCreate = ctx.agents.create.bind(ctx.agents)
+    ctx.agents.create = async (options: Parameters<typeof ctx.agents.create>[0]) => {
+      createEntered()
+      await createGate
+      return origCreate(options)
+    }
+
+    // Request 1 starts binding bootKey and pauses inside agents.create.
+    const req1 = post(ctx, '/session/bind', { boot_key: bootKey, model: 'm' })
+    await createEnteredPromise
+    expect(ctx.voiceEdge.getSessionState(bootSid).hasPendingBind).toBe(true)
+
+    // Request 2 shares the pending bind and must index fullSid into pendingBinds as well.
+    const req2 = post(ctx, '/session/bind', { full_key: fullKey, boot_key: bootKey, model: 'm' })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(ctx.voiceEdge.getSessionState(fullSid).hasPendingBind).toBe(true)
+
+    // workspace/session-activity reports active while pending bind is in flight.
+    const pendingActivity = await ctx.waterfall('workspace/session-activity', { sessionId: fullSid }, async () => [])
+    expect(pendingActivity).toEqual([{ kind: 'voice-edge' }])
+
+    // Delete-drain targeting bootSid waits for the shared pending bind, then detaches & disposes it.
+    const drainController = new AbortController()
+    const drainPromise = ctx.parallel('workspace/session-delete-drain', {
+      sessionId: bootSid,
+      signal: drainController.signal,
+    })
+    releaseCreate()
+    await drainPromise
+    const [res1, res2] = await Promise.all([req1, req2])
+    expect(res1.status).toBe(409)
+    expect(res2.status).toBe(409)
+    expect(ctx.voiceEdge.getSessionState(bootSid)).toEqual({
+      bound: false,
+      activeTools: 0,
+      hasPendingBind: false,
+    })
+    expect(ctx.voiceEdge.getSessionState(fullSid).hasPendingBind).toBe(false)
+    expect(ctx.agents.get(bootSid)).toBeUndefined()
+
+    // Restore original create and verify workspace/session-activity + workspace/session-stop + delete-drain on active tools.
+    ctx.agents.create = origCreate
+    let toolStarted!: () => void
+    let toolAborted = false
+    const toolStartedPromise = new Promise<void>((resolve) => { toolStarted = resolve })
+    ctx.tools.register(defineTool({
+      name: 've_slow_stop',
+      description: 'Waits for abort.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'done' }],
+      },
+      execute(_input, toolCtx) {
+        toolStarted()
+        return new Promise((_resolve, reject) => {
+          toolCtx.signal.addEventListener('abort', () => {
+            toolAborted = true
+            reject(new Error('aborted'))
+          }, { once: true })
+        })
+      },
+    }))
+
+    const stopKey = 'stop-active-key'
+    const stopSid = sessionIdFor(stopKey)
+    expect((await post(ctx, '/session/bind', { conversation_key: stopKey, model: 'm' })).status).toBe(200)
+    const activeToolReq = post(ctx, '/tool/execute', {
+      conversation_key: stopKey,
+      call_id: 'stop-1',
+      name: 've_slow_stop',
+      arguments: {},
+    })
+    await toolStartedPromise
+    expect(ctx.voiceEdge.hasActiveTools(stopSid)).toBe(true)
+    const activeReport = await ctx.waterfall('workspace/session-activity', { sessionId: stopSid }, async () => [])
+    expect(activeReport).toEqual([{ kind: 'voice-edge' }])
+
+    // Forced archive (workspace/session-stop) synchronously detaches and aborts the running tool.
+    await ctx.parallel('workspace/session-stop', { sessionId: stopSid })
+    expect(ctx.voiceEdge.getSessionState(stopSid).bound).toBe(false)
+    const stoppedRes = await activeToolReq
+    expect(stoppedRes.status).toBe(409)
+    expect(toolAborted).toBe(true)
+  })
+
+  it('registers voiceEdgeActivity projection, SessionController contributors, and SessionQuery extractors regardless of boot order', async () => {
+    // Case A: voice-edge boots BEFORE sessionController and sessionQuery are provided.
+    const ctx = await boot()
+    const key = 'order-test-key'
+    const sid = sessionIdFor(key)
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+
+    const session = ctx.sessions.get(sid)
+    expect(session).toBeDefined()
+    if (session === undefined) return
+
+    // Initially blank before any voice-edge/sync event.
+    const initialSnap = ctx.sessionProjections.snapshot(session, ['voiceEdgeActivity'])
+    expect(initialSnap.values['voiceEdgeActivity']).toEqual({ blank: true, lastPromptAt: null })
+
+    // Append a sync and a model-event through HTTP.
+    expect((await post(ctx, '/event', {
+      conversation_key: key,
+      type: 'voice-edge/sync',
+      request_id: 'req-order-1',
+      model: 'm',
+      messages: [{ role: 'user', text: 'search needle alpha' }],
+    })).status).toBe(200)
+    expect((await post(ctx, '/event', {
+      conversation_key: key,
+      type: 'voice-edge/model-event',
+      text: 'assistant needle beta',
+    })).status).toBe(200)
+
+    const afterSnap = ctx.sessionProjections.snapshot(session, ['voiceEdgeActivity'])
+    const activityState = afterSnap.values['voiceEdgeActivity'] as { blank: boolean; lastPromptAt: number | null }
+    expect(activityState.blank).toBe(false)
+    expect(typeof activityState.lastPromptAt).toBe('number')
+
+    // Late-provided sessionController and sessionQuery receive registrations automatically.
+    const searchContributors: SearchScopeContributor[] = []
+    const activityContributors: ListActivityContributor[] = []
+    const extractors = new Map<string, SessionEventExtractorDescriptor>()
+
+    ctx.provide('sessionController', {
+      registerSearchScopeContributor(contributor: SearchScopeContributor) {
+        searchContributors.push(contributor)
+        return () => {
+          const idx = searchContributors.indexOf(contributor)
+          if (idx >= 0) searchContributors.splice(idx, 1)
+        }
+      },
+      registerListActivityContributor(contributor: ListActivityContributor) {
+        activityContributors.push(contributor)
+        return () => {
+          const idx = activityContributors.indexOf(contributor)
+          if (idx >= 0) activityContributors.splice(idx, 1)
+        }
+      },
+    } as never)
+
+    ctx.provide('sessionQuery', {
+      registerEventExtractor(eventType: string, descriptor: SessionEventExtractorDescriptor) {
+        extractors.set(eventType, descriptor)
+        return () => {
+          if (extractors.get(eventType) === descriptor) extractors.delete(eventType)
+        }
+      },
+    } as never)
+
+    // Wait a microtask for Cordis ctx.inject callbacks to settle.
+    await Promise.resolve()
+
+    expect(searchContributors).toHaveLength(1)
+    expect(searchContributors[0]?.eventTypes).toEqual(['voice-edge/sync', 'voice-edge/model-event'])
+    expect(searchContributors[0]?.surfaces).toEqual(['log-only'])
+    expect(searchContributors[0]?.sourceKind).toBe('voice-edge')
+    expect(searchContributors[0]?.matchesSession?.(session.header)).toBe(true)
+
+    expect(activityContributors).toHaveLength(1)
+    expect(activityContributors[0]?.projectionKey).toBe('voiceEdgeActivity')
+    expect(activityContributors[0]?.readActivity?.(afterSnap.values as Record<string, unknown>, session.header)).toEqual({
+      blank: false,
+      lastPromptAt: activityState.lastPromptAt,
+    })
+
+    // Verify extractors produce searchable text for both event types.
+    const syncDescriptor = extractors.get('voice-edge/sync')
+    const modelDescriptor = extractors.get('voice-edge/model-event')
+    expect(syncDescriptor?.version).toBe('1')
+    expect(modelDescriptor?.version).toBe('1')
+    const events = session.snapshotEvents()
+    const syncEvent = events.find(event => event.type === 'voice-edge/sync')
+    const modelEvent = events.find(event => event.type === 'voice-edge/model-event')
+    expect(syncEvent).toBeDefined()
+    expect(modelEvent).toBeDefined()
+    if (syncEvent !== undefined && modelEvent !== undefined) {
+      expect(syncDescriptor?.extract(syncEvent)).toBe('search needle alpha')
+      expect(modelDescriptor?.extract(modelEvent)).toBe('assistant needle beta')
+      expect(activityContributors[0]?.isConversationStartEvent?.(syncEvent)).toBe(true)
+      expect(activityContributors[0]?.activityTimeOf?.(syncEvent)).toBe(syncEvent.time)
+      expect(activityContributors[0]?.isConversationStartEvent?.(modelEvent)).toBe(false)
+      expect(activityContributors[0]?.activityTimeOf?.(modelEvent)).toBeUndefined()
+    }
+
+    // Disposing the context cleans up all contributors and extractors.
+    await ctx.fiber.dispose()
+    expect(searchContributors).toHaveLength(0)
+    expect(activityContributors).toHaveLength(0)
+    expect(extractors.size).toBe(0)
+
+    // Case B: sessionController and sessionQuery exist BEFORE voice-edge boots.
+    const ctxB = new Context()
+    context = ctxB
+    const searchContributorsB: SearchScopeContributor[] = []
+    const activityContributorsB: ListActivityContributor[] = []
+    const extractorsB = new Map<string, SessionEventExtractorDescriptor>()
+
+    ctxB.provide('sessionController', {
+      registerSearchScopeContributor(contributor: SearchScopeContributor) {
+        searchContributorsB.push(contributor)
+        return () => {
+          const idx = searchContributorsB.indexOf(contributor)
+          if (idx >= 0) searchContributorsB.splice(idx, 1)
+        }
+      },
+      registerListActivityContributor(contributor: ListActivityContributor) {
+        activityContributorsB.push(contributor)
+        return () => {
+          const idx = activityContributorsB.indexOf(contributor)
+          if (idx >= 0) activityContributorsB.splice(idx, 1)
+        }
+      },
+    } as never)
+    ctxB.provide('sessionQuery', {
+      registerEventExtractor(eventType: string, descriptor: SessionEventExtractorDescriptor) {
+        extractorsB.set(eventType, descriptor)
+        return () => {
+          if (extractorsB.get(eventType) === descriptor) extractorsB.delete(eventType)
+        }
+      },
+    } as never)
+    await ctxB.plugin(SessionStore)
+    await ctxB.plugin(SessionProjectionRegistry)
+    await ctxB.plugin(AgentRegistry)
+    await ctxB.plugin(SystemPrompt)
+    await ctxB.plugin(ToolRuntime)
+    ctxB.provide('webServer', { register: () => () => {} } as never)
+    await ctxB.plugin(VoiceEdge, {
+      token: TOKEN,
+      path: '/voice-edge',
+      autoApprove: false,
+      maxBodyBytes: 1_048_576,
+      toolTimeoutMs: 60_000,
+      maxConversations: 32,
+    })
+    await Promise.resolve()
+
+    expect(searchContributorsB).toHaveLength(1)
+    expect(activityContributorsB).toHaveLength(1)
+    expect(extractorsB.has('voice-edge/sync')).toBe(true)
+    expect(extractorsB.has('voice-edge/model-event')).toBe(true)
+    expect(ctxB.sessionProjections.summaryKeys()).toContain('voiceEdgeActivity')
+  })
 })

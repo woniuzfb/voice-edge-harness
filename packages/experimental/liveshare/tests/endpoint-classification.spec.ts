@@ -26,4 +26,9 @@ describe('viewer endpoint classification', () => {
       .toThrow('liveshare: VIEWER_ENDPOINT_CLASSES must name exactly the same actions; '
         + 'missing []; unexpected ["newPlugin/endpoint"]')
   })
+
+  it('classifies session/searchEvents and session/preview as owner-only', () => {
+    expect(VIEWER_ENDPOINT_CLASSES['session/searchEvents']).toBe('owner-only')
+    expect(VIEWER_ENDPOINT_CLASSES['session/preview']).toBe('owner-only')
+  })
 })

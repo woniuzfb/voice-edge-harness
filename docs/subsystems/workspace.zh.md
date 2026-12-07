@@ -591,18 +591,54 @@ delete(id: WorkspaceId): Promise<boolean>
 insertBefore(id: WorkspaceId, beforeId?: WorkspaceId): Promise<readonly WorkspaceId[]>
 
 /**
+ * Read the current delete tombstone state for a session, or `undefined` when
+ * no delete or recovery is active for it.
+ * @param sessionId - The session to inspect.
+ * @returns the active tombstone state, or `undefined`.
+ */
+getSessionDeleteState(sessionId: SessionId): SessionDeleteState | undefined
+
+/**
+ * Read the current transient (`'archiving'`) or committed (`'archived'`)
+ * archive state for a session, or `undefined` when neither applies.
+ * @param sessionId - The session to inspect.
+ * @returns `'archiving'`, `'archived'`, or `undefined`.
+ */
+getSessionArchiveState(sessionId: SessionId): SessionArchiveState | undefined
+
+/**
+ * Verify whether `token` is the active recovery authorization token minted by
+ * an in-flight {@link recoverFailedDelete} call for `sessionId`.
+ * @param sessionId - The session being recovered.
+ * @param token - Candidate token supplied by a recovery consumer.
+ * @returns `true` only while that exact token authorizes recovery for `sessionId`.
+ */
+isValidRecoveryToken(sessionId: SessionId, token: unknown): boolean
+
+/**
+ * Controlled serialized recovery for a session stuck in `'delete-failed'`.
+ * Transitions the tombstone to `'recovering'`, mints a single-use recovery
+ * token for `recoverFn`, and clears the tombstone atomically only after
+ * `recoverFn` resolves. Refuses any session not in `'delete-failed'` or still
+ * recorded in durable `pendingSessionDeletes`.
+ * @param sessionId - The failed-delete session to recover.
+ * @param recoverFn - Recovery workflow authorized by the minted token.
+ * @returns the resolved value of `recoverFn`.
+ */
+recoverFailedDelete<T>( sessionId: SessionId, recoverFn: (recoveryToken: SessionDeleteRecoveryToken) => Promise<T>, ): Promise<T>
+
+/**
  * Archive one session durably. The session must exist (live or in session
- * persistence); its workspace accounting — or lack of one — is irrelevant.
+ * persistence) and must not be under a delete tombstone; its workspace
+ * accounting — or lack of one — is irrelevant.
  * Without `stopActivity` the session must also be inactive: the
- * `workspace/session-activity` waterfall is asked once, and any reported
- * activity rejects with {@link WorkspaceActiveSessionError} before anything
- * is written. With `stopActivity` the archive is written without an
- * activity check, and the `workspace/session-stop` providers are then asked
- * to stop the session's work: the durable archive set is what a provider's
- * `agent/pre-step` gate reads, so every wake the stops induce is already
- * blocked. Archiving drops the session's pin in the same durable write
- * (pinning and archival are mutually exclusive). An already archived id
- * resolves without writing, asking, or stopping.
+ * `workspace/session-activity` waterfall is asked once while the session is
+ * marked `'archiving'`, and any reported activity rejects with
+ * {@link WorkspaceActiveSessionError} before anything is written. With
+ * `stopActivity` the archive is written without an activity check, and the
+ * `workspace/session-stop` providers are then asked to stop the session's
+ * work. Archiving drops the session's pin in the same durable write.
+ * An already archived id resolves without writing, asking, or stopping.
  * @param sessionId - The session to archive.
  * @param options - Whether running work is stopped instead of refusing.
  * @returns resolution after durability, any stop requests, and follow-up admission.
@@ -615,7 +651,7 @@ archiveSession(sessionId: SessionId, options: ArchiveSessionOptions = {}): Promi
  * returns to its recorded position. Unarchiving runs no session-existence
  * check because removing an id cannot introduce an unknown one, so an
  * entry whose session is gone still resolves. An id that is not archived
- * resolves without writing.
+ * resolves without writing. Refuses sessions under a delete tombstone.
  * @param sessionId - The session to unarchive.
  * @returns resolution after durability.
  */
@@ -624,7 +660,8 @@ unarchiveSession(sessionId: SessionId): Promise<void>
 /**
  * Pin one session durably, prepending it to the registry-global pin set.
  * The session must exist (live or in session persistence) and must not be
- * archived. An already pinned id resolves without writing or reordering.
+ * archived, archiving, or under a delete tombstone. An already pinned id
+ * resolves without writing or reordering.
  * @param sessionId - The session to pin.
  * @returns resolution after durability.
  */
@@ -641,16 +678,16 @@ pinSession(sessionId: SessionId): Promise<void>
 unpinSession(sessionId: SessionId): Promise<void>
 
 /**
- * Delete one session's durable log and every registry reference to it.
- * Live sessions reject; an unknown id still clears any stale registry
- * references and resolves (delete is idempotent at the registry boundary).
- * The durable log is deleted first, so a mid-way failure leaves the log
- * recoverable through persistence rather than losing it while the registry
- * still lists it.
- * @param sessionId - The session to delete.
- * @returns resolution after durability.
+ * Delete one session and any `origin === 'subagent'` descendant tree in
+ * post-order (leaf-to-root), enforcing commit-boundary tombstones,
+ * zero-side-effect pre-checks before the first drain, and durable
+ * `pendingSessionDeletes` fail-closed recovery. Ordinary user forks
+ * (`origin !== 'subagent'`) are never cascaded.
+ * @param sessionId - The root session to delete.
+ * @param options - Optional agent disposal callbacks and drain timeout/signal.
+ * @returns structured deletion outcome.
  */
-deleteSession(sessionId: SessionId): Promise<void>
+deleteSession(sessionId: SessionId, options: DeleteSessionOptions = {}): Promise<DeleteSessionResult>
 
 /**
  * Resolve by canonical directory path without creating or mutating a
@@ -712,6 +749,24 @@ Admit optional follow-up work after durable archival and any stop requests. Disp
 
 Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
 
+<a id="workspacesession-delete-drain--parallel"></a>
+
+#### `workspace/session-delete-drain` — parallel
+
+Awaitable teardown and quiescence barrier dispatched for a session about to be durably deleted. Any listener rejection or timeout aborts deletion.
+
+```ts cordis-catalog
+/**
+ * Awaitable teardown and quiescence barrier dispatched for a session about
+ * to be durably deleted. Any listener rejection or timeout aborts deletion.
+ * @param request - Session being drained and the drain timeout signal.
+ * @mode parallel
+ */
+'workspace/session-delete-drain'(request: SessionDeleteDrainRequest): Promise<void> | void
+```
+
+Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
+
 <a id="workspacesession-deleted--emit"></a>
 
 #### `workspace/session-deleted` — emit
@@ -730,6 +785,24 @@ One session's durable log and every registry reference were deleted. Fires after
 ```
 
 Types: [SessionId](core.zh.md)
+
+Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
+
+<a id="workspacesession-purge-derived--parallel"></a>
+
+#### `workspace/session-purge-derived` — parallel
+
+Purge derived caches and search indexes for a session before deleting its durable source log. Any listener rejection aborts source deletion.
+
+```ts cordis-catalog
+/**
+ * Purge derived caches and search indexes for a session before deleting its
+ * durable source log. Any listener rejection aborts source deletion.
+ * @param request - Session whose derived state must be purged.
+ * @mode parallel
+ */
+'workspace/session-purge-derived'(request: SessionPurgeDerivedRequest): Promise<void> | void
+```
 
 Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
 

@@ -19,6 +19,7 @@ import type { Session, SessionId, SessionEvent, UserMessage } from '@deepseek-ai
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionObservation, SessionQueryEngine } from '@deepseek-ai/dsh-session-query'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
+import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
 import {
   appendDelegatedPolicyOverrides, applyChildComposition, captureDelegatedPolicyOverrides,
   childSessionMeta, resolveChildAgentOptions, resolveChildDepth,
@@ -118,6 +119,8 @@ type MaterializeInputs = MaterializeBase & (
  */
 interface Materialization {
   readonly root: Agent
+  childId?: SessionId | undefined
+  ancestors?: readonly SessionId[] | undefined
   readonly settled: Promise<void>
   readonly controller: AbortController
 }
@@ -171,6 +174,9 @@ export class SubagentManager {
       const activation = this.resident.get(agent.id)
       return activation !== undefined && activationAgent(activation) === agent ? activation.ancestors : undefined
     }, session => host.identityOf(session))
+    ctx.on('workspace/session-delete-drain', async ({ sessionId, signal }) => {
+      await this.drainForDelete(sessionId, signal)
+    })
     ctx.on('agent/disposed', ({ agent }) => {
       this.closingRoots.delete(agent)
       const activation = this.resident.get(agent.id)
@@ -298,6 +304,55 @@ export class SubagentManager {
   }
 
   /**
+   * Establish a quiescence barrier for durable session deletion: abort and
+   * await all matching in-flight materializations, and silently stop both
+   * `local` and `external` resident activations under `targetId` without
+   * adding to `closingRoots`.
+   * @param targetId - session id being deleted.
+   * @param signal - abort/timeout signal bounding the drain.
+   */
+  async drainForDelete(targetId: SessionId, signal: AbortSignal): Promise<void> {
+    const matchesMaterialization = (item: Materialization): boolean =>
+      item.root.id === targetId
+      || item.childId === targetId
+      || item.ancestors?.includes(targetId) === true
+    const matchesActivation = (item: Activation): boolean =>
+      item.root.id === targetId
+      || item.childId === targetId
+      || item.ancestors.includes(targetId)
+
+    for (;;) {
+      signal.throwIfAborted()
+      const pending = [...this.materializations].filter(matchesMaterialization)
+      for (const item of pending) item.controller.abort()
+      const targets = [...this.resident.values()].filter(matchesActivation)
+      if (pending.length === 0 && targets.length === 0) return
+
+      const disposal = targets.length > 0
+        ? this.disposeRoots(targets, 'scoped activation(s)')
+        : Promise.resolve()
+      const allSettled = Promise.allSettled([disposal, ...pending.map(item => item.settled)])
+      const [disposed] = await new Promise<PromiseSettledResult<void>[]>((resolve, reject) => {
+        const onAbort = (): void => {
+          reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        allSettled.then(
+          (results) => {
+            signal.removeEventListener('abort', onAbort)
+            resolve(results)
+          },
+          (error: unknown) => {
+            signal.removeEventListener('abort', onAbort)
+            reject(error instanceof Error ? error : new Error(String(error)))
+          },
+        )
+      })
+      if (disposed?.status === 'rejected') throw disposed.reason
+    }
+  }
+
+  /**
    * Start one continuable background child and resolve at initial inbox acceptance.
    * Every earlier failure disposes any created handle and rolls back Activation
    * and its capacity slot without returning either id.
@@ -330,9 +385,11 @@ export class SubagentManager {
     path: string | undefined,
   ): Promise<SubagentActivation & { messageId: MessageId }> {
     const parent = spec.parent
-    return this.trackStartup(ancestry.root, spec.signal, async (signal) => {
+    return this.trackStartup(ancestry.root, spec.signal, async (signal, materialization) => {
       const persistence = spec.delivery === 'caller' ? this.ctx.get('sessionPersistence') : this.requirePersistence()
       const childId = spec.childId ?? brandString<SessionId>(randomUUID())
+      materialization.childId = childId
+      materialization.ancestors = ancestry.ancestors
       this.assertChildIdAvailable(childId)
       const childDepth = resolveChildDepth(parent, spec.maxDepth)
       // Snapshot before any await: invalid descriptor JSON rejects the call
@@ -569,6 +626,7 @@ export class SubagentManager {
     const root = this.rootOf(sender)
     if (sender.id === targetId) throw new SubagentError('send_message requires another agent in the subagent tree', 'UNAUTHORIZED')
     this.assertAdmitting(sender)
+    this.assertNotTombstoned([targetId])
     const message = createAgentMessage(sender, agentAddress(this.pathOf(sender, root), sender.id), content)
     const activation = this.resident.get(sender.id)
     return this.deliverToMember(root, targetId, [...message.content], {
@@ -632,11 +690,13 @@ export class SubagentManager {
     options: Pick<ChildDeliveryOptions, 'delivery' | 'source' | 'signal'>,
   ): Promise<MessageId> {
     options.signal.throwIfAborted()
+    this.assertNotTombstoned([childId])
     let root = this.resident.get(childId)?.root
     if (root === undefined) {
       using source = await this.observeContinuation(childId, options.signal)
       ;({ root } = await this.resolveCreationAncestry(source, options.signal))
     }
+    this.assertNotTombstoned([childId, root.id, ...(this.resident.get(childId)?.ancestors ?? [])])
     return this.deliverToMember(root, childId, content, options)
   }
 
@@ -686,11 +746,31 @@ export class SubagentManager {
     else parent.followup(message)
   }
 
+  /** Reject admission when any session in `ids` carries an active delete tombstone. */
+  private assertNotTombstoned(ids: readonly SessionId[]): void {
+    const registry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+    if (registry === undefined) return
+    for (const id of ids) {
+      const state = registry.getSessionDeleteState?.(id)
+      if (state !== undefined) {
+        throw new SubagentError(
+          `session "${id}" is being deleted (${state}); the operation was not admitted`,
+          'DRAINING',
+        )
+      }
+    }
+  }
+
   /**
    * Reject new work from closing members or subagent trees.
    * @param agent - exact live caller whose instance and subagent tree must admit work.
    */
   private assertAdmitting(agent: Agent): void {
+    this.assertNotTombstoned([
+      agent.id,
+      this.rootOf(agent).id,
+      ...(this.resident.get(agent.id)?.ancestors ?? []),
+    ])
     const closing = this.closingTeardownFor(agent)
     if (closing === undefined) {
       if (this.resident.get(agent.id)?.closing !== undefined) {
@@ -723,14 +803,25 @@ export class SubagentManager {
   }
 
   /** Keep subagent tree shutdown and host waits joined to preparation, publication, and rollback. */
-  private trackStartup<T>(root: Agent, signal: AbortSignal, start: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private trackStartup<T>(
+    root: Agent,
+    signal: AbortSignal,
+    start: (signal: AbortSignal, materialization: Materialization) => Promise<T>,
+    initial?: { readonly childId?: SessionId; readonly ancestors?: readonly SessionId[] },
+  ): Promise<T> {
     this.assertAdmitting(root)
     signal.throwIfAborted()
     const settled = Promise.withResolvers<void>()
     const controller = new AbortController()
-    const materialization: Materialization = { root, settled: settled.promise, controller }
+    const materialization: Materialization = {
+      root,
+      childId: initial?.childId,
+      ancestors: initial?.ancestors,
+      settled: settled.promise,
+      controller,
+    }
     this.materializations.add(materialization)
-    return start(AbortSignal.any([signal, controller.signal])).catch((error: unknown) => {
+    return start(AbortSignal.any([signal, controller.signal]), materialization).catch((error: unknown) => {
       if (error instanceof Error && error.name === 'AbortError') this.assertAdmitting(root)
       throw error
     }).finally(() => {
@@ -1118,6 +1209,16 @@ export class SubagentManager {
   /** Deliver the captured execution result to the durable direct parent after cleanup. */
   private notifySettlement(activation: Activation, terminal: SubagentResult): void {
     if (!activation.accepted || activation.delivery === 'caller') return
+    const registry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+    if (
+      registry !== undefined
+      && (
+        registry.getSessionDeleteState?.(activation.childId) !== undefined
+        || activation.ancestors.some(id => registry.getSessionDeleteState?.(id) !== undefined)
+      )
+    ) {
+      return
+    }
     try {
       const parentId = activation.ancestors.at(-1) as SessionId
       const parent = this.ctx.agents.get(parentId)
@@ -1212,9 +1313,11 @@ export class SubagentManager {
 
   /** Reconstruct only the target under its subagent tree root; the caller owns acceptance or rollback. */
   private async restoreTarget(root: Agent, childId: SessionId, signal: AbortSignal): Promise<Activation> {
-    return this.trackStartup(root, signal, async (signal) => {
+    this.assertNotTombstoned([childId, root.id])
+    return this.trackStartup(root, signal, async (signal, materialization) => {
       using source = await this.observeContinuation(childId, signal)
       this.assertAdmitting(root)
+      this.assertNotTombstoned([childId, root.id])
       const ownEvents = source.events.slice(source.inheritedEventCount)
       const descriptor = foldSubagentDescriptor(ownEvents)
       if (descriptor === undefined || descriptor.mode !== 'continuable') {
@@ -1224,6 +1327,8 @@ export class SubagentManager {
         )
       }
       const { ancestors, path } = await this.resolveCreationAncestry(source, signal, root)
+      materialization.ancestors = ancestors
+      this.assertNotTombstoned([childId, root.id, ...ancestors])
       let activation: Activation
       try {
         const projectedPreset = source.projections?.values.agentPreset
@@ -1258,7 +1363,7 @@ export class SubagentManager {
         throw new SubagentError(`subagent "${childId}" is unavailable`, 'NOT_RESUMABLE', { cause: error })
       }
       return activation
-    })
+    }, { childId })
   }
 
   /** Admit a materialized child, commit its creation fact, and release it on failure. */

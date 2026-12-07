@@ -452,6 +452,13 @@ function makeHarness(
     read: () => savedScroll,
   }
   const forkAt = vi.fn()
+  const pendingFocus = createSnapshotStore<ReturnType<ChatViewSlotProps['consumeFocus']>>(null)
+  const consumeFocus = vi.fn(() => {
+    const current = pendingFocus.getSnapshot()
+    if (current === null || current.sessionId !== SID) return null
+    pendingFocus.set(null)
+    return current
+  })
   // Rows and the harness must observe the same chat-store instance.
   const chat = createChatStore().create()
   const transcriptView = createSnapshotStore<TranscriptViewMode>('compact')
@@ -564,6 +571,8 @@ function makeHarness(
     useInteractionIds: bindSnapshotSelector(createSnapshotStore<readonly string[]>([])),
     dispatchInteraction: () => null,
     usePresentation: bindSnapshotSelector(derivePresentationPolicy(transcriptView, collapseTiming, foldedReplies)),
+    usePendingFocus: bindSnapshotSelector(pendingFocus),
+    consumeFocus,
     // The fixture implements the concrete flow dispatch behind the generic slot signature.
     renderSlot: renderSlot as ChatViewSlotProps['renderSlot'],
     SessionProvider: SessionProviderStub,
@@ -606,7 +615,8 @@ function makeHarness(
     setConnection: (state: ConnectionState) => { connection.set(state) },
     openFile, openUserFile, loadOlder, consumeOlder, prepareOlder, loadThrough, openView,
     setOutline: (value: unknown) => { outlineValue = value },
-    chatScroll, forkAt, toolOwners, fenceCalls,
+    chatScroll, forkAt, toolOwners, fenceCalls, consumeFocus,
+    setPendingFocus: (value: ReturnType<ChatViewSlotProps['consumeFocus']>) => { pendingFocus.set(value) },
     setPerformanceUsage: (mode: 'compact' | 'detailed') => { performanceUsage.set(mode) },
     setGrouped: (value: ConversationGroupedView<ProcessGroupData> | undefined) => {
       grouped = value
@@ -5258,4 +5268,84 @@ it('does not infer menu targets from links or data attributes inside a plugin fl
   fireEvent.contextMenu(view.getByRole('button', { name: 'Custom target' }))
   expect(custom).toHaveBeenCalledOnce()
   expect(h.props.resolveFilePath).not.toHaveBeenCalled()
+})
+
+describe('ChatView pendingFocus handoff, folded turn-process expansion, and in-session match jump bar', () => {
+  it('consumes pendingFocus on open, expands a folded turn-process member before scrolling, and highlights the seat', async () => {
+    const h = makeHarness({
+      nodes: [
+        userInTurn(1, 'question', 1),
+        assistant(2, 'intermediate step', 1, 1),
+        assistant(3, 'final answer', 1, 2),
+      ],
+      turnTimings: new Map([[1, { startTime: 0, endTime: 1_000 }]]),
+      turnEnds: new Map([[1, 4]]),
+    })
+    h.setTranscriptView('compact')
+    h.setFoldedReplies('final')
+    h.setPendingFocus({ sessionId: SID, focusSeq: 2 })
+
+    const setOpenSpy = vi.spyOn(h.props.actions, 'setTurnProcessOpen')
+    const view = render(<h.ChatView {...h.props} />)
+
+    await waitFor(() => {
+      expect(h.consumeFocus).toHaveBeenCalledOnce()
+    })
+    await waitFor(() => {
+      expect(setOpenSpy).toHaveBeenCalledWith(1, 2, true)
+    })
+    await waitFor(() => {
+      const seat = view.container.querySelector<HTMLElement>('[data-chat-anchor-seq="2"]')
+      expect(seat).not.toBeNull()
+      expect(seat?.hasAttribute('hidden')).toBe(false)
+      expect(seat?.hasAttribute('data-chat-highlighted')).toBe(true)
+    })
+  })
+
+  it('shows the in-session match jump bar, calls searchEvents with queryMode terms, and steps between hits', async () => {
+    const searchEvents = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        items: [
+          { seq: 1, eventType: 'user', time: 1_000, snippet: 'alpha first', matchRanges: [{ start: 0, end: 5 }] },
+          { seq: 3, eventType: 'assistant', time: 3_000, snippet: 'alpha second', matchRanges: [{ start: 0, end: 5 }] },
+        ],
+        hasMore: false,
+      },
+    }))
+    const h = makeHarness({
+      nodes: [
+        userInTurn(1, 'alpha first', 1),
+        assistant(3, 'alpha second', 1, 1),
+      ],
+      turnTimings: new Map([[1, { startTime: 0, endTime: 4_000 }]]),
+      turnEnds: new Map([[1, 4]]),
+    })
+    h.setPendingFocus({ sessionId: SID, focusSeq: 1, highlightQuery: 'alpha' })
+
+    const view = render(<h.ChatView {...h.props} searchEvents={searchEvents} />)
+
+    await waitFor(() => {
+      expect(searchEvents).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: SID, query: 'alpha', queryMode: 'terms' }),
+        expect.any(AbortSignal),
+      )
+    })
+    await waitFor(() => {
+      expect(view.getByText('1 / 2')).toBeTruthy()
+    })
+
+    const firstSeat = view.container.querySelector<HTMLElement>('[data-chat-anchor-seq="1"]')
+    expect(firstSeat?.hasAttribute('data-chat-highlighted')).toBe(true)
+
+    fireEvent.click(view.getByRole('button', { name: zh['chat.searchJump.next'] }))
+    await waitFor(() => {
+      expect(view.getByText('2 / 2')).toBeTruthy()
+      const secondSeat = view.container.querySelector<HTMLElement>('[data-chat-anchor-seq="3"]')
+      expect(secondSeat?.hasAttribute('data-chat-highlighted')).toBe(true)
+    })
+
+    fireEvent.click(view.getByRole('button', { name: zh['chat.searchJump.close'] }))
+    expect(view.queryByRole('region', { name: zh['chat.searchJump.label'] })).toBeNull()
+  })
 })

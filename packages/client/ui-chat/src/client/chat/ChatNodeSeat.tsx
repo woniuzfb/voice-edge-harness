@@ -25,6 +25,7 @@ interface ChatNodeSeatProps extends ChatNodeOwnerProps {
   readonly t: ChatFlowSlotProps['t']
   readonly useChatNodeBottom: ChatFlowSlotProps['useChatNodeBottom']
   readonly deferCollapse: boolean
+  readonly highlightNodeKey?: string | null
   readonly useGroupAction: ChatFlowSlotProps['useGroupAction']
 }
 
@@ -50,7 +51,7 @@ function turnOf(node: ChatNode | undefined): number | undefined {
 export const ChatNodeSeat = memo(function ChatNodeSeat({
   nodeKey, groupPart, useChatNode, useChatNodeProcess, usePresentation,
   cwd, openFile, inspectCall, forkAt,
-  loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, useGroupAction,
+  loadImage, useStore, actions, renderSlot, t, useChatNodeBottom, deferCollapse, highlightNodeKey, useGroupAction,
 }: ChatNodeSeatProps) {
   const bottom = useChatNodeBottom(nodeKey)
   const node = useChatNode(nodeKey)
@@ -149,17 +150,20 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   // distribute an object containing a union into a union of objects itself.
   const routedOwner = { ...owner, node: routedNode } as RoutedChatNodeOwner
   const flowKey = groupPart === undefined || groupPart === 'response' ? routedNode.key : JSON.stringify([routedNode.key, groupPart])
+  const highlighted = highlightNodeKey != null && (highlightNodeKey === routedNode.key || highlightNodeKey === flowKey)
   return (
     <div
       ref={wrapperRef}
-      className={css.flowItem}
+      className={highlighted ? `${css.flowItem} ${css.flowItemHighlighted}` : css.flowItem}
       data-chat-anchor-key={flowKey}
+      data-chat-anchor-seq={routedNode.anchorSeq}
       data-chat-flow-key={flowKey}
       data-chat-paging-anchor={routedNode.kind !== 'turn-process' || undefined}
       data-chat-node-key={routedNode.key}
       data-chat-group-part={groupPart}
       data-chat-flow-kind={routedNode.kind}
       data-chat-turn={turn}
+      data-chat-highlighted={highlighted || undefined}
       data-turn-process-member={processMember || undefined}
       data-turn-process-hidden={processHidden || undefined}
     >

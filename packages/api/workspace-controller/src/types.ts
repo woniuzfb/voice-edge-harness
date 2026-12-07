@@ -6,11 +6,22 @@
  */
 
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionActivity, WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import type {
+  DeleteSessionFailure,
+  SessionActivity,
+  SessionDeleteState,
+  WorkspaceId,
+} from '@deepseek-ai/dsh-workspace/types'
 
 export type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 export type {
-  SessionActivity, SessionActivityItem, SessionActivityKind, SessionActivityKindMap,
+  DeleteSessionFailure,
+  SessionActivity,
+  SessionActivityItem,
+  SessionActivityKind,
+  SessionActivityKindMap,
+  SessionArchiveState,
+  SessionDeleteState,
 } from '@deepseek-ai/dsh-workspace/types'
 export type { DirectoryEntry, DirectoryListing } from '@deepseek-ai/dsh-host-directory-picker/types'
 
@@ -47,6 +58,16 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     /** The Session cannot be deleted because it is currently live without a disposable handle. */
     'workspace/session-live': {
       readonly sessionId: SessionId
+    }
+    /** The Session is currently under a delete tombstone and cannot be modified or deleted concurrently. */
+    'workspace/session-deleting': {
+      readonly sessionId: SessionId
+      readonly state?: SessionDeleteState
+    }
+    /** Permanent deletion of the Session failed before committing. */
+    'workspace/session-delete-failed': {
+      readonly sessionId: SessionId
+      readonly code?: string
     }
     /** The Session or its anchor is not in the Workspace's manual order. */
     'workspace/move-invalid': {
@@ -102,9 +123,18 @@ export interface WorkspaceDeleteSessionRequest {
   readonly sessionId: SessionId
 }
 
-/** Receipt after one Session is permanently deleted. */
+/** Receipt after one Session (and any subagent descendants) deletion attempt. */
 export interface WorkspaceDeleteSessionValue {
-  readonly deleted: true
+  /** True when the target Session and every descendant were permanently deleted; false on partial failure. */
+  readonly deleted: boolean
+  /** Session ids permanently deleted during this operation (post-order, leaves before root). */
+  readonly deletedIds?: readonly SessionId[]
+  /** True when cascade deletion stopped after deleting a subset of descendants. */
+  readonly partial?: boolean
+  /** Structured failure details for the node that stopped cascade deletion. */
+  readonly failed?: DeleteSessionFailure
+  /** Session ids that were not deleted (including the failed node and its ancestors). */
+  readonly remainingIds?: readonly SessionId[]
 }
 
 /** DOM-insertBefore-like Workspace order mutation. */

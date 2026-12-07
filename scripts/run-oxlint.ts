@@ -5,19 +5,42 @@ import { fileURLToPath } from 'node:url'
 import { defaultParallelism } from './parallelism.ts'
 
 const oxlintCli = fileURLToPath(new URL('../node_modules/oxlint/bin/oxlint', import.meta.url))
+const defaultOxlintConfig = fileURLToPath(new URL('../.oxlintrc.json', import.meta.url))
 const MAX_CAPTURED_OUTPUT_BYTES = 64 * 1024 * 1024
 const FIX_FLAGS = new Set(['--fix', '--fix-dangerously', '--fix-suggestions'])
+const META_FLAGS = new Set(['--help', '-h', '--version', '-V', '--init'])
+
+function optionArgs(args: readonly string[]): readonly string[] {
+  const separator = args.indexOf('--')
+  return separator === -1 ? args : args.slice(0, separator)
+}
 
 function isFixInvocation(args: readonly string[]): boolean {
-  return args.some(arg => FIX_FLAGS.has(arg))
+  return optionArgs(args).some(arg => FIX_FLAGS.has(arg))
+}
+
+function isMetaFlag(args: readonly string[]): boolean {
+  return optionArgs(args).some(arg => META_FLAGS.has(arg))
+}
+
+function hasConfigFlag(args: readonly string[]): boolean {
+  return optionArgs(args).some(arg =>
+    arg === '-c'
+    || arg.startsWith('-c=')
+    || arg === '--config'
+    || arg.startsWith('--config='))
 }
 
 function hasOutputFormat(args: readonly string[]): boolean {
-  return args.some(arg =>
+  return optionArgs(args).some(arg =>
     arg === '-f'
     || arg.startsWith('-f=')
     || arg === '--format'
     || arg.startsWith('--format='))
+}
+
+function hasThreadsFlag(args: readonly string[]): boolean {
+  return optionArgs(args).some(arg => arg === '--threads' || arg.startsWith('--threads='))
 }
 
 /** Complete Oxlint child-process arguments and environment. */
@@ -27,7 +50,8 @@ export interface OxlintInvocation {
 }
 
 /**
- * Apply the repository worker bound to both Oxlint backends.
+ * Apply the repository root config default and worker bound to both Oxlint backends.
+ * Prepends `--config <repo-root>/.oxlintrc.json` unless the caller already passed `-c`/`--config` or a meta flag.
  * `DSH_OXLINT_THREADS` selects the bound; without it, CI keeps Oxlint's own default and other runs use the
  * [local worker budget](./parallelism.ts). A caller's own `--threads` without `DSH_OXLINT_THREADS` passes through.
  * @param args - Oxlint CLI arguments requested by the caller.
@@ -40,8 +64,13 @@ export function resolveOxlintInvocation(
   env: NodeJS.ProcessEnv,
   cpus: number = availableParallelism(),
 ): OxlintInvocation {
-  const resolvedArgs = [...args]
-  if (env.CI === 'true' && !hasOutputFormat(args)) resolvedArgs.push('--format=default')
+  const injectedArgs: string[] = []
+  if (!hasConfigFlag(args) && !isMetaFlag(args)) {
+    injectedArgs.push('--config', defaultOxlintConfig)
+  }
+  if (env.CI === 'true' && !hasOutputFormat(args)) {
+    injectedArgs.push('--format=default')
+  }
   const raw = env.DSH_OXLINT_THREADS
   const explicit = raw !== undefined && raw !== ''
   if (explicit) {
@@ -50,14 +79,15 @@ export function resolveOxlintInvocation(
       throw new Error(`run-oxlint: DSH_OXLINT_THREADS must be a positive integer, got ${JSON.stringify(raw)}.`)
     }
   }
-  if (args.some(arg => arg === '--threads' || arg.startsWith('--threads='))) {
+  if (hasThreadsFlag(args)) {
     if (explicit) throw new Error('run-oxlint: use DSH_OXLINT_THREADS instead of passing --threads directly.')
-    return { args: resolvedArgs, env: { ...env } }
+    return { args: [...injectedArgs, ...args], env: { ...env } }
   }
-  if (!explicit && env.CI === 'true') return { args: resolvedArgs, env: { ...env } }
+  if (!explicit && env.CI === 'true') return { args: [...injectedArgs, ...args], env: { ...env } }
   const threads = explicit ? raw : String(defaultParallelism(env, cpus))
+  injectedArgs.push(`--threads=${threads}`)
   return {
-    args: [...resolvedArgs, `--threads=${threads}`],
+    args: [...injectedArgs, ...args],
     env: { ...env, GOMAXPROCS: threads },
   }
 }

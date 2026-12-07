@@ -101,6 +101,11 @@ export interface SessionInspection extends SessionStorageMetadata {
 export interface SessionPersistenceOpenOptions {
   /** Optional cancellation observed before backend work starts. */
   readonly signal?: AbortSignal
+  /**
+   * Whether the backend may read from or populate its in-memory cold-log memo
+   * during this open and subsequent reads on the returned handle. Defaults to `true`.
+   */
+  readonly memoize?: boolean
 }
 
 /** Options for {@link SessionPersistence.stat}. */

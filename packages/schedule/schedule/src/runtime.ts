@@ -296,9 +296,13 @@ export class ScheduleRuntime {
     return anchor + interval
   }
 
-  /** Whether the Workspace registry lists this Session as archived; without a registry, no Session is archived. */
+  /** Whether the Workspace registry blocks this Session via archive or delete tombstone. */
   private archived(sessionId: SessionIdType): boolean {
-    return this.ctx.get('workspaceRegistry')?.archivedSessionIds.includes(sessionId) ?? false
+    const registry = this.ctx.get('workspaceRegistry')
+    if (registry === undefined) return false
+    return hasDeleteState(registry, sessionId)
+      || hasArchiveState(registry, sessionId)
+      || registry.archivedSessionIds.includes(sessionId)
   }
 
   /**
@@ -500,4 +504,20 @@ export class ScheduleRuntime {
       this.ctx.logger.warn(`schedule: Session ${agent.id} was not named: ${String(error)}`)
     }
   }
+}
+
+/** Check delete tombstone state while remaining tolerant of partial test registry stubs. */
+function hasDeleteState(
+  registry: { getSessionDeleteState?(id: SessionIdType): string | undefined },
+  id: SessionIdType,
+): boolean {
+  return registry.getSessionDeleteState?.(id) !== undefined
+}
+
+/** Check transient archive state while remaining tolerant of partial test registry stubs. */
+function hasArchiveState(
+  registry: { getSessionArchiveState?(id: SessionIdType): string | undefined },
+  id: SessionIdType,
+): boolean {
+  return registry.getSessionArchiveState?.(id) !== undefined
 }

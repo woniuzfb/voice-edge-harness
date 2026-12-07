@@ -724,3 +724,129 @@ it('rejects a disposed parent before starting provider execution', async () => {
   })).rejects.toMatchObject({ code: 'UNAUTHORIZED' })
   expect(provider.startCount).toBe(0)
 })
+
+describe('workspace/session-delete-drain and delete tombstone barriers', () => {
+  it('silently stops resident activations without poisoning closingRoots, blocks tombstoned settlement notices, rejects tombstoned prompt, and isolates ordinary forks', async () => {
+    const { ctx, subagents } = await service()
+    const rootHandle = await ctx.agents.create({ sessionId: SessionId('drain-root') })
+    const forkHandle = await ctx.agents.create({
+      sessionId: SessionId('drain-ordinary-fork'),
+      meta: { parentSession: rootHandle.agent.id },
+    })
+
+    const tombstoned = new Set<SessionId>()
+    ctx.provide('workspaceRegistry', {
+      archivedSessionIds: [],
+      getSessionDeleteState: (id: SessionId) => (tombstoned.has(id) ? 'deleting' : undefined),
+    } as never)
+
+    const rootSendSpy = vi.spyOn(rootHandle.agent, 'send')
+    const rootFollowupSpy = vi.spyOn(rootHandle.agent, 'followup')
+    const rootSteerSpy = vi.spyOn(rootHandle.agent, 'steer')
+    const rootInjectSpy = vi.spyOn(rootHandle.agent, 'inject')
+
+    const runResult = Promise.withResolvers<SubagentResult>()
+    const disposedRuns: SessionId[] = []
+    let runCounter = 0
+    subagents.registerProvider({
+      name: 'gated-ext',
+      capabilities: ALL_CAPS,
+      inheritsParentContext: false,
+      async start() {
+        runCounter += 1
+        const childId = SessionId(`ext-child-${runCounter}`)
+        return {
+          id: childId,
+          result: runCounter === 1
+            ? runResult.promise
+            : Promise.resolve({ output: [{ type: 'text', text: 'after-drain' }], stopReason: 'completed' }),
+          async dispose() {
+            disposedRuns.push(childId)
+            if (runCounter === 1) {
+              runResult.resolve({ output: [{ type: 'text', text: 'stopped' }], stopReason: 'aborted' })
+            }
+          },
+        }
+      },
+    })
+
+    // Start a resident activation under root with parent delivery and an unrelated activation under an ordinary fork
+    const rootActivation = await subagents.startActivation({
+      provider: 'gated-ext',
+      label: 'worker',
+      delivery: 'parent',
+      parent: rootHandle.agent,
+      prompt: [{ type: 'text', text: 'work' }],
+      signal: new AbortController().signal,
+    })
+    const forkRunResult = Promise.withResolvers<SubagentResult>()
+    const forkDisposed = vi.fn(async () => {
+      forkRunResult.resolve({ output: [], stopReason: 'aborted' })
+    })
+    subagents.registerProvider({
+      name: 'fork-ext',
+      capabilities: ALL_CAPS,
+      inheritsParentContext: false,
+      async start() {
+        return {
+          id: SessionId('fork-child-1'),
+          result: forkRunResult.promise,
+          dispose: forkDisposed,
+        }
+      },
+    })
+    const forkActivation = await subagents.startActivation({
+      provider: 'fork-ext',
+      label: 'fork-worker',
+      delivery: 'caller',
+      parent: forkHandle.agent,
+      prompt: [{ type: 'text', text: 'fork work' }],
+      signal: new AbortController().signal,
+    })
+
+    // Mark root tombstoned and drain it:
+    // 1. Resident activation under root must be stopped and disposed.
+    // 2. Settlement notice to tombstoned ancestor must be suppressed.
+    // 3. Ordinary fork's activation must remain 100% isolated (untouched).
+    tombstoned.add(rootHandle.agent.id)
+    await ctx.parallel('workspace/session-delete-drain', {
+      sessionId: rootHandle.agent.id,
+      signal: new AbortController().signal,
+    })
+    await Promise.allSettled([rootActivation.result])
+
+    expect(disposedRuns).toEqual([rootActivation.childId])
+    expect(rootSendSpy).not.toHaveBeenCalled()
+    expect(rootFollowupSpy).not.toHaveBeenCalled()
+    expect(rootSteerSpy).not.toHaveBeenCalled()
+    expect(rootInjectSpy).not.toHaveBeenCalled()
+    expect(forkDisposed).not.toHaveBeenCalled()
+
+    // @Remote('prompt') must reject when target childSessionId is tombstoned
+    tombstoned.add(rootActivation.childId)
+    await expect(subagents.prompt({
+      childSessionId: rootActivation.childId,
+      delivery: 'queue',
+      content: [{ type: 'text', text: 'hello' }],
+      requestId: 'req-tombstoned' as never,
+    }, new AbortController().signal)).rejects.toMatchObject({
+      code: 'subagent/delivery-unavailable',
+    })
+
+    // Clearing tombstone proves drainForDelete did NOT add root to closingRoots (admission still works)
+    tombstoned.delete(rootHandle.agent.id)
+    const afterDrain = await subagents.startActivation({
+      provider: 'gated-ext',
+      label: 'after',
+      delivery: 'caller',
+      parent: rootHandle.agent,
+      prompt: [{ type: 'text', text: 'post-drain' }],
+      signal: new AbortController().signal,
+    })
+    await expect(afterDrain.result).resolves.toMatchObject({ stopReason: 'completed' })
+
+    // Clean up fork activation
+    forkRunResult.resolve({ output: [{ type: 'text', text: 'done' }], stopReason: 'completed' })
+    await expect(forkActivation.result).resolves.toMatchObject({ stopReason: 'completed' })
+  })
+})

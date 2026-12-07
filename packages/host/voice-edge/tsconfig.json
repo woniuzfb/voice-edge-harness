@@ -49,6 +49,15 @@
     },
     {
       "path": "../../util/values"
+    },
+    {
+      "path": "../../api/session-controller/tsconfig.host.json"
+    },
+    {
+      "path": "../../session-query/session-query"
+    },
+    {
+      "path": "../../workspace/workspace"
     }
   ]
 }

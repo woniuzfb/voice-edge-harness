@@ -424,3 +424,89 @@
   margin: 0;
   width: max-content;
 }
+
+/* Temporary focus/search highlight on a landed ChatNodeSeat. */
+.flowItemHighlighted {
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary) 40%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .flowItemHighlighted {
+    animation: chat-node-highlight 2.4s ease-out;
+  }
+}
+
+@keyframes chat-node-highlight {
+  0% {
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary) 22%, transparent);
+  }
+  70% {
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 1px transparent;
+  }
+}
+
+/* Lightweight in-session match navigation bar shown after search focus handoff. */
+.searchJumpBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-l2, var(--dsw-alias-bg-l1));
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.searchJumpQuery {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  font-weight: 500;
+}
+
+.searchJumpActions {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+}
+
+.searchJumpCount {
+  font-variant-numeric: tabular-nums;
+  margin-right: 4px;
+}
+
+.searchJumpButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0.5px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1));
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+.searchJumpButton:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .searchJumpButton:not(:disabled):hover {
+    background: var(--dsw-alias-interactive-bg-hover-solid);
+  }
+}

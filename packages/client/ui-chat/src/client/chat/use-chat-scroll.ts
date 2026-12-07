@@ -30,7 +30,9 @@ interface ChatScrollState extends ChatReadingState {
   readonly listRef: RefObject<HTMLDivElement>
   readonly columnRef: RefObject<HTMLDivElement>
   readonly busyTurn: number | null
+  readonly highlightNodeKey: string | null
   readonly navigateToTurn: ChatNavigation['navigateToTurn']
+  readonly navigateToSeq: ChatNavigation['navigateToSeq']
   readonly loadEarlier: ChatNavigation['loadEarlier']
   readonly historyInputHeld: boolean
   readonly historyProcessing: boolean
@@ -51,15 +53,22 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   const {
     isOpen, order, firstSeq, lastKey, lastIsUser, steeringId, submissionId, submissionSteers, running,
     deferCompletedTurns, loadedTurns, chatScroll, hasMore, loadingOlder, historyLoadStatus,
-    loadOlder, consumeOlder, loadThrough, transcriptView,
+    loadOlder, consumeOlder, loadThrough, resolveSeqTarget, openTurnProcess, transcriptView,
   } = input
   const { viewport, listRef, columnRef } = useChatViewport()
   const [historyInputHeld, setHistoryInputHeld] = useState(false)
   const { reading, state } = useChatReading(viewport, chatScroll, loadedTurns.at(-1)?.turn ?? null)
   const navigationInput = useMemo(() => ({
     firstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
-  }), [firstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough])
-  const { navigation, busyTurn, historyPending, historyProcessing } = useChatNavigation(viewport, reading, navigationInput)
+    ...(resolveSeqTarget === undefined ? {} : { resolveSeqTarget }),
+    ...(openTurnProcess === undefined ? {} : { openTurnProcess }),
+  }), [
+    firstSeq, loadingOlder, hasMore, historyLoadStatus, isOpen, loadOlder, consumeOlder, loadThrough,
+    resolveSeqTarget, openTurnProcess,
+  ])
+  const { navigation, busyTurn, historyPending, historyProcessing, highlightNodeKey } = useChatNavigation(
+    viewport, reading, navigationInput,
+  )
   const content = useRef<{ input: ChatScrollInput; applied: ChatScrollInput | null; opened: boolean }>({
     input, applied: null, opened: false,
   })
@@ -197,8 +206,9 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
   }, [navigation, reading, cancelPendingFollow])
 
   return {
-    listRef, columnRef, ...state, busyTurn, motion: viewport.motion,
+    listRef, columnRef, ...state, busyTurn, highlightNodeKey, motion: viewport.motion,
     navigateToTurn: navigation.navigateToTurn,
+    navigateToSeq: navigation.navigateToSeq,
     loadEarlier: navigation.loadEarlier,
     historyPending,
     historyProcessing,

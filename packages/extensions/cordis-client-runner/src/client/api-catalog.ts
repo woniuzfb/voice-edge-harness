@@ -207,9 +207,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'completion of the current or newly started refresh.',
       },
       {
-        signature: 'search( query: string, signal: AbortSignal, ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>>',
+        signature: 'search( query: string, signal: AbortSignal, options?: Omit<SessionSearchRequest, \'query\'>, ): Promise<RemoteResult<SessionSearchValue>>',
         description: 'Search the Host\'s visible message-content index. Results stay request-local; the list snapshot remains the metadata authority.',
-        parameters: [{ name: 'query', description: 'non-blank literal phrase.' }, { name: 'signal', description: 'cancellation for a superseded search.' }],
+        parameters: [{ name: 'query', description: 'non-blank search query.' }, { name: 'signal', description: 'cancellation for a superseded search.' }, { name: 'options', description: 'optional queryMode, workspaceId, scope, sourceKind, limit, and cursor.' }],
         returns: 'bounded results, or a business/transport error.',
       },
       {
@@ -336,9 +336,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Workspace archive and directory operations consumed by Client UI domains.',
     methods: [
       {
-        signature: 'openSession(target: SessionTarget): void',
+        signature: 'openSession(target: SessionTarget, options?: SessionOpenOptions): void',
         description: 'Select a Session and show its Conversation as one UI navigation action.',
-        parameters: [{ name: 'target', description: 'known Session identity or durable direct-parent subagent address to display.' }],
+        parameters: [{ name: 'target', description: 'known Session identity or durable direct-parent subagent address to display.' }, { name: 'options', description: 'optional focus sequence and highlight query handed off once to the chat view.' }],
       },
       {
         signature: 'openWorkspace( workspaceId: WorkspaceId, beforeOpen?: (sessionId: SessionId) => void, options?: Pick<StartSessionOptions, \'agentPreset\'>, ): Promise<void>',
@@ -681,7 +681,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'ISessions',
-    declaration: 'export interface ISessions {\n    readonly list: ObservableSnapshot<SessionListState>;\n    retain(target: SessionTarget, options: SessionRetainOptions): SessionReference;\n    using<T>(target: SessionTarget, options: SessionRetainOptions, operation: (reference: SessionReference) => T | Promise<T>): Promise<T>;\n    retainInfo(id: SessionId): ObservableSnapshot<SessionRetainInfo>;\n    readonly searchResultLimit: number;\n    create(opts?: {\n        workspaceId?: WorkspaceId;\n        cwd?: string;\n        sessionId?: SessionId;\n        agentPreset?: string;\n    }): Promise<SessionId>;\n    subagentAddress(id: SessionId): SubagentAddress | undefined;\n    refreshProjections(sessionId: SessionId): Promise<void>;\n    refresh(): Promise<void>;\n    search(query: string, signal: AbortSignal): Promise<RemoteResult<{\n        items: SessionSearchResultItem[];\n        hasMore: boolean;\n    }>>;\n    fork(opts: {\n        sessionId: SessionId;\n        atSeq?: number;\n        increaseTitle?: boolean;\n        onCreated?: (childId: SessionId) => void;\n        allowMigration?: boolean;\n    }): Promise<SessionId>;\n    scope(id: SessionId): AgentContext | undefined;\n    scopeOf(ctx: Context): SessionId | undefined;\n    sessionOf(ctx: Context): SessionFace | undefined;\n    binding(id: SessionId): SessionBinding | undefined;\n}',
+    declaration: 'export interface ISessions {\n    readonly list: ObservableSnapshot<SessionListState>;\n    retain(target: SessionTarget, options: SessionRetainOptions): SessionReference;\n    using<T>(target: SessionTarget, options: SessionRetainOptions, operation: (reference: SessionReference) => T | Promise<T>): Promise<T>;\n    retainInfo(id: SessionId): ObservableSnapshot<SessionRetainInfo>;\n    readonly searchResultLimit: number;\n    create(opts?: {\n        workspaceId?: WorkspaceId;\n        cwd?: string;\n        sessionId?: SessionId;\n        agentPreset?: string;\n    }): Promise<SessionId>;\n    subagentAddress(id: SessionId): SubagentAddress | undefined;\n    refreshProjections(sessionId: SessionId): Promise<void>;\n    refresh(): Promise<void>;\n    search(query: string, signal: AbortSignal, options?: Omit<SessionSearchRequest, \'query\'>): Promise<RemoteResult<SessionSearchValue>>;\n    searchEvents?(request: SessionSearchEventsRequest, signal: AbortSignal): Promise<RemoteResult<SessionSearchEventsValue>>;\n    preview?(request: SessionPreviewRequest, signal: AbortSignal): Promise<RemoteResult<SessionPreviewValue>>;\n    fork(opts: {\n        sessionId: SessionId;\n        atSeq?: number;\n        increaseTitle?: boolean;\n        onCreated?: (childId: SessionId) => void;\n        allowMigration?: boolean;\n    }): Promise<SessionId>;\n    scope(id: SessionId): AgentContext | undefined;\n    scopeOf(ctx: Context): SessionId | undefined;\n    sessionOf(ctx: Context): SessionFace | undefined;\n    binding(id: SessionId): SessionBinding | undefined;\n}',
   },
   {
     name: 'KeyedHooksSources',
@@ -884,6 +884,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ScopeStandardProps<S extends SlotScope> = (S extends \'session\' ? SessionStandardProps : S extends \'session-maybe\' ? SessionMaybeStandardProps : object) & GlobalStandardProps;',
   },
   {
+    name: 'SessionAddress',
+    declaration: 'export type SessionAddress = {\n    readonly kind: \'session\';\n    readonly sessionId: SessionId;\n} | {\n    readonly kind: \'subagent\';\n    readonly parentSessionId: SessionId;\n    readonly childSessionId: SessionId;\n    readonly mode: \'one-shot\' | \'continuable\' | \'unknown\';\n};',
+  },
+  {
     name: 'SessionAreaProps',
     declaration: 'export interface SessionAreaProps {\n    readonly session?: SlotScopeTargetMap[keyof SlotScopeTargetMap & \'session\'] | undefined;\n    empty?: (() => ReactNode) | undefined;\n    children: ReactNode;\n}',
   },
@@ -900,6 +904,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionEventChange = {\n    readonly kind: \'replace\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'prepend\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'append\';\n    readonly entries: readonly SessionEventLikeEntry[];\n} | {\n    readonly kind: \'settle-assistant\';\n    readonly attemptId: LlmAttemptId;\n    readonly entry?: SessionAssistantSettlementEntry;\n};',
   },
   {
+    name: 'SessionEventEntry',
+    declaration: 'export interface SessionEventEntry {\n    readonly type: \'event\';\n    readonly event: SessionWireEvent;\n}',
+  },
+  {
     name: 'SessionEventLikeEntry',
     declaration: 'export type SessionEventLikeEntry = {\n    readonly type: \'event\';\n    readonly event: SessionEvent;\n} | {\n    readonly type: \'transient\';\n    readonly event: AssistantLiveChunkEvent;\n};',
   },
@@ -908,12 +916,20 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionEventSource = ObservableSnapshot<SessionEventWindow>;',
   },
   {
+    name: 'SessionEventsPage',
+    declaration: 'export interface SessionEventsPage extends SessionPage {\n    readonly cursor: number;\n}',
+  },
+  {
     name: 'SessionEventWindow',
     declaration: 'export interface SessionEventWindow {\n    readonly entries: readonly SessionEventLikeEntry[];\n    readonly hasMore: boolean;\n    readonly revision: number;\n    readonly change: SessionEventChange;\n}',
   },
   {
     name: 'SessionFace',
     declaration: 'export type SessionFace = ISession & ObservableSnapshot<SessionSnapshot>;',
+  },
+  {
+    name: 'SessionHistoryRecord',
+    declaration: 'export type SessionHistoryRecord = SessionEventEntry;',
   },
   {
     name: 'SessionIdOf',
@@ -930,6 +946,26 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionMaybeStandardProps',
     declaration: 'export interface SessionMaybeStandardProps {\n}',
+  },
+  {
+    name: 'SessionOpenOptions',
+    declaration: 'export interface SessionOpenOptions {\n    readonly focusSeq?: number;\n    readonly highlightQuery?: string;\n}',
+  },
+  {
+    name: 'SessionPage',
+    declaration: 'export interface SessionPage {\n    readonly records: readonly SessionHistoryRecord[];\n    readonly hasMore: boolean;\n}',
+  },
+  {
+    name: 'SessionPageRequest',
+    declaration: 'export interface SessionPageRequest {\n    readonly address: SessionAddress;\n    readonly throughSeq?: number;\n    readonly beforeSeq?: number;\n    readonly maxMessages?: number;\n    readonly turnWindow?: {\n        readonly minMessages: number;\n        readonly minTurns: number;\n    };\n}',
+  },
+  {
+    name: 'SessionPreviewRequest',
+    declaration: 'export interface SessionPreviewRequest extends Omit<SessionPageRequest, \'address\'> {\n    readonly sessionId: SessionId;\n    readonly query?: string;\n}',
+  },
+  {
+    name: 'SessionPreviewValue',
+    declaration: 'export interface SessionPreviewValue extends SessionEventsPage {\n    readonly sessionId: SessionId;\n    readonly isArchived: boolean;\n    readonly sourceKind: string;\n    readonly matchRanges?: Readonly<Record<number, readonly SessionSearchMatchRange[]>>;\n}',
   },
   {
     name: 'SessionProjectionSnapshot',
@@ -964,8 +1000,48 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionRetainOptions {\n    readonly source: SessionReferenceSource;\n    readonly signal?: AbortSignal | undefined;\n}',
   },
   {
-    name: 'SessionSearchResultItem',
-    declaration: 'export interface SessionSearchResultItem {\n    sessionId: SessionId;\n    snippet: string;\n}',
+    name: 'SessionSearchEventItem',
+    declaration: 'export interface SessionSearchEventItem {\n    readonly seq: number;\n    readonly eventType: string;\n    readonly time: number;\n    readonly snippet: string;\n    readonly matchRanges: readonly SessionSearchMatchRange[];\n}',
+  },
+  {
+    name: 'SessionSearchEventsRequest',
+    declaration: 'export interface SessionSearchEventsRequest {\n    readonly sessionId: SessionId;\n    readonly query: string;\n    readonly queryMode?: SessionSearchQueryMode;\n    readonly limit?: number;\n    readonly cursor?: string;\n}',
+  },
+  {
+    name: 'SessionSearchEventsValue',
+    declaration: 'export interface SessionSearchEventsValue {\n    readonly items: readonly SessionSearchEventItem[];\n    readonly hasMore: boolean;\n    readonly nextCursor?: string;\n}',
+  },
+  {
+    name: 'SessionSearchIndexingProgress',
+    declaration: 'export interface SessionSearchIndexingProgress {\n    readonly indexedSessions: number;\n    readonly totalSessions: number;\n}',
+  },
+  {
+    name: 'SessionSearchItem',
+    declaration: 'export interface SessionSearchItem {\n    readonly sessionId: SessionId;\n    readonly snippet: string;\n    readonly bestMatch?: SessionSearchMatch;\n    readonly matchCount?: number;\n    readonly matchRanges?: readonly SessionSearchMatchRange[];\n    readonly sourceKind?: string;\n}',
+  },
+  {
+    name: 'SessionSearchMatch',
+    declaration: 'export interface SessionSearchMatch {\n    readonly seq: number;\n    readonly eventType: string;\n    readonly time: number;\n    readonly snippet: string;\n    readonly matchRanges?: readonly SessionSearchMatchRange[];\n}',
+  },
+  {
+    name: 'SessionSearchMatchRange',
+    declaration: 'export interface SessionSearchMatchRange {\n    readonly start: number;\n    readonly end: number;\n}',
+  },
+  {
+    name: 'SessionSearchQueryMode',
+    declaration: 'export type SessionSearchQueryMode = \'phrase\' | \'terms\';',
+  },
+  {
+    name: 'SessionSearchRequest',
+    declaration: 'export interface SessionSearchRequest {\n    readonly query: string;\n    readonly queryMode?: SessionSearchQueryMode;\n    readonly workspaceId?: WorkspaceId;\n    readonly scope?: SessionSearchScope;\n    readonly sourceKind?: string;\n    readonly limit?: number;\n    readonly cursor?: string;\n}',
+  },
+  {
+    name: 'SessionSearchScope',
+    declaration: 'export type SessionSearchScope = \'active\' | \'archived\' | \'all\';',
+  },
+  {
+    name: 'SessionSearchValue',
+    declaration: 'export interface SessionSearchValue {\n    readonly items: readonly SessionSearchItem[];\n    readonly hasMore: boolean;\n    readonly nextCursor?: string;\n    readonly indexing?: SessionSearchIndexingProgress;\n}',
   },
   {
     name: 'SessionSnapshot',
@@ -978,6 +1054,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionTarget',
     declaration: 'export type SessionTarget = SessionId | SubagentAddress;',
+  },
+  {
+    name: 'SessionWireEvent',
+    declaration: 'export interface SessionWireEvent {\n    readonly type: string;\n    readonly seq: number;\n    readonly time: number;\n    readonly data: JsonValue;\n    readonly ignorable?: true;\n    readonly sourceEventSeqs?: JsonValue;\n    readonly surfaceOp?: JsonValue;\n}',
   },
   {
     name: 'SlotComponent',

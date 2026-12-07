@@ -248,7 +248,7 @@ class FakeWorkspaces implements IWorkspaces {
     }))
   }
 
-  deleteSession(sessionId: SessionId): Promise<void> {
+  deleteSession(sessionId: SessionId): ReturnType<typeof this.onDelete> {
     this.deleteCalls.push(sessionId)
     return this.onDelete(sessionId)
   }
@@ -1584,5 +1584,54 @@ describe('UiWorkspaceService', () => {
     await expect(b.uiWorkspace.createDirectory('/home/u', 'new')).rejects.toMatchObject({
       rpcError: { code: 'directory-picker/exists' },
     })
+  })
+
+  it('manages single-slot pendingFocus, clears on consume or session switch, and keeps openPreview isolated from mainReference', async () => {
+    const b = bench({
+      workspaces: workspaceState([workspace('a', [sid('s1'), sid('s2')])]),
+      sessions: sessionState([summary('s1'), summary('s2')]),
+    })
+
+    // Preview open/close never touches mainReference or pendingFocus.
+    b.uiWorkspace.openPreview({ sessionId: sid('s1'), focusSeq: 10, highlightQuery: 'foo' })
+    expect(b.uiWorkspace.previewTarget.getSnapshot()).toEqual({
+      sessionId: sid('s1'), focusSeq: 10, highlightQuery: 'foo',
+    })
+    expect(b.sessions.retain).not.toHaveBeenCalled()
+    expect(b.uiWorkspace.pendingFocus.getSnapshot()).toBeNull()
+    b.uiWorkspace.closePreview()
+    expect(b.uiWorkspace.previewTarget.getSnapshot()).toBeNull()
+
+    // openSession without focusSeq leaves pendingFocus null.
+    b.uiWorkspace.openSession(sid('s1'))
+    expect(b.uiWorkspace.pendingFocus.getSnapshot()).toBeNull()
+
+    // openSession with focusSeq writes single-slot pendingFocus; wrong sessionId does not consume it.
+    b.uiWorkspace.openSession(sid('s1'), { focusSeq: 42, highlightQuery: 'needle' })
+    expect(b.uiWorkspace.pendingFocus.getSnapshot()).toEqual({
+      sessionId: sid('s1'), focusSeq: 42, highlightQuery: 'needle',
+    })
+    expect(b.uiWorkspace.consumeFocus(sid('s2'))).toBeNull()
+    expect(b.uiWorkspace.consumeFocus(sid('s1'))).toEqual({
+      sessionId: sid('s1'), focusSeq: 42, highlightQuery: 'needle',
+    })
+    expect(b.uiWorkspace.pendingFocus.getSnapshot()).toBeNull()
+
+    // Switching sessions clears unconsumed pendingFocus.
+    b.uiWorkspace.openSession(sid('s1'), { focusSeq: 99 })
+    expect(b.uiWorkspace.pendingFocus.getSnapshot()?.focusSeq).toBe(99)
+    b.uiWorkspace.openSession(sid('s2'))
+    expect(b.uiWorkspace.pendingFocus.getSnapshot()).toBeNull()
+
+    // Partial delete failure that did not delete main session keeps mainReference alive.
+    vi.spyOn(b.workspaces, 'deleteSession').mockResolvedValueOnce({
+      deleted: false,
+      deletedIds: [sid('child-1')],
+      partial: true,
+      remainingIds: [sid('s2')],
+    })
+    const partial = await b.uiWorkspace.deleteSession(sid('s2'))
+    expect(partial).toMatchObject({ deleted: false, partial: true })
+    expect(b.sessions.retained.at(-1)!.release).not.toHaveBeenCalled()
   })
 })

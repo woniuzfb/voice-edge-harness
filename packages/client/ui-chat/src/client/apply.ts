@@ -22,7 +22,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
+import type { PendingSessionFocus, UiWorkspace } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type {
   ChatFlowDataInjected, ChatFlowInjected, ChatNodeInjected, ChatScrollPosition, ChatViewInjected,
@@ -52,6 +52,8 @@ import { PerformanceUsagePolicy } from './performance-usage.ts'
 import { useTurnDataValue } from './chat/use-turn-data.ts'
 import { bindDisclosure } from './chat/use-disclosure.ts'
 import { useFlowHidden, useMotionHidden } from './chat/flow-motion.ts'
+
+const EMPTY_PENDING_FOCUS = createSnapshotStore<PendingSessionFocus | null>(null)
 
 /** Bind group and header visibility to the viewport of one flow render. */
 export const CHAT_FLOW_INJECT: ChatFlowInjected = {
@@ -252,10 +254,12 @@ export function apply(ctx: Context): void {
         if (binding === undefined) throw new Error(`ui-chat: unknown session "${sessionId}"`)
         const session = binding.session
         const chat = chatSource(binding)
+        const uiWorkspace: Partial<UiWorkspace> | undefined = ctx.get('uiWorkspace')
+        const pendingFocus = uiWorkspace?.pendingFocus ?? EMPTY_PENDING_FOCUS
         return {
           ...nodeSources(binding),
           fileDrag: ctx.fileDrag.actions,
-          hooks: { presentation, interactionIds: ctx.uiConversation.interactions },
+          hooks: { presentation, interactionIds: ctx.uiConversation.interactions, pendingFocus },
           dispatchInteraction: gesture => ctx.uiConversation.interactions.dispatch(sessionId, gesture),
           // Files open in the right Sidebar, not in a desktop application: the
           // content stays in the product, beside the conversation that produced
@@ -312,6 +316,15 @@ export function apply(ctx: Context): void {
                 // Fork or child-title failure leaves the source view unchanged.
               })
           },
+          consumeFocus: () => uiWorkspace?.consumeFocus?.(sessionId) ?? null,
+          ...(ctx.sessions.searchEvents === undefined ? {} : {
+            searchEvents: (request, signal) => {
+              if (ctx.sessions.searchEvents === undefined) {
+                throw new Error('ui-chat: sessions.searchEvents is unavailable')
+              }
+              return ctx.sessions.searchEvents(request, signal)
+            },
+          }),
         }
       },
     }, ChatView)

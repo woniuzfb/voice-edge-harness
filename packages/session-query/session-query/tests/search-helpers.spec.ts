@@ -314,3 +314,42 @@ it('registers exact and abstract search behavior under one ctx key', async () =>
   await fiber.dispose()
   expect(ctx.sessionQuery).toBeUndefined()
 })
+
+it('supports optional allowedEventTypes and customExtractors in buildSessionEventSearchDocuments without changing 2-arg behavior', () => {
+  const mixedEvents: SessionEvent[] = [
+    {
+      type: 'user/message',
+      seq: SessionSeq(0),
+      time: 10,
+      data: createUserMessage({ content: [{ type: 'text', text: 'user text' }], source: { kind: 'user' } }),
+      surfaceOp: 'append',
+    },
+    {
+      type: 'turn/end',
+      seq: SessionSeq(1),
+      time: 11,
+      data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'legacy' } } },
+    },
+  ]
+
+  // 2-arg call keeps full backward compatibility (includes turn/end)
+  expect(buildSessionEventSearchDocuments(id, mixedEvents).map(doc => doc.type))
+    .toEqual(['user/message', 'turn/end'])
+
+  // 3-arg allowlist restricts built-in extraction
+  expect(buildSessionEventSearchDocuments(id, mixedEvents, {
+    allowedEventTypes: new Set(['user/message']),
+  }).map(doc => doc.type)).toEqual(['user/message'])
+
+  // customExtractors override built-in extraction and bypass allowedEventTypes
+  const docs = buildSessionEventSearchDocuments(id, mixedEvents, {
+    allowedEventTypes: new Set(['user/message']),
+    customExtractors: new Map([
+      ['turn/end', { version: '1', extract: () => 'custom turn end' }],
+    ]),
+  })
+  expect(docs.map(doc => [doc.type, doc.text])).toEqual([
+    ['user/message', 'user text'],
+    ['turn/end', 'custom turn end'],
+  ])
+})

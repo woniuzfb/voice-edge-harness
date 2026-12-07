@@ -6,7 +6,10 @@
  * @module @deepseek-ai/dsh-voice-edge/types
  */
 
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type {} from '@deepseek-ai/dsh-session-projection/types'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type {} from '@deepseek-ai/dsh-workspace/types'
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
@@ -144,4 +147,61 @@ export interface VoiceEdgeError {
   conversation_key?: string
   synced: false
   error: { message: string; type: string }
+}
+
+/** Persisted projection state for voice-edge conversation activity. */
+export interface VoiceEdgeActivityState {
+  /** Whether the folded prefix contains no voice-edge user turn. */
+  readonly blank: boolean
+  /** Latest `voice-edge/sync` event timestamp in Unix ms, or null. */
+  readonly lastPromptAt: number | null
+}
+
+/** Read-only snapshot of one voice-edge mirror session's live state. */
+export interface VoiceEdgeSessionState {
+  /** Whether the session is currently bound to a live voice-edge conversation. */
+  readonly bound: boolean
+  /** Number of queued or in-flight tool executions on this conversation. */
+  readonly activeTools: number
+  /** Whether a `/session/bind` call targeting this session is currently in flight. */
+  readonly hasPendingBind: boolean
+}
+
+/** Read-only host service exposed on `ctx.voiceEdge`. */
+export interface VoiceEdgeService {
+  /**
+   * Test whether `sessionId` belongs to a voice-edge mirror session.
+   *
+   * @param sessionId Target session identifier.
+   * @returns True when the session is bound to a live voice-edge mirror conversation.
+   */
+  isMirrorSession(sessionId: SessionId): boolean
+  /**
+   * Test whether `sessionId` currently has queued or in-flight tool executions.
+   *
+   * @param sessionId Target session identifier.
+   * @returns True when the session has queued or in-flight tool calls.
+   */
+  hasActiveTools(sessionId: SessionId): boolean
+  /**
+   * Read a point-in-time snapshot of the mirror session's binding and tool state.
+   *
+   * @param sessionId Target session identifier.
+   * @returns Point-in-time snapshot of binding, active tool count, and pending bind status.
+   */
+  getSessionState(sessionId: SessionId): VoiceEdgeSessionState
+}
+
+declare module '@deepseek-ai/dsh-session-projection/types' {
+  interface SessionProjectionMap {
+    /** Independent voice-edge mirror activity projection (`stateVersion: 1`). */
+    voiceEdgeActivity: VoiceEdgeActivityState
+  }
+}
+
+declare module '@deepseek-ai/dsh-workspace/types' {
+  interface SessionActivityKindMap {
+    /** A voice-edge mirror conversation has active tools or an in-flight bind. */
+    'voice-edge': true
+  }
 }

@@ -294,4 +294,61 @@ describe('Session fork failures', () => {
     expect(options.meta?.agentPreset).toBe('minimal')
     await ctx.fiber.dispose()
   })
+
+  it('rejects fork when source session is under a delete tombstone and skips tombstoned/archiving blank reuse on create', async () => {
+    const ctx = await baseContext()
+    const source = completedSession(ctx, 'tombstoned-source', '/workspace')
+    const archivingId = SessionId('archiving-blank')
+    const deletingId = SessionId('deleting-blank')
+    const reusableChecks: Array<{ id: SessionId; ok: boolean }> = []
+    ctx.provide('workspaceRegistry', {
+      list: () => [],
+      archivedSessionIds: [],
+      get: () => undefined,
+      getSessionDeleteState: (id: SessionId) => (id === source.id || id === deletingId ? 'deleting' : undefined),
+      getSessionArchiveState: (id: SessionId) => (id === archivingId ? 'archiving' : undefined),
+    } as never)
+    const agents = controllerAgents(ctx, {
+      createSession: async (req) => {
+        if (req.sessionId !== undefined) {
+          reusableChecks.push({ id: req.sessionId, ok: req.reusable(req.sessionId) })
+        }
+        const minted = SessionId(`minted-${reusableChecks.length}`)
+        return { agent: resolvedHandle(ctx, minted).agent, agentPreset: undefined }
+      },
+    })
+    const controller = new SessionCommandController(ctx, agents, '/default')
+
+    await expectFailure(controller.fork({ sessionId: source.id }), 'workspace/session-deleting')
+    await controller.create({ sessionId: archivingId, cwd: '/workspace' })
+    await controller.create({ sessionId: deletingId, cwd: '/workspace' })
+    expect(reusableChecks).toEqual([
+      { id: archivingId, ok: false },
+      { id: deletingId, ok: false },
+    ])
+    await ctx.fiber.dispose()
+  })
+
+  it('mints a fresh sessionId instead of reviving a cleanup-pending tombstone when persistence is absent', async () => {
+    const ctx = await baseContext()
+    const tombstonedId = SessionId('cleanup-pending-session')
+    ctx.provide('workspaceRegistry', {
+      list: () => [],
+      archivedSessionIds: [],
+      get: () => undefined,
+      getSessionDeleteState: (id: SessionId) => (id === tombstonedId ? 'cleanup-pending' : undefined),
+    } as never)
+    const create = vi.spyOn(ctx.agents, 'create').mockImplementation(
+      (options: CreateAgentOptions) => Promise.resolve(resolvedHandle(ctx, options.sessionId)),
+    )
+    const controller = new SessionCommandController(ctx, controllerAgents(ctx), '/default')
+
+    const created = await controller.create({ sessionId: tombstonedId, cwd: '/tmp' })
+
+    expect(created.sessionId).not.toBe(tombstonedId)
+    expect(created.sessionId).toMatch(/^session-/)
+    expect(create).toHaveBeenCalledOnce()
+    expect(create.mock.calls[0]?.[0]?.sessionId).toBe(created.sessionId)
+    await ctx.fiber.dispose()
+  })
 })

@@ -4,7 +4,15 @@ import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import { SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
+import {
+  SESSION_SEARCH_RESULT_LIMIT,
+  type SessionPreviewRequest,
+  type SessionPreviewValue,
+  type SessionSearchEventsRequest,
+  type SessionSearchEventsValue,
+  type SessionSearchRequest,
+  type SessionSearchValue,
+} from '../../types.ts'
 import type { SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import {
   createSnapshotStore, notifySubscribers, type ObservableSnapshot, type SnapshotStore,
@@ -19,7 +27,7 @@ import type { SessionReferenceSource } from '../index.ts'
 import { createScope, scopeIdentityOf, scopeOf as scopeTagOf } from '../scope.ts'
 import { SessionManager } from './manager.ts'
 import type { SessionRemotes } from './remotes.ts'
-import type { SessionListPhase, SessionSearchResultItem, SessionProjectionSnapshot } from './manager.ts'
+import type { SessionListPhase, SessionProjectionSnapshot } from './manager.ts'
 import type { Session } from './session.ts'
 import type { SessionListEntry } from './lineage.ts'
 
@@ -376,15 +384,43 @@ export class ClientSessions implements ISessions {
   /**
    * Search the Host's visible message-content index. Results stay
    * request-local; the list snapshot remains the metadata authority.
-   * @param query - non-blank literal phrase.
+   * @param query - non-blank search query.
    * @param signal - cancellation for a superseded search.
+   * @param options - optional queryMode, workspaceId, scope, sourceKind, limit, and cursor.
    * @returns bounded results or a business/transport error.
    */
   search(
     query: string,
     signal: AbortSignal,
-  ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>> {
-    return this.manager.search(query, signal)
+    options?: Omit<SessionSearchRequest, 'query'>,
+  ): Promise<RemoteResult<SessionSearchValue>> {
+    return this.manager.search(query, signal, options)
+  }
+
+  /**
+   * Search matching body events within one Session without activating an Agent.
+   * @param request - target session, query, optional queryMode, limit, and cursor.
+   * @param signal - cancellation for a superseded event search.
+   * @returns bounded event hits or a business/transport error.
+   */
+  searchEvents(
+    request: SessionSearchEventsRequest,
+    signal: AbortSignal,
+  ): Promise<RemoteResult<SessionSearchEventsValue>> {
+    return this.manager.searchEvents(request, signal)
+  }
+
+  /**
+   * Read one read-only preview page of a Session without activating an Agent.
+   * @param request - target session, native history page window, and optional highlight query.
+   * @param signal - cancellation for a superseded preview read.
+   * @returns standard history page plus read-only preview metadata.
+   */
+  preview(
+    request: SessionPreviewRequest,
+    signal: AbortSignal,
+  ): Promise<RemoteResult<SessionPreviewValue>> {
+    return this.manager.preview(request, signal)
   }
 
   /**

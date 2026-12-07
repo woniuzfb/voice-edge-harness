@@ -517,4 +517,115 @@ describe('Chat apply wiring', () => {
       await b.runtime.dispose()
     }
   })
+
+  it('bridges uiWorkspace pendingFocus/consumeFocus and sessions.searchEvents safely when present or absent', async () => {
+    const b = await bench()
+    onTestFinished(() => b.runtime.dispose())
+    await b.runtime.sessions.add({
+      id: SID,
+      summary: { title: 'S1', displayTitle: 'S1', cwd: '/proj' },
+    })
+    const ref = b.runtime.sessions.retain(SID)
+    await ref.ready
+    onTestFinished(() => { ref.release() })
+
+    const viewEntry = b.runtime.slots.entries('conversation.view')[0]
+    if (viewEntry?.inject === undefined) throw new Error('ui-chat did not register conversation.view inject')
+
+    const injectView = viewEntry.inject as (sessionId: SessionId) => {
+      hooks: { pendingFocus: ObservableSnapshot<{ sessionId: SessionId; focusSeq: number; highlightQuery?: string } | null> }
+      consumeFocus: () => { sessionId: SessionId; focusSeq: number; highlightQuery?: string } | null
+      searchEvents?: (req: { sessionId: SessionId; query: string; queryMode?: 'phrase' | 'terms' }, signal: AbortSignal) => Promise<unknown>
+    }
+
+    // Mock uiWorkspace in bench() omits pendingFocus/consumeFocus: apply.ts must guard safely.
+    const fallbackFace = injectView(SID)
+    expect(fallbackFace.hooks.pendingFocus.getSnapshot()).toBeNull()
+    expect(fallbackFace.consumeFocus()).toBeNull()
+
+    // When uiWorkspace provides pendingFocus & consumeFocus, ChatView receives and consumes it for its sessionId.
+    const focusStore = createSnapshotStore<{ sessionId: SessionId; focusSeq: number; highlightQuery?: string } | null>({
+      sessionId: SID, focusSeq: 42, highlightQuery: 'needle',
+    })
+    const consumeFocus = vi.fn((id: SessionId) => {
+      const current = focusStore.getSnapshot()
+      if (current === null || current.sessionId !== id) return null
+      focusStore.set(null)
+      return current
+    })
+    const searchEvents = vi.fn(async () => ({ ok: true as const, value: { items: [], hasMore: false } }))
+    Object.assign(b.runtime.ctx.uiWorkspace, { pendingFocus: focusStore, consumeFocus })
+    Object.assign(b.runtime.ctx.sessions, { searchEvents })
+
+    const bridgedFace = injectView(SID)
+    expect(bridgedFace.hooks.pendingFocus.getSnapshot()).toEqual({
+      sessionId: SID, focusSeq: 42, highlightQuery: 'needle',
+    })
+    expect(bridgedFace.consumeFocus()).toEqual({
+      sessionId: SID, focusSeq: 42, highlightQuery: 'needle',
+    })
+    expect(consumeFocus).toHaveBeenCalledWith(SID)
+    expect(bridgedFace.hooks.pendingFocus.getSnapshot()).toBeNull()
+
+    const controller = new AbortController()
+    await bridgedFace.searchEvents?.({ sessionId: SID, query: 'needle', queryMode: 'terms' }, controller.signal)
+    expect(searchEvents).toHaveBeenCalledWith(
+      { sessionId: SID, query: 'needle', queryMode: 'terms' },
+      controller.signal,
+    )
+  })
+
+  it('preserves the sessions receiver when forwarding ChatView searchEvents to a class method', async () => {
+    const b = await bench()
+    onTestFinished(() => b.runtime.dispose())
+    await b.runtime.sessions.add({
+      id: SID,
+      summary: { title: 'S1', displayTitle: 'S1', cwd: '/proj' },
+    })
+    const ref = b.runtime.sessions.retain(SID)
+    await ref.ready
+    onTestFinished(() => { ref.release() })
+
+    const innerSessions = b.runtime.ctx.sessions
+    class SessionsWithManager {
+      readonly manager = {
+        searchEvents: vi.fn(async (
+          _request: { sessionId: SessionId; query: string; queryMode?: 'phrase' | 'terms' },
+          _signal: AbortSignal,
+        ) => ({ ok: true as const, value: { items: [], hasMore: false } })),
+      }
+      readonly receivers: unknown[] = []
+      binding(sessionId: SessionId) {
+        return innerSessions.binding(sessionId)
+      }
+      searchEvents(
+        request: { sessionId: SessionId; query: string; queryMode?: 'phrase' | 'terms' },
+        signal: AbortSignal,
+      ) {
+        this.receivers.push(this)
+        return this.manager.searchEvents(request, signal)
+      }
+    }
+
+    const sessions = new SessionsWithManager()
+    b.runtime.ctx.set('sessions', sessions as never)
+    onTestFinished(() => { b.runtime.ctx.set('sessions', innerSessions) })
+
+    const viewEntry = b.runtime.slots.entries('conversation.view')[0]
+    if (viewEntry?.inject === undefined) throw new Error('ui-chat did not register conversation.view inject')
+
+    const injectView = viewEntry.inject as (sessionId: SessionId) => {
+      searchEvents?: (req: { sessionId: SessionId; query: string; queryMode?: 'phrase' | 'terms' }, signal: AbortSignal) => Promise<unknown>
+    }
+    const face = injectView(SID)
+    expect(face.searchEvents).toBeDefined()
+
+    const controller = new AbortController()
+    const request = { sessionId: SID, query: 'needle', queryMode: 'terms' as const }
+    const result = await face.searchEvents?.(request, controller.signal)
+
+    expect(sessions.receivers).toEqual([sessions])
+    expect(sessions.manager.searchEvents).toHaveBeenCalledExactlyOnceWith(request, controller.signal)
+    expect(result).toEqual({ ok: true, value: { items: [], hasMore: false } })
+  })
 })

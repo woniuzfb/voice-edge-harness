@@ -33,6 +33,8 @@ import type {
   SessionProjectionMap,
 } from '@deepseek-ai/dsh-session-projection'
 import type { KvTable } from '@deepseek-ai/dsh-storage-domain'
+import type {} from '@deepseek-ai/dsh-session-persistence'
+import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
 import { projectionCacheDomainSpec } from './spec.ts'
 import type { CheckpointIdentity, CheckpointRecord } from './spec.ts'
 
@@ -114,12 +116,13 @@ export class SessionProjectionCache extends Service {
     super(ctx, 'sessionProjectionCache')
   }
 
-  /** Open the domain and install the write-behind listeners. */
+  /** Open the domain, install the write-behind listeners, and sweep orphaned rows. */
   protected async [Service.init](): Promise<void> {
     const domain = await this.ctx.storageDomain.open(projectionCacheDomainSpec)
     this.ctx.effect(() => () => domain.close(), 'sessionProjectionCache.domainClose')
     this.table = domain.table('sessions')
     this.installWritePath()
+    await this.sweepOrphanRecords()
   }
 
   /**
@@ -349,6 +352,15 @@ export class SessionProjectionCache extends Service {
       this.dirty.delete(session)
     })
 
+    this.ctx.on('workspace/session-purge-derived', async ({ sessionId }) => {
+      const live = this.ctx.sessions.get(sessionId)
+      if (live !== undefined) {
+        this.markClean(live)
+        this.dirty.delete(live)
+      }
+      await this.requireTable().delete(sessionId)
+    })
+
     // With the plugin (their sessions outlive the cache): clear pending
     // timers and stop accepting new work. The domain-close effect registered
     // in init runs after this disposer and drains already-queued writes, so
@@ -363,11 +375,54 @@ export class SessionProjectionCache extends Service {
   }
 
   /**
+   * Sweep persisted cache rows that belong to neither session persistence nor
+   * live sessions. Runs only when `sessionPersistence.list()` succeeds cleanly
+   * so transient storage outages never purge valid cache records.
+   */
+  private async sweepOrphanRecords(): Promise<void> {
+    if (this.ctx.get('workspaceRegistry') === undefined) return
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence === undefined) return
+    const table = this.requireTable()
+    if (table.size === 0) return
+    let snapshots: readonly { readonly header: SessionHeader }[]
+    try {
+      snapshots = await persistence.list()
+    } catch (error: unknown) {
+      this.ctx.logger.warn(
+        `session projection cache: skipping startup orphan sweep because sessionPersistence.list() failed: ${String(error)}`,
+      )
+      return
+    }
+    const known = new Set<SessionId>(snapshots.map(snapshot => snapshot.header.id))
+    for (const live of this.ctx.sessions.list()) {
+      known.add(live.id)
+    }
+    for (const id of [...table.keys()]) {
+      if (known.has(id)) continue
+      try {
+        await table.delete(id)
+      } catch (error: unknown) {
+        this.ctx.logger.warn(
+          `session projection cache: failed to delete orphan cache record for "${id}": ${String(error)}`,
+        )
+      }
+    }
+  }
+
+  /** Whether the workspace registry currently holds a delete tombstone for `id`. */
+  private isTombstoned(id: SessionId): boolean {
+    const registry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+    return registry?.getSessionDeleteState?.(id) !== undefined
+  }
+
+  /**
    * One fail-soft durable checkpoint. Every caller has work by construction:
    * the throttle triggers only fire dirty (markClean clears the timer with
    * the counter) and the mandatory points write unconditionally.
    */
   private async flushSoft(session: Session, trigger: string): Promise<void> {
+    if (this.isTombstoned(session.id)) return
     try {
       await this.write(session)
     } catch (error) {
@@ -388,6 +443,7 @@ export class SessionProjectionCache extends Service {
 
   /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
   private async put(id: SessionId, identity: CheckpointIdentity, rows: ProjectionCheckpoint): Promise<void> {
+    if (this.isTombstoned(id)) return
     const detached = snapshotJsonValue(rows)
     if (detached === undefined) {
       throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')

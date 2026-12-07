@@ -7,8 +7,16 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
   SessionControlBaseline,
   SessionControlFrame,
+  SessionPreviewRequest,
+  SessionPreviewValue,
   SessionProjectionHints,
   SessionRenameValue,
+  SessionSearchEventsRequest,
+  SessionSearchEventsValue,
+  SessionSearchMatch,
+  SessionSearchMatchRange,
+  SessionSearchRequest,
+  SessionSearchValue,
   SessionSummary,
 } from '../../types.ts'
 import { mergeOrderedBaseline } from '../ordered-baseline.ts'
@@ -45,6 +53,10 @@ export type SessionListPhase = 'pending' | 'ready'
 export interface SessionSearchResultItem {
   sessionId: SessionId
   snippet: string
+  bestMatch?: SessionSearchMatch
+  matchCount?: number
+  matchRanges?: readonly SessionSearchMatchRange[]
+  sourceKind?: string
 }
 
 /** Immutable session-list snapshot for useSessionList. */
@@ -461,23 +473,53 @@ export class SessionManager {
   /**
    * Search visible session message content without adding transient query
    * state to the list snapshot.
-   * @param query - non-blank literal phrase.
+   * @param query - non-blank search query.
    * @param signal - cancellation for superseded UI queries.
+   * @param options - optional queryMode, workspaceId, scope, sourceKind, limit, and cursor.
    * @returns the Host result or a folded transport error.
    */
   async search(
     query: string,
     signal: AbortSignal,
-  ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>> {
-    const result = await this.remote.session.search({ query }, signal)
+    options?: Omit<SessionSearchRequest, 'query'>,
+  ): Promise<RemoteResult<SessionSearchValue>> {
+    const result = await this.remote.session.search({ ...options, query }, signal)
     if (!result.ok) return result
     return {
       ok: true,
       value: {
         items: [...result.value.items],
         hasMore: result.value.hasMore,
+        ...(result.value.nextCursor === undefined ? {} : { nextCursor: result.value.nextCursor }),
+        ...(result.value.indexing === undefined ? {} : { indexing: result.value.indexing }),
       },
     }
+  }
+
+  /**
+   * Search matching body events within one Session without activating an Agent.
+   * @param request - target session, query, optional queryMode, limit, and cursor.
+   * @param signal - cancellation for superseded event queries.
+   * @returns bounded event hits or a folded transport error.
+   */
+  searchEvents(
+    request: SessionSearchEventsRequest,
+    signal: AbortSignal,
+  ): Promise<RemoteResult<SessionSearchEventsValue>> {
+    return this.remote.session.searchEvents(request, signal)
+  }
+
+  /**
+   * Read one read-only preview page of a Session without activating an Agent.
+   * @param request - target session, native history page window, and optional highlight query.
+   * @param signal - cancellation for superseded preview reads.
+   * @returns standard history page plus read-only preview metadata.
+   */
+  preview(
+    request: SessionPreviewRequest,
+    signal: AbortSignal,
+  ): Promise<RemoteResult<SessionPreviewValue>> {
+    return this.remote.session.preview(request, signal)
   }
 
   /**

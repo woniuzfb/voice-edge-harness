@@ -46,6 +46,17 @@ export interface SessionObservationOptions {
   readonly signal?: AbortSignal
   /** Whether to compute every projection or leave projection state untouched. */
   readonly projectionMode?: 'all' | 'none'
+  /**
+   * Whether cold reads may read from or populate the observation cache and
+   * persistence cold-log memo. Defaults to `true`.
+   */
+  readonly memoize?: boolean
+  /**
+   * Whether an attached live Session may satisfy or preempt this observation.
+   * Defaults to `true`; when `false`, live Sessions are skipped and a concurrent
+   * live conflict during preparation fails with `SESSION_QUERY_SOURCE_CONFLICT`.
+   */
+  readonly allowLive?: boolean
 }
 
 /**
@@ -125,25 +136,31 @@ export class SessionObservationReader {
     sessionId: SessionId,
     options: SessionObservationOptions,
   ): Promise<{ observation: SessionObservation; session: Session }> {
-    const { signal, projectionMode = 'all' } = options
+    const { signal, projectionMode = 'all', memoize = true, allowLive = true } = options
     for (;;) {
       throwIfObservationAborted(signal)
-      const live = this.ctx.sessions.get(sessionId)
-      if (live !== undefined) return { observation: this.live(live, projectionMode), session: live }
+      if (allowLive) {
+        const live = this.ctx.sessions.get(sessionId)
+        if (live !== undefined) return { observation: this.live(live, projectionMode), session: live }
+      }
       const persistence = this.ctx.get('sessionPersistence')
       if (persistence === undefined) throw notFound(sessionId)
 
       const snapshot = await this.statSource(persistence, sessionId, signal)
-      const attachedDuringStat = this.ctx.sessions.get(sessionId)
-      if (attachedDuringStat !== undefined) {
-        return { observation: this.live(attachedDuringStat, projectionMode), session: attachedDuringStat }
+      if (allowLive) {
+        const attachedDuringStat = this.ctx.sessions.get(sessionId)
+        if (attachedDuringStat !== undefined) {
+          return { observation: this.live(attachedDuringStat, projectionMode), session: attachedDuringStat }
+        }
       }
-      let entry = this.cachedEntry(persistence.identity, sessionId, snapshot.revision)
+      let entry = memoize ? this.cachedEntry(persistence.identity, sessionId, snapshot.revision) : undefined
       if (entry === undefined) {
-        const loaded = await this.loadSource(persistence, sessionId, signal)
+        const loaded = await this.loadSource(persistence, sessionId, signal, memoize)
         throwIfObservationAborted(signal)
-        const attached = this.ctx.sessions.get(sessionId)
-        if (attached !== undefined) return { observation: this.live(attached, projectionMode), session: attached }
+        if (allowLive) {
+          const attached = this.ctx.sessions.get(sessionId)
+          if (attached !== undefined) return { observation: this.live(attached, projectionMode), session: attached }
+        }
         // The handle marks persisted events as adoptable; synthetic closers
         // are owned by this read, so the combined seed needs no copy.
         const seed = loaded.events
@@ -156,10 +173,17 @@ export class SessionObservationReader {
             eventState: loaded.eventState,
           })
         } catch (error: unknown) {
-          // The store rejects an id with a live owner: that owner is the
-          // fresher source, so retry the live path. Any other rejection means
-          // the stored log failed restore validation.
-          if (this.ctx.sessions.get(sessionId) !== undefined) continue
+          // The store rejects an id with a live owner: when live reads are
+          // permitted, retry the live path; otherwise fail loudly as a source
+          // conflict instead of looping or misclassifying the log as corrupt.
+          if (this.ctx.sessions.get(sessionId) !== undefined) {
+            if (allowLive) continue
+            throw new SessionQueryError(
+              `session "${sessionId}" is live while allowLive is false`,
+              'SESSION_QUERY_SOURCE_CONFLICT',
+              { cause: error },
+            )
+          }
           throw new SessionQueryError(
             `stored session "${sessionId}" is corrupt: ${errorMessage(error)}`,
             'SESSION_QUERY_CORRUPT_SESSION',
@@ -173,7 +197,7 @@ export class SessionObservationReader {
           events: Object.freeze(seed),
           refs: 0,
         }
-        this.store(sessionId, entry)
+        if (memoize) this.store(sessionId, entry)
       }
 
       let projections: ProjectionSnapshot | undefined
@@ -219,9 +243,10 @@ export class SessionObservationReader {
     persistence: SessionPersistence,
     sessionId: SessionId,
     signal: AbortSignal | undefined,
+    memoize: boolean,
   ): Promise<ColdSessionLog> {
     try {
-      return await readColdSessionLog(persistence, sessionId, signal)
+      return await readColdSessionLog(persistence, sessionId, signal, memoize ? undefined : false)
     } catch (error: unknown) {
       throwIfObservationAborted(signal)
       throw mapPersistenceFailure(sessionId, error)

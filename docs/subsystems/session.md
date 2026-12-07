@@ -879,6 +879,22 @@ Host service backing the generated `ctx.remote.session` namespace.
 
 ```ts cordis-catalog
 /**
+ * Register a domain search-scope contributor for `session/search`, `session/searchEvents`,
+ * and `session/preview`.
+ * @param contributor - extra event types, surfaces, and open-string `sourceKind` classifier.
+ * @returns idempotent disposer that unregisters the contributor.
+ */
+registerSearchScopeContributor(contributor: SearchScopeContributor): () => void
+
+/**
+ * Register a domain list-activity contributor for non-blank detection, recency merging,
+ * and `api-session/activity` emission.
+ * @param contributor - independent projection reader and event activity predicates.
+ * @returns idempotent disposer that unregisters the contributor.
+ */
+registerListActivityContributor(contributor: ListActivityContributor): () => void
+
+/**
  * Resolve or resume one ordinary Session for another Host API domain.
  * @param sessionId - Session identity whose Agent owns the operation.
  * @returns the live Agent or the stable Session-domain failure.
@@ -897,11 +913,29 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * Search visible Session content without resuming an Agent. A non-owner
  * receives only the hits whose Session `allows()` admits; `hasMore`
  * describes the bounded result before that filtering.
- * @param request - literal message-content query.
+ * @param request - search query, queryMode, scope, workspace, sourceKind, limit, and cursor.
  * @param signal - cancellation for list and search reads.
  * @returns authorized bounded Session search results.
  */
 @Remote('search') async search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue>
+
+/**
+ * Search matching body events within one Session without activating an Agent.
+ * @param request - target Session, query, optional queryMode, limit, and cursor.
+ * @param signal - cancellation for event search reads.
+ * @returns bounded matching event hits.
+ */
+@Remote('searchEvents') searchEvents(request: SessionSearchEventsRequest, signal: AbortSignal): Promise<SessionSearchEventsValue>
+
+/**
+ * Read one read-only preview page of a Session aligned with native history pagination.
+ * Enforces delete-tombstone checks, disables live fallback for archived Sessions, avoids
+ * observation and cold-log cache mutation, and imposes no artificial byte or message limits.
+ * @param request - target Session, native history page window, and optional highlight query.
+ * @param signal - cancellation for persistence reads.
+ * @returns standard `SessionEventsPage` plus read-only preview metadata.
+ */
+@Remote('preview') async preview(request: SessionPreviewRequest, signal: AbortSignal): Promise<SessionPreviewValue>
 
 /**
  * Create one ordinary Session for a new conversation, reusing the named blank Session while it is reusable.
@@ -1249,6 +1283,42 @@ fork(source: SessionForkSource, boundary?: SessionSeq, childSessionId?: SessionI
 Types: [CreateSessionOptions](persistence.md) · [PrepareSessionOptions](persistence.md) · [SessionId](core.md)
 
 Source: [`packages/core/session/src/index.ts`](../../packages/core/session/src/index.ts)
+
+<a id="ctxvoiceedge--voiceedgeservice"></a>
+
+### `ctx.voiceEdge` — `VoiceEdgeService`
+
+Read-only host service exposed on `ctx.voiceEdge`.
+
+```ts cordis-catalog
+/**
+ * Test whether `sessionId` belongs to a voice-edge mirror session.
+ *
+ * @param sessionId Target session identifier.
+ * @returns True when the session is bound to a live voice-edge mirror conversation.
+ */
+isMirrorSession(sessionId: SessionId): boolean
+
+/**
+ * Test whether `sessionId` currently has queued or in-flight tool executions.
+ *
+ * @param sessionId Target session identifier.
+ * @returns True when the session has queued or in-flight tool calls.
+ */
+hasActiveTools(sessionId: SessionId): boolean
+
+/**
+ * Read a point-in-time snapshot of the mirror session's binding and tool state.
+ *
+ * @param sessionId Target session identifier.
+ * @returns Point-in-time snapshot of binding, active tool count, and pending bind status.
+ */
+getSessionState(sessionId: SessionId): VoiceEdgeSessionState
+```
+
+Types: [SessionId](core.md)
+
+Source: [`packages/host/voice-edge/src/types.ts`](../../packages/host/voice-edge/src/types.ts)
 
 <a id="api-session-events"></a>
 

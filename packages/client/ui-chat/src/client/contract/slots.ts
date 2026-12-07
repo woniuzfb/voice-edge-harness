@@ -2,7 +2,7 @@
 import type { RefObject } from 'react'
 import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
-import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { ISessions, PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type {
@@ -23,6 +23,7 @@ import type { ChatKey } from '../locale.ts'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 // Type-only: the Session-scope access Hook (`useAccess`) the Chat entries read.
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+import type { PendingSessionFocus } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { createChatStore } from '../stores.ts'
 import type { ChatPresentationPolicy } from '../presentation-policy.ts'
 import type { FlowMotionRows } from '../chat/flow-motion.ts'
@@ -333,6 +334,8 @@ export interface ChatViewInjected {
     interactionIds: ObservableSnapshot<readonly string[]>
     /** Live presentation policy derived from the accepted work-details mode. */
     presentation: ObservableSnapshot<ChatPresentationPolicy>
+    /** Single-slot focus handoff pending consumption by the target Session's chat view. */
+    pendingFocus: ObservableSnapshot<PendingSessionFocus | null>
   }
   keyedHooks: {
     /** Resolve the stable source for one Chat Node key. */
@@ -359,6 +362,10 @@ export interface ChatViewInjected {
     read: () => ChatScrollPosition | null
   }
   forkAt: (seq: number) => void
+  /** Consume and clear the pending focus handoff for this Session when it matches. */
+  consumeFocus: () => PendingSessionFocus | null
+  /** Optional within-session full-text event search used by the match jump bar. */
+  searchEvents?: ISessions['searchEvents']
 }
 
 /** Session-owned node sources shared with the view, plus the flow's connection state. */
@@ -376,6 +383,8 @@ export interface ChatFlowOwnerProps extends Pick<ChatNodeOwnerProps,
   readonly pendingInputs: readonly (PendingSubmission | InboxState['next-step'][number])[]
   readonly lastInputTurn: number | undefined
   readonly deferCollapse: boolean
+  /** Node key temporarily highlighted after a search or focus jump. */
+  readonly highlightNodeKey?: string | null
 }
 
 /** Full props of the Chat-owned flow renderer. */

@@ -4,6 +4,7 @@
  * @module @deepseek-ai/dsh-session-query
  */
 
+import { createHash } from 'node:crypto'
 import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
 import { Context, Service } from '@deepseek-ai/cordis'
 import {
@@ -16,6 +17,7 @@ import {
 import { foldSessionTitle } from '@deepseek-ai/dsh-session-title'
 import type { SessionTitleSnapshot } from '@deepseek-ai/dsh-session-title'
 import type {
+  SessionEventExtractorDescriptor,
   SessionEventResultFilter,
   SessionEventSearchPage,
   SessionEventReadRequest,
@@ -71,7 +73,11 @@ export {
 export { readColdSessionLog } from './cold-read.ts'
 export type { ColdSessionLog } from './cold-read.ts'
 export { extractSessionEventText } from './extraction.ts'
-export { buildSessionEventRecords, buildSessionEventSearchDocuments } from './documents.ts'
+export {
+  buildSessionEventRecords,
+  buildSessionEventSearchDocuments,
+  type BuildSessionEventSearchDocumentsOptions,
+} from './documents.ts'
 export {
   compileSessionTextFilter,
   filterSessionEventDocuments,
@@ -101,6 +107,8 @@ export abstract class SessionQueryEngine extends Service {
   private readonly _readWindowMax: number
   private readonly _corpus: SessionCorpus
   private readonly _observations: SessionObservationReader
+  private readonly _eventExtractors = new Map<string, SessionEventExtractorDescriptor>()
+  private _extractorRegistryEpoch: string = computeExtractorRegistryEpoch(this._eventExtractors)
 
   constructor(ctx: Context, config: Config = {}) {
     super(ctx, 'sessionQuery')
@@ -157,10 +165,70 @@ export abstract class SessionQueryEngine extends Service {
   }
 
   /**
+   * Deterministic SHA-256 fingerprint of the sorted `<eventType>@<version>` list
+   * of currently registered custom event extractors.
+   */
+  get extractorRegistryEpoch(): string {
+    return this._extractorRegistryEpoch
+  }
+
+  /**
+   * Register a versioned custom text extractor for a session event type.
+   * Replacing an existing extractor or changing its version updates
+   * {@link extractorRegistryEpoch} and notifies backend subclasses.
+   * @param eventType - exact session event type discriminant.
+   * @param descriptor - versioned extractor descriptor.
+   * @returns idempotent disposer that unregisters this descriptor when still active.
+   */
+  registerEventExtractor(
+    eventType: string,
+    descriptor: SessionEventExtractorDescriptor,
+  ): () => void {
+    if (typeof eventType !== 'string' || eventType.trim().length === 0) {
+      throw new SessionQueryError(
+        'session-query: event extractor eventType must be a non-empty string',
+        'SESSION_QUERY_INVALID_CONFIG',
+      )
+    }
+    if (
+      typeof descriptor.version !== 'string'
+      || descriptor.version.trim().length === 0
+      || typeof descriptor.extract !== 'function'
+    ) {
+      throw new SessionQueryError(
+        'session-query: event extractor descriptor must provide a non-empty version and extract function',
+        'SESSION_QUERY_INVALID_CONFIG',
+      )
+    }
+    this._eventExtractors.set(eventType, descriptor)
+    this._extractorRegistryEpoch = computeExtractorRegistryEpoch(this._eventExtractors)
+    this._onEventExtractorsChanged()
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      if (this._eventExtractors.get(eventType) !== descriptor) return
+      this._eventExtractors.delete(eventType)
+      this._extractorRegistryEpoch = computeExtractorRegistryEpoch(this._eventExtractors)
+      this._onEventExtractorsChanged()
+    }
+  }
+
+  /** Read-only view of registered custom event extractors for backend subclasses. */
+  protected get eventExtractors(): ReadonlyMap<string, SessionEventExtractorDescriptor> {
+    return this._eventExtractors
+  }
+
+  /** Hook invoked whenever custom event extractors are registered, replaced, or unregistered. */
+  protected _onEventExtractorsChanged(): void {
+    // Subclasses override to invalidate derived indexes or bump generations.
+  }
+
+  /**
    * Search the live-preferred logical corpus and group by session.
    * @param request - query text, metadata filters, page size, and cursor.
    * @param exec - optional cancellation control.
-   * @returns session hits ranked by their strongest matching event.
+   * @returns session hits ordered newest-first by latest session activity time, with ties ranked by their strongest matching event.
    */
   abstract searchSessions(
     request: SessionSearchRequest,
@@ -415,6 +483,15 @@ export abstract class SessionQueryEngine extends Service {
     }
     return value
   }
+}
+
+function computeExtractorRegistryEpoch(
+  extractors: ReadonlyMap<string, SessionEventExtractorDescriptor>,
+): string {
+  const entries = [...extractors.entries()]
+    .map(([eventType, descriptor]) => `${eventType}@${descriptor.version}`)
+    .sort()
+  return createHash('sha256').update(entries.join('\n')).digest('hex')
 }
 
 export default SessionQueryEngine

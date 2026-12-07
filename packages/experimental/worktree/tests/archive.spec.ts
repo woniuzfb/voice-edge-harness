@@ -486,4 +486,41 @@ describe('archive-triggered worktree cleanup', () => {
     expect(await result).toBeNull()
     await access(f.worktree.path)
   })
+
+  it('cancels an unadmitted cleanup and waits for settlement on workspace/session-delete-drain', async () => {
+    const f = await fixture()
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    removeCheckout.mockImplementation(async (...args) => {
+      entered.resolve(undefined)
+      await release.promise
+      return await actualRemoveCheckout(...args)
+    })
+    cleanups.push(async () => { release.resolve(undefined) })
+    await f.ctx.workspaceRegistry.archiveSession(f.session.id)
+    await entered.promise
+
+    let drainSettled = false
+    const drain = f.ctx.parallel('workspace/session-delete-drain', {
+      sessionId: f.session.id,
+      signal: new AbortController().signal,
+    }).then(() => { drainSettled = true })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(drainSettled).toBe(false)
+
+    release.resolve(undefined)
+    await drain
+    expect(drainSettled).toBe(true)
+    expect(await f.ctx.worktrees.cleanupOf(f.session, null)).toBeNull()
+    await access(f.worktree.path)
+
+    const aborted = new AbortController()
+    aborted.abort(new Error('drain timed out'))
+    await expect(f.ctx.parallel('workspace/session-delete-drain', {
+      sessionId: f.session.id,
+      signal: aborted.signal,
+    })).rejects.toMatchObject({
+      errors: [expect.objectContaining({ message: 'drain timed out' })],
+    })
+  })
 })

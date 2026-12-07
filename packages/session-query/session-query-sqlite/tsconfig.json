@@ -9,6 +9,9 @@
   ],
   "references": [
     {
+      "path": "../../../native/system/packages/entry"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {
@@ -22,6 +25,9 @@
     },
     {
       "path": "../../session/session-persistence"
+    },
+    {
+      "path": "../../workspace/workspace"
     },
     {
       "path": "../session-query"

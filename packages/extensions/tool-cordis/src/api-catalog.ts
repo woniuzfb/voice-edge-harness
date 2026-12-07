@@ -374,6 +374,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['when called by a descendant or persistence fails. An appended selection remains active; retrying the same selection flushes without a duplicate event.'],
       },
       {
+        signature: 'async applyDefaultEnabled(agent: Agent, signal?: AbortSignal): Promise<void>',
+        description: 'Apply the configured default Team mode to a root Session that has not recorded a Team selection. Safe both before Agent publication (during resume setup, after Session announcement) and on live Agents.',
+        parameters: [{ name: 'agent', description: 'root Agent whose Session may receive the configured default.' }, { name: 'signal', description: 'optional cancellation checked before appending `team/mode`.' }],
+        returns: 'fulfillment after the appended selection flushes, or immediately when no change applies.',
+      },
+      {
         signature: 'async createTask(caller: Agent, request: CreateTeamTaskRequest, signal?: AbortSignal): Promise<TeamTaskView>',
         description: 'Create one unowned pending task in the Team Lead log.',
         parameters: [{ name: 'caller', description: 'exact live Team member creating the task.' }, { name: 'request', description: 'task text, blockers, and advisory write scopes.' }, { name: 'signal', description: 'cancellation before the task event is appended; omitted means no cancellation.' }],
@@ -2908,6 +2914,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     description: 'Host service backing the generated `ctx.remote.session` namespace.',
     methods: [
       {
+        signature: 'registerSearchScopeContributor(contributor: SearchScopeContributor): () => void',
+        description: 'Register a domain search-scope contributor for `session/search`, `session/searchEvents`, and `session/preview`.',
+        parameters: [{ name: 'contributor', description: 'extra event types, surfaces, and open-string `sourceKind` classifier.' }],
+        returns: 'idempotent disposer that unregisters the contributor.',
+      },
+      {
+        signature: 'registerListActivityContributor(contributor: ListActivityContributor): () => void',
+        description: 'Register a domain list-activity contributor for non-blank detection, recency merging, and `api-session/activity` emission.',
+        parameters: [{ name: 'contributor', description: 'independent projection reader and event activity predicates.' }],
+        returns: 'idempotent disposer that unregisters the contributor.',
+      },
+      {
         signature: 'resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>',
         description: 'Resolve or resume one ordinary Session for another Host API domain.',
         parameters: [{ name: 'sessionId', description: 'Session identity whose Agent owns the operation.' }],
@@ -2922,8 +2940,20 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: '@Remote(\'search\') async search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue>',
         description: 'Search visible Session content without resuming an Agent. A non-owner receives only the hits whose Session `allows()` admits; `hasMore` describes the bounded result before that filtering.',
-        parameters: [{ name: 'request', description: 'literal message-content query.' }, { name: 'signal', description: 'cancellation for list and search reads.' }],
+        parameters: [{ name: 'request', description: 'search query, queryMode, scope, workspace, sourceKind, limit, and cursor.' }, { name: 'signal', description: 'cancellation for list and search reads.' }],
         returns: 'authorized bounded Session search results.',
+      },
+      {
+        signature: '@Remote(\'searchEvents\') searchEvents(request: SessionSearchEventsRequest, signal: AbortSignal): Promise<SessionSearchEventsValue>',
+        description: 'Search matching body events within one Session without activating an Agent.',
+        parameters: [{ name: 'request', description: 'target Session, query, optional queryMode, limit, and cursor.' }, { name: 'signal', description: 'cancellation for event search reads.' }],
+        returns: 'bounded matching event hits.',
+      },
+      {
+        signature: '@Remote(\'preview\') async preview(request: SessionPreviewRequest, signal: AbortSignal): Promise<SessionPreviewValue>',
+        description: 'Read one read-only preview page of a Session aligned with native history pagination. Enforces delete-tombstone checks, disables live fallback for archived Sessions, avoids observation and cold-log cache mutation, and imposes no artificial byte or message limits.',
+        parameters: [{ name: 'request', description: 'target Session, native history page window, and optional highlight query.' }, { name: 'signal', description: 'cancellation for persistence reads.' }],
+        returns: 'standard `SessionEventsPage` plus read-only preview metadata.',
       },
       {
         signature: '@Remote(\'create\') create(request: SessionCreateRequest): Promise<SessionCreateValue>',
@@ -3282,6 +3312,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Inspect domain-owned state without attaching or resuming a cold Session. The getter runs synchronously after preparation and must not mutate or retain the Session.',
         parameters: [{ name: 'sessionId', description: 'logical Session identity.' }, { name: 'read', description: 'domain getter returning detached data.' }, { name: 'signal', description: 'preparation cancellation.' }],
         returns: 'the getter\'s value at the current live or prepared cut.',
+      },
+      {
+        signature: 'registerEventExtractor( eventType: string, descriptor: SessionEventExtractorDescriptor, ): () => void',
+        description: 'Register a versioned custom text extractor for a session event type. Replacing an existing extractor or changing its version updates extractorRegistryEpoch and notifies backend subclasses.',
+        parameters: [{ name: 'eventType', description: 'exact session event type discriminant.' }, { name: 'descriptor', description: 'versioned extractor descriptor.' }],
+        returns: 'idempotent disposer that unregisters this descriptor when still active.',
       },
       {
         signature: 'abstract searchSessions( request: SessionSearchRequest, exec?: SessionSearchExecContext, ): Promise<SessionSearchPage<SessionSearchHit>>',
@@ -4560,6 +4596,31 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'voiceEdge',
+    summary: 'Read-only host service exposed on `ctx.voiceEdge`.',
+    description: 'Read-only host service exposed on `ctx.voiceEdge`.',
+    methods: [
+      {
+        signature: 'isMirrorSession(sessionId: SessionId): boolean',
+        description: 'Test whether `sessionId` belongs to a voice-edge mirror session.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }],
+        returns: 'True when the session is bound to a live voice-edge mirror conversation.',
+      },
+      {
+        signature: 'hasActiveTools(sessionId: SessionId): boolean',
+        description: 'Test whether `sessionId` currently has queued or in-flight tool executions.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }],
+        returns: 'True when the session has queued or in-flight tool calls.',
+      },
+      {
+        signature: 'getSessionState(sessionId: SessionId): VoiceEdgeSessionState',
+        description: 'Read a point-in-time snapshot of the mirror session\'s binding and tool state.',
+        parameters: [{ name: 'sessionId', description: 'Target session identifier.' }],
+        returns: 'Point-in-time snapshot of binding, active tool count, and pending bind status.',
+      },
+    ],
+  },
+  {
     key: 'web',
     summary: 'The web access service.',
     description: 'The web access service. Registered as `ctx.web` (one instance per context) and exposed to Clients as the `web` Remote namespace (`listProviders`).\n\nSelection semantics (resolved at execution time, never order-dependent):\n\n- A configured id that is registered and `available()` → that provider.\n- A configured id not registered → `WEB_PROVIDER_CONFIGURED_MISSING`.\n- A configured id registered but unavailable → `WEB_PROVIDER_CONFIGURED_UNAVAILABLE`.\n- No search id configured, and the provider assigned to the route of the model request the search serves is usable → that provider: `deepseek-official` (Messages search) on the `deepseek-official` and `deepseek-account` routes, `deepseek-search-api` on every other route and outside a model request.\n- No id configured, exactly one registered usable provider → that provider.\n- No id configured, multiple usable providers → `WEB_PROVIDER_AMBIGUOUS`.\n- No id configured, no usable provider → `WEB_PROVIDER_UNAVAILABLE`.',
@@ -4933,20 +4994,44 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the complete committed workspace order.',
       },
       {
+        signature: 'getSessionDeleteState(sessionId: SessionId): SessionDeleteState | undefined',
+        description: 'Read the current delete tombstone state for a session, or `undefined` when no delete or recovery is active for it.',
+        parameters: [{ name: 'sessionId', description: 'The session to inspect.' }],
+        returns: 'the active tombstone state, or `undefined`.',
+      },
+      {
+        signature: 'getSessionArchiveState(sessionId: SessionId): SessionArchiveState | undefined',
+        description: 'Read the current transient (`\'archiving\'`) or committed (`\'archived\'`) archive state for a session, or `undefined` when neither applies.',
+        parameters: [{ name: 'sessionId', description: 'The session to inspect.' }],
+        returns: '`\'archiving\'`, `\'archived\'`, or `undefined`.',
+      },
+      {
+        signature: 'isValidRecoveryToken(sessionId: SessionId, token: unknown): boolean',
+        description: 'Verify whether `token` is the active recovery authorization token minted by an in-flight recoverFailedDelete call for `sessionId`.',
+        parameters: [{ name: 'sessionId', description: 'The session being recovered.' }, { name: 'token', description: 'Candidate token supplied by a recovery consumer.' }],
+        returns: '`true` only while that exact token authorizes recovery for `sessionId`.',
+      },
+      {
+        signature: 'recoverFailedDelete<T>( sessionId: SessionId, recoverFn: (recoveryToken: SessionDeleteRecoveryToken) => Promise<T>, ): Promise<T>',
+        description: 'Controlled serialized recovery for a session stuck in `\'delete-failed\'`. Transitions the tombstone to `\'recovering\'`, mints a single-use recovery token for `recoverFn`, and clears the tombstone atomically only after `recoverFn` resolves. Refuses any session not in `\'delete-failed\'` or still recorded in durable `pendingSessionDeletes`.',
+        parameters: [{ name: 'sessionId', description: 'The failed-delete session to recover.' }, { name: 'recoverFn', description: 'Recovery workflow authorized by the minted token.' }],
+        returns: 'the resolved value of `recoverFn`.',
+      },
+      {
         signature: 'archiveSession(sessionId: SessionId, options: ArchiveSessionOptions = {}): Promise<void>',
-        description: 'Archive one session durably. The session must exist (live or in session persistence); its workspace accounting — or lack of one — is irrelevant. Without `stopActivity` the session must also be inactive: the `workspace/session-activity` waterfall is asked once, and any reported activity rejects with WorkspaceActiveSessionError before anything is written. With `stopActivity` the archive is written without an activity check, and the `workspace/session-stop` providers are then asked to stop the session\'s work: the durable archive set is what a provider\'s `agent/pre-step` gate reads, so every wake the stops induce is already blocked. Archiving drops the session\'s pin in the same durable write (pinning and archival are mutually exclusive). An already archived id resolves without writing, asking, or stopping.',
+        description: 'Archive one session durably. The session must exist (live or in session persistence) and must not be under a delete tombstone; its workspace accounting — or lack of one — is irrelevant. Without `stopActivity` the session must also be inactive: the `workspace/session-activity` waterfall is asked once while the session is marked `\'archiving\'`, and any reported activity rejects with WorkspaceActiveSessionError before anything is written. With `stopActivity` the archive is written without an activity check, and the `workspace/session-stop` providers are then asked to stop the session\'s work. Archiving drops the session\'s pin in the same durable write. An already archived id resolves without writing, asking, or stopping.',
         parameters: [{ name: 'sessionId', description: 'The session to archive.' }, { name: 'options', description: 'Whether running work is stopped instead of refusing.' }],
         returns: 'resolution after durability, any stop requests, and follow-up admission.',
       },
       {
         signature: 'unarchiveSession(sessionId: SessionId): Promise<void>',
-        description: 'Unarchive one session durably by dropping it from the registry-global archive set; the accounting slot was never touched, so the session returns to its recorded position. Unarchiving runs no session-existence check because removing an id cannot introduce an unknown one, so an entry whose session is gone still resolves. An id that is not archived resolves without writing.',
+        description: 'Unarchive one session durably by dropping it from the registry-global archive set; the accounting slot was never touched, so the session returns to its recorded position. Unarchiving runs no session-existence check because removing an id cannot introduce an unknown one, so an entry whose session is gone still resolves. An id that is not archived resolves without writing. Refuses sessions under a delete tombstone.',
         parameters: [{ name: 'sessionId', description: 'The session to unarchive.' }],
         returns: 'resolution after durability.',
       },
       {
         signature: 'pinSession(sessionId: SessionId): Promise<void>',
-        description: 'Pin one session durably, prepending it to the registry-global pin set. The session must exist (live or in session persistence) and must not be archived. An already pinned id resolves without writing or reordering.',
+        description: 'Pin one session durably, prepending it to the registry-global pin set. The session must exist (live or in session persistence) and must not be archived, archiving, or under a delete tombstone. An already pinned id resolves without writing or reordering.',
         parameters: [{ name: 'sessionId', description: 'The session to pin.' }],
         returns: 'resolution after durability.',
       },
@@ -4957,10 +5042,10 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'resolution after durability.',
       },
       {
-        signature: 'deleteSession(sessionId: SessionId): Promise<void>',
-        description: 'Delete one session\'s durable log and every registry reference to it. Live sessions reject; an unknown id still clears any stale registry references and resolves (delete is idempotent at the registry boundary). The durable log is deleted first, so a mid-way failure leaves the log recoverable through persistence rather than losing it while the registry still lists it.',
-        parameters: [{ name: 'sessionId', description: 'The session to delete.' }],
-        returns: 'resolution after durability.',
+        signature: 'deleteSession(sessionId: SessionId, options: DeleteSessionOptions = {}): Promise<DeleteSessionResult>',
+        description: 'Delete one session and any `origin === \'subagent\'` descendant tree in post-order (leaf-to-root), enforcing commit-boundary tombstones, zero-side-effect pre-checks before the first drain, and durable `pendingSessionDeletes` fail-closed recovery. Ordinary user forks (`origin !== \'subagent\'`) are never cascaded.',
+        parameters: [{ name: 'sessionId', description: 'The root session to delete.' }, { name: 'options', description: 'Optional agent disposal callbacks and drain timeout/signal.' }],
+        returns: 'structured deletion outcome.',
       },
       {
         signature: 'async resolveByPath(path: string): Promise<Workspace | undefined>',
@@ -5728,12 +5813,28 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'request', description: 'newly archived Session; repeated archive requests do not dispatch.' }],
   },
   {
+    name: 'workspace/session-delete-drain',
+    mode: 'parallel',
+    signature: '\'workspace/session-delete-drain\'(request: SessionDeleteDrainRequest): Promise<void> | void',
+    summary: 'Awaitable teardown and quiescence barrier dispatched for a session about to be durably deleted.',
+    description: 'Awaitable teardown and quiescence barrier dispatched for a session about to be durably deleted. Any listener rejection or timeout aborts deletion.',
+    parameters: [{ name: 'request', description: 'Session being drained and the drain timeout signal.' }],
+  },
+  {
     name: 'workspace/session-deleted',
     mode: 'emit',
     signature: '\'workspace/session-deleted\'(sessionId: SessionId): void',
     summary: 'One session\'s durable log and every registry reference were deleted.',
     description: 'One session\'s durable log and every registry reference were deleted. Fires after the durable deletion committed; listener failures are logged and contained.',
     parameters: [{ name: 'sessionId', description: 'the deleted session id.' }],
+  },
+  {
+    name: 'workspace/session-purge-derived',
+    mode: 'parallel',
+    signature: '\'workspace/session-purge-derived\'(request: SessionPurgeDerivedRequest): Promise<void> | void',
+    summary: 'Purge derived caches and search indexes for a session before deleting its durable source log.',
+    description: 'Purge derived caches and search indexes for a session before deleting its durable source log. Any listener rejection aborts source deletion.',
+    parameters: [{ name: 'request', description: 'Session whose derived state must be purged.' }],
   },
   {
     name: 'workspace/session-stop',
@@ -6600,6 +6701,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type DeepSeekLlmApiJson = null | boolean | number | string | DeepSeekLlmApiJson[] | {\n    [key: string]: DeepSeekLlmApiJson;\n};',
   },
   {
+    name: 'DeleteSessionFailure',
+    declaration: 'export interface DeleteSessionFailure {\n    readonly sessionId: SessionId;\n    readonly code: string;\n    readonly message: string;\n}',
+  },
+  {
+    name: 'DeleteSessionOptions',
+    declaration: 'export interface DeleteSessionOptions {\n    readonly hasLiveAgent?: (id: SessionId) => boolean;\n    readonly disposeAgent?: (id: SessionId) => Promise<boolean>;\n    readonly drainTimeoutMs?: number;\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
+    name: 'DeleteSessionResult',
+    declaration: 'export type DeleteSessionResult = {\n    readonly deleted: true;\n    readonly deletedIds: readonly SessionId[];\n    readonly partial?: false;\n    readonly failed?: undefined;\n    readonly remainingIds?: readonly SessionId[];\n} | {\n    readonly deleted: false;\n    readonly deletedIds: readonly SessionId[];\n    readonly partial: true;\n    readonly failed: DeleteSessionFailure;\n    readonly remainingIds: readonly SessionId[];\n};',
+  },
+  {
     name: 'DeliveryRetentionBounds',
     declaration: 'export interface DeliveryRetentionBounds {\n    readonly days: number;\n    readonly records: number;\n}',
   },
@@ -7406,6 +7519,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'KvUnitDescriptor',
     declaration: 'export interface KvUnitDescriptor {\n    readonly name: string;\n    readonly version: number;\n    readonly tables: readonly string[];\n    readonly hasGlobal: boolean;\n    readonly layout?: \'single\' | \'per-record\';\n    readonly compatibleVersions?: readonly number[];\n}',
+  },
+  {
+    name: 'ListActivityContributor',
+    declaration: 'export interface ListActivityContributor {\n    readonly projectionKey?: string;\n    readonly readActivity?: (values: Readonly<Record<string, unknown>> | undefined, header: SessionHeader) => {\n        readonly blank?: boolean;\n        readonly lastPromptAt?: number | null;\n    } | undefined;\n    readonly isConversationStartEvent?: (event: SessionEvent) => boolean;\n    readonly activityTimeOf?: (event: SessionEvent) => number | undefined;\n}',
   },
   {
     name: 'ListVersionsOptions',
@@ -8588,10 +8705,6 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type ReviewDecision = \'approved\' | \'changes-requested\' | \'review-required\' | \'none\';',
   },
   {
-    name: 'ReviewVerdict',
-    declaration: 'export type ReviewVerdict = \'approved\' | \'changes-requested\' | \'commented\' | \'dismissed\';',
-  },
-  {
     name: 'RpcId',
     declaration: 'export type RpcId = Branded<\'rpc-id\'>;',
   },
@@ -8780,6 +8893,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SearchResultView = SearchMatchesResultView | SearchPathsResultView;',
   },
   {
+    name: 'SearchScopeContributor',
+    declaration: 'export interface SearchScopeContributor {\n    readonly eventTypes?: readonly string[];\n    readonly surfaces?: readonly (\'current\' | \'shadowed\' | \'log-only\')[];\n    readonly sourceKind?: string;\n    readonly matchesSession?: (header: SessionHeader) => boolean;\n    readonly isVisibleInSearch?: (header: SessionHeader) => boolean;\n}',
+  },
+  {
     name: 'SerializedElement',
     declaration: 'export interface SerializedElement {\n    readonly type: \'Box\' | \'Text\' | \'Button\';\n    readonly props: Readonly<Record<string, string | number | boolean>>;\n    readonly children: readonly SerializedNode[];\n    readonly actionId?: string;\n}',
   },
@@ -8822,6 +8939,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionAddress',
     declaration: 'export type SessionAddress = {\n    readonly kind: \'session\';\n    readonly sessionId: SessionId;\n} | {\n    readonly kind: \'subagent\';\n    readonly parentSessionId: SessionId;\n    readonly childSessionId: SessionId;\n    readonly mode: \'one-shot\' | \'continuable\' | \'unknown\';\n};',
+  },
+  {
+    name: 'SessionArchiveState',
+    declaration: 'export type SessionArchiveState = \'archiving\' | \'archived\';',
   },
   {
     name: 'SessionAssistantStreamAttempt',
@@ -8880,6 +9001,18 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionCreateValue {\n    readonly sessionId: SessionId;\n    readonly agentPreset?: string;\n}',
   },
   {
+    name: 'SessionDeleteDrainRequest',
+    declaration: 'export interface SessionDeleteDrainRequest {\n    readonly sessionId: SessionId;\n    readonly signal: AbortSignal;\n}',
+  },
+  {
+    name: 'SessionDeleteRecoveryToken',
+    declaration: 'export interface SessionDeleteRecoveryToken {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'SessionDeleteState',
+    declaration: 'export type SessionDeleteState = \'deleting\' | \'delete-failed\' | \'cleanup-pending\' | \'recovering\';',
+  },
+  {
     name: 'SessionEndInput',
     declaration: 'export interface SessionEndInput {\n    reason: \'clear\' | \'logout\' | \'prompt_input_exit\' | \'resume\' | \'other\';\n    sessionId: string;\n}',
   },
@@ -8894,6 +9027,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionEventEntry',
     declaration: 'export interface SessionEventEntry {\n    readonly type: \'event\';\n    readonly event: SessionWireEvent;\n}',
+  },
+  {
+    name: 'SessionEventExtractor',
+    declaration: 'export type SessionEventExtractor = (event: SessionEvent) => string;',
+  },
+  {
+    name: 'SessionEventExtractorDescriptor',
+    declaration: 'export interface SessionEventExtractorDescriptor {\n    readonly version: string;\n    readonly extract: SessionEventExtractor;\n}',
   },
   {
     name: 'SessionEventFrame',
@@ -8929,7 +9070,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionEventSearchHit',
-    declaration: 'export interface SessionEventSearchHit extends SessionEventRecord {\n    snippet: string;\n}',
+    declaration: 'export interface SessionEventSearchHit extends SessionEventRecord {\n    snippet: string;\n    matchRanges?: readonly SessionSearchMatchRange[];\n}',
   },
   {
     name: 'SessionEventSearchPage',
@@ -8937,7 +9078,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionEventSearchRequest',
-    declaration: 'export interface SessionEventSearchRequest {\n    sessionId: SessionId;\n    query: string;\n    filters?: readonly SessionEventMetadataFilter[];\n    limit?: number;\n    cursor?: SessionSearchCursor;\n}',
+    declaration: 'export interface SessionEventSearchRequest {\n    sessionId: SessionId;\n    query: string;\n    queryMode?: SessionSearchQueryMode;\n    filters?: readonly SessionEventMetadataFilter[];\n    limit?: number;\n    cursor?: SessionSearchCursor;\n}',
   },
   {
     name: 'SessionEventsPage',
@@ -9109,7 +9250,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionObservationOptions',
-    declaration: 'export interface SessionObservationOptions {\n    readonly signal?: AbortSignal;\n    readonly projectionMode?: \'all\' | \'none\';\n}',
+    declaration: 'export interface SessionObservationOptions {\n    readonly signal?: AbortSignal;\n    readonly projectionMode?: \'all\' | \'none\';\n    readonly memoize?: boolean;\n    readonly allowLive?: boolean;\n}',
   },
   {
     name: 'SessionObserveEventRequest',
@@ -9145,7 +9286,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionPersistenceOpenOptions',
-    declaration: 'export interface SessionPersistenceOpenOptions {\n    readonly signal?: AbortSignal;\n}',
+    declaration: 'export interface SessionPersistenceOpenOptions {\n    readonly signal?: AbortSignal;\n    readonly memoize?: boolean;\n}',
   },
   {
     name: 'SessionPersistenceRevision',
@@ -9158,6 +9299,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionPersistenceStatOptions',
     declaration: 'export interface SessionPersistenceStatOptions {\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
+    name: 'SessionPreviewRequest',
+    declaration: 'export interface SessionPreviewRequest extends Omit<SessionPageRequest, \'address\'> {\n    readonly sessionId: SessionId;\n    readonly query?: string;\n}',
+  },
+  {
+    name: 'SessionPreviewValue',
+    declaration: 'export interface SessionPreviewValue extends SessionEventsPage {\n    readonly sessionId: SessionId;\n    readonly isArchived: boolean;\n    readonly sourceKind: string;\n    readonly matchRanges?: Readonly<Record<number, readonly SessionSearchMatchRange[]>>;\n}',
   },
   {
     name: 'SessionProjectionBaseline',
@@ -9228,6 +9377,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionPromptValue {\n    readonly accepted: true;\n}',
   },
   {
+    name: 'SessionPurgeDerivedRequest',
+    declaration: 'export interface SessionPurgeDerivedRequest {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
     name: 'SessionQueuedItem',
     declaration: 'export interface SessionQueuedItem {\n    readonly id: MessageId;\n    readonly placement: \'queued\' | \'steering\' | \'context\';\n    readonly rpcId?: SessionRequestId;\n    readonly content: readonly JsonValue[];\n}',
   },
@@ -9272,24 +9425,40 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export type SessionSearchCursor = Branded<\'SessionSearchCursor\'>;',
   },
   {
+    name: 'SessionSearchEventItem',
+    declaration: 'export interface SessionSearchEventItem {\n    readonly seq: number;\n    readonly eventType: string;\n    readonly time: number;\n    readonly snippet: string;\n    readonly matchRanges: readonly SessionSearchMatchRange[];\n}',
+  },
+  {
+    name: 'SessionSearchEventsRequest',
+    declaration: 'export interface SessionSearchEventsRequest {\n    readonly sessionId: SessionId;\n    readonly query: string;\n    readonly queryMode?: SessionSearchQueryMode;\n    readonly limit?: number;\n    readonly cursor?: string;\n}',
+  },
+  {
+    name: 'SessionSearchEventsValue',
+    declaration: 'export interface SessionSearchEventsValue {\n    readonly items: readonly SessionSearchEventItem[];\n    readonly hasMore: boolean;\n    readonly nextCursor?: string;\n}',
+  },
+  {
     name: 'SessionSearchExecContext',
     declaration: 'export interface SessionSearchExecContext {\n    signal?: AbortSignal;\n}',
   },
   {
     name: 'SessionSearchHit',
-    declaration: 'export interface SessionSearchHit extends SessionRecord {\n    bestMatch: SessionEventSearchHit;\n}',
+    declaration: 'export interface SessionSearchHit extends SessionRecord {\n    bestMatch: SessionEventSearchHit;\n    matchCount?: number;\n}',
   },
   {
     name: 'SessionSearchItem',
-    declaration: 'export interface SessionSearchItem {\n    readonly sessionId: SessionId;\n    readonly snippet: string;\n}',
+    declaration: 'export interface SessionSearchItem {\n    readonly sessionId: SessionId;\n    readonly snippet: string;\n    readonly bestMatch?: SessionSearchMatch;\n    readonly matchCount?: number;\n    readonly matchRanges?: readonly SessionSearchMatchRange[];\n    readonly sourceKind?: string;\n}',
+  },
+  {
+    name: 'SessionSearchMatch',
+    declaration: 'export interface SessionSearchMatch {\n    readonly seq: number;\n    readonly eventType: string;\n    readonly time: number;\n    readonly snippet: string;\n    readonly matchRanges?: readonly SessionSearchMatchRange[];\n}',
   },
   {
     name: 'SessionSearchPage',
-    declaration: 'export interface SessionSearchPage<T> {\n    items: readonly T[];\n    nextCursor?: SessionSearchCursor;\n}',
+    declaration: 'export interface SessionSearchPage<T> {\n    items: readonly T[];\n    nextCursor?: SessionSearchCursor;\n    indexing?: SessionSearchIndexingProgress;\n}',
   },
   {
     name: 'SessionSearchValue',
-    declaration: 'export interface SessionSearchValue {\n    readonly items: readonly SessionSearchItem[];\n    readonly hasMore: boolean;\n}',
+    declaration: 'export interface SessionSearchValue {\n    readonly items: readonly SessionSearchItem[];\n    readonly hasMore: boolean;\n    readonly nextCursor?: string;\n    readonly indexing?: SessionSearchIndexingProgress;\n}',
   },
   {
     name: 'SessionSeedEventState',
@@ -10528,6 +10697,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ViewerPluginPolicy {\n    readonly plugin: string;\n    readonly mode: \'all\' | \'none\' | \'selected\';\n    readonly endpoints?: readonly string[];\n}',
   },
   {
+    name: 'VoiceEdgeSessionState',
+    declaration: 'export interface VoiceEdgeSessionState {\n    readonly bound: boolean;\n    readonly activeTools: number;\n    readonly hasPendingBind: boolean;\n}',
+  },
+  {
     name: 'WebBootBatch',
     declaration: 'export interface WebBootBatch {\n    phase: WebBootBatchPhase;\n    url: string;\n    rev: string;\n    entries: string[];\n}',
   },
@@ -10769,7 +10942,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'WorkspaceDeleteSessionValue',
-    declaration: 'export interface WorkspaceDeleteSessionValue {\n    readonly deleted: true;\n}',
+    declaration: 'export interface WorkspaceDeleteSessionValue {\n    readonly deleted: boolean;\n    readonly deletedIds?: readonly SessionId[];\n    readonly partial?: boolean;\n    readonly failed?: DeleteSessionFailure;\n    readonly remainingIds?: readonly SessionId[];\n}',
   },
   {
     name: 'WorkspaceDeleteValue',

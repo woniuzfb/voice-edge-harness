@@ -26,23 +26,35 @@ import z from '@deepseek-ai/schemastery'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title'
 import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-// Type-only edges: resolve the `webServer` and `agentPresets` Context service
-// merges and the `approval/request` Events merge this plugin consumes.
+// Type-only edges: resolve optional peer service and event merges without
+// introducing runtime value imports.
 import type {} from '@deepseek-ai/dsh-agent-preset'
+import type { ListActivityContributor, SearchScopeContributor } from '@deepseek-ai/dsh-api-session-controller'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-session-persistence'
+import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
+import type {} from '@deepseek-ai/dsh-session-query'
 import { ToolExecutorUnavailableError } from '@deepseek-ai/dsh-tools'
 import { ToolExecutionPipeline, executeToolBatch } from '@deepseek-ai/dsh-tools/pipeline'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {
+  SessionActivityRequest,
+  SessionDeleteDrainRequest,
+  SessionDeleteRecoveryToken,
+  WorkspaceRegistry,
+} from '@deepseek-ai/dsh-workspace'
+import type {
   VoiceEdgeAck,
+  VoiceEdgeActivityState,
   VoiceEdgeError,
   VoiceEdgeMessageProjection,
+  VoiceEdgeService,
+  VoiceEdgeSessionState,
   VoiceEdgeToolResult,
 } from './types.ts'
 import { installVehInterceptor } from './interceptor.ts'
@@ -54,6 +66,13 @@ import {
 export type * from './types.ts'
 export type { VehInterceptorOptions } from './interceptor.ts'
 export type { BrandRewriteResult, BrandRule } from './brand.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    /** Read-only host inspection surface for Voice Edge mirror sessions. */
+    voiceEdge: VoiceEdgeService
+  }
+}
 
 export const name = 'voice-edge'
 export const inject = ['webServer', 'agents', 'tools', 'sessions']
@@ -195,10 +214,87 @@ function parseSequence(raw: JsonValue | undefined, fallback: () => number): numb
   return raw
 }
 
+/** Deterministic session-id prefix for Voice Edge mirror sessions. */
+const VOICE_EDGE_SESSION_PREFIX = 'voice-edge-'
+
 /** Stable session identity for a conversation key; the raw key never leaves the process. */
 function sessionIdFor(conversationKey: string): SessionId {
   const digest = createHash('sha256').update(conversationKey).digest('hex')
-  return SessionId(`voice-edge-${digest}`)
+  return SessionId(`${VOICE_EDGE_SESSION_PREFIX}${digest}`)
+}
+
+/** Test whether a session id uses the deterministic voice-edge mirror prefix. */
+function isMirrorSessionId(sessionId: SessionId): boolean {
+  return sessionId.startsWith(VOICE_EDGE_SESSION_PREFIX)
+}
+
+/** Runtime validator for the independent `voiceEdgeActivity` projection state. */
+function parseVoiceEdgeActivityState(value: unknown): VoiceEdgeActivityState {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('voiceEdgeActivity state must be a plain object')
+  }
+  const record = value as Record<string, unknown>
+  if (typeof record['blank'] !== 'boolean') {
+    throw new Error('voiceEdgeActivity.blank must be a boolean')
+  }
+  const lastPromptAt = record['lastPromptAt']
+  if (lastPromptAt !== null && (typeof lastPromptAt !== 'number' || !Number.isFinite(lastPromptAt))) {
+    throw new Error('voiceEdgeActivity.lastPromptAt must be a finite number or null')
+  }
+  return { blank: record['blank'], lastPromptAt }
+}
+
+type VoiceEdgeActivitySchema = ProjectionDefinition<'voiceEdgeActivity', VoiceEdgeActivityState>['stateSchema']
+
+const voiceEdgeActivitySchema = {
+  parse: parseVoiceEdgeActivityState,
+} as never as VoiceEdgeActivitySchema
+
+/** Pure fold for the independent `voiceEdgeActivity` projection unit. */
+function applyVoiceEdgeActivity(
+  state: VoiceEdgeActivityState,
+  event: SessionEvent,
+): VoiceEdgeActivityState {
+  if (event.type !== 'voice-edge/sync') return state
+  const nextLastPromptAt = state.lastPromptAt === null
+    ? event.time
+    : Math.max(state.lastPromptAt, event.time)
+  if (!state.blank && nextLastPromptAt === state.lastPromptAt) return state
+  return { blank: false, lastPromptAt: nextLastPromptAt }
+}
+
+/** Extract searchable user-turn text from a `voice-edge/sync` event. */
+function extractVoiceEdgeSync(event: SessionEvent): string {
+  if (event.type !== 'voice-edge/sync') return ''
+  return event.data.messages
+    .map(message => message.text.trim())
+    .filter(text => text.length > 0)
+    .join('\n')
+}
+
+/** Extract searchable model text from a `voice-edge/model-event` event. */
+function extractVoiceEdgeModelEvent(event: SessionEvent): string {
+  if (event.type !== 'voice-edge/model-event') return ''
+  return (event.data.text ?? '').trim()
+}
+
+/** Race a promise against an AbortSignal without leaking listeners. */
+async function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted()
+  let onAbort: (() => void) | undefined
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new DOMException('voice-edge: delete drain aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([promise, abortPromise])
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
 }
 
 /**
@@ -260,8 +356,82 @@ export function apply(ctx: Context, config: Config): void {
   const bySessionId = new Map<string, Conversation>()
   /** Single-flight bind promises indexed by every candidate sessionId. */
   const pendingBinds = new Map<string, Promise<Conversation>>()
+  /** Session ids currently inside `workspace/session-delete-drain`. */
+  const drainingSessionIds = new Set<SessionId>()
   const expectedAuthDigest = createHash('sha256').update(`Bearer ${config.token}`).digest()
   const fallbackPipeline = new ToolExecutionPipeline(ctx)
+
+  /** Synchronously mark a conversation disposed, abort it, and remove all index entries. */
+  function detachConversation(convo: Conversation): void {
+    convo.disposed = true
+    convo.abortController.abort()
+    if (conversations.get(convo.key) === convo) {
+      conversations.delete(convo.key)
+    }
+    if (bySessionId.get(convo.sessionId) === convo) {
+      bySessionId.delete(convo.sessionId)
+    }
+    for (const [alias, target] of aliases) {
+      if (target === convo.key) aliases.delete(alias)
+    }
+  }
+
+  /**
+   * Enforce workspace archive and delete-tombstone admission before accepting
+   * any HTTP write or writing default session metadata.
+   */
+  function assertSessionWriteAllowed(
+    sessionId: SessionId,
+    options?: { allowRecoverable?: boolean; recoveryToken?: SessionDeleteRecoveryToken },
+  ): void {
+    if (drainingSessionIds.has(sessionId)) {
+      throw new HttpError(409, `session ${JSON.stringify(sessionId)} is being deleted`, 'session_deleting')
+    }
+    const registry: Partial<WorkspaceRegistry> | undefined = ctx.get('workspaceRegistry')
+    if (registry === undefined) return
+    const deleteState = registry.getSessionDeleteState?.(sessionId)
+    if (deleteState === 'deleting' || deleteState === 'cleanup-pending') {
+      throw new HttpError(409, `session ${JSON.stringify(sessionId)} is being deleted`, 'session_deleting')
+    }
+    if (deleteState === 'recovering') {
+      const authorized = options?.recoveryToken !== undefined
+        && registry.isValidRecoveryToken?.(sessionId, options.recoveryToken) === true
+      if (!authorized) {
+        throw new HttpError(409, `session ${JSON.stringify(sessionId)} requires recovery`, 'session_recovery_required')
+      }
+    }
+    if (deleteState === 'delete-failed' && options?.allowRecoverable !== true) {
+      throw new HttpError(409, `session ${JSON.stringify(sessionId)} requires recovery`, 'session_recovery_required')
+    }
+    const archiveState = registry.getSessionArchiveState?.(sessionId)
+      ?? (registry.archivedSessionIds?.includes(sessionId) === true ? 'archived' : undefined)
+    if (archiveState === 'archiving') {
+      throw new HttpError(409, `session ${JSON.stringify(sessionId)} is archiving`, 'session_archiving')
+    }
+    if (archiveState === 'archived') {
+      throw new HttpError(409, `session ${JSON.stringify(sessionId)} is archived`, 'session_archived')
+    }
+  }
+
+  const voiceEdgeService: VoiceEdgeService = {
+    isMirrorSession(sessionId: SessionId): boolean {
+      return isMirrorSessionId(sessionId) || bySessionId.has(sessionId)
+    },
+    hasActiveTools(sessionId: SessionId): boolean {
+      const convo = bySessionId.get(sessionId)
+      return convo !== undefined && !convo.disposed && convo.activeTools > 0
+    },
+    getSessionState(sessionId: SessionId): VoiceEdgeSessionState {
+      const convo = bySessionId.get(sessionId)
+      const bound = convo !== undefined && !convo.disposed
+      return {
+        bound,
+        activeTools: bound ? convo.activeTools : 0,
+        hasPendingBind: pendingBinds.has(sessionId),
+      }
+    },
+  }
+  ctx.provide('voiceEdge', voiceEdgeService)
 
   // A durable delete (workspace.deleteSession) structurally disposes the agent
   // through the registry; drop the bound conversation here so the next Python
@@ -269,13 +439,145 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on('session/disposed', (session: Session) => {
     const convo = bySessionId.get(session.id)
     if (convo === undefined) return
-    convo.disposed = true
-    convo.abortController.abort()
-    conversations.delete(convo.key)
-    bySessionId.delete(session.id)
-    for (const [alias, target] of aliases) {
-      if (target === convo.key) aliases.delete(alias)
+    detachConversation(convo)
+  })
+
+  // Archive admission: report active mirror work (in-flight bind or queued/running tools).
+  ctx.on('workspace/session-activity', async (request: SessionActivityRequest, next) => {
+    const rest = await next()
+    const convo = bySessionId.get(request.sessionId)
+    const isActive = pendingBinds.has(request.sessionId)
+      || (convo !== undefined && !convo.disposed && convo.activeTools > 0)
+    if (!isActive) return rest
+    return [{ kind: 'voice-edge' }, ...rest]
+  })
+
+  // Forced archive (`stopActivity: true`): detach immediately and dispose non-blocking.
+  ctx.on('workspace/session-stop', (request: SessionActivityRequest) => {
+    const convo = bySessionId.get(request.sessionId)
+    if (convo === undefined) return
+    detachConversation(convo)
+    if (convo.handle !== undefined) {
+      void convo.handle.dispose().catch((error: unknown) => {
+        ctx.logger.warn('voice-edge: failed to dispose conversation on session-stop', error)
+      })
     }
+  })
+
+  // Delete quiescence barrier: wait for any in-flight bind or tool chain for the
+  // exact target sessionId, then detach and dispose within the drain timeout budget.
+  ctx.on('workspace/session-delete-drain', async (request: SessionDeleteDrainRequest) => {
+    request.signal.throwIfAborted()
+    drainingSessionIds.add(request.sessionId)
+    try {
+      const pending = pendingBinds.get(request.sessionId)
+      if (pending !== undefined) {
+        let created: Conversation | undefined
+        try {
+          created = await awaitWithSignal(pending, request.signal)
+        } catch (error: unknown) {
+          if (request.signal.aborted) throw error
+        }
+        if (created !== undefined && created.sessionId === request.sessionId) {
+          detachConversation(created)
+          await awaitWithSignal(created.chain.catch(() => {}), request.signal)
+          if (created.handle !== undefined) {
+            await awaitWithSignal(created.handle.dispose(), request.signal)
+          }
+        }
+      }
+      const convo = bySessionId.get(request.sessionId)
+      if (convo !== undefined) {
+        detachConversation(convo)
+        await awaitWithSignal(convo.chain.catch(() => {}), request.signal)
+        if (convo.handle !== undefined) {
+          await awaitWithSignal(convo.handle.dispose(), request.signal)
+        }
+      }
+    } finally {
+      drainingSessionIds.delete(request.sessionId)
+    }
+  })
+
+  // Independent projection unit (`stateVersion: 1`) registered regardless of plugin boot order.
+  ctx.inject(['sessionProjections'], (projCtx) => {
+    projCtx.effect(() => {
+      const registration = projCtx.sessionProjections.register<'voiceEdgeActivity', VoiceEdgeActivityState>({
+        key: 'voiceEdgeActivity',
+        stateSchema: voiceEdgeActivitySchema,
+        init: () => ({ blank: true, lastPromptAt: null }),
+        apply: applyVoiceEdgeActivity,
+        wire: {
+          viewSchema: voiceEdgeActivitySchema,
+          view: state => state,
+        },
+        stateVersion: 1,
+      })
+      void registration.catch((error: unknown) => {
+        ctx.logger.warn('voice-edge: failed to register voiceEdgeActivity projection', error)
+      })
+      return async () => {
+        const handle = await registration.catch(() => undefined)
+        await handle?.dispose()
+      }
+    }, 'voice-edge: activity projection')
+  })
+
+  // Register search-scope and list-activity contributors on sessionController regardless of boot order.
+  const searchScopeContributor: SearchScopeContributor = {
+    eventTypes: ['voice-edge/sync', 'voice-edge/model-event'],
+    surfaces: ['log-only'],
+    sourceKind: 'voice-edge',
+    matchesSession: (header: SessionHeader) => isMirrorSessionId(header.id),
+  }
+  const listActivityContributor: ListActivityContributor = {
+    projectionKey: 'voiceEdgeActivity',
+    readActivity: (values) => {
+      const raw = values?.['voiceEdgeActivity']
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+      const record = raw as Record<string, unknown>
+      const blank = typeof record['blank'] === 'boolean' ? record['blank'] : undefined
+      const lastPromptAt = typeof record['lastPromptAt'] === 'number' && Number.isFinite(record['lastPromptAt'])
+        ? record['lastPromptAt']
+        : record['lastPromptAt'] === null
+          ? null
+          : undefined
+      if (blank === undefined && lastPromptAt === undefined) return undefined
+      return {
+        ...(blank === undefined ? {} : { blank }),
+        ...(lastPromptAt === undefined ? {} : { lastPromptAt }),
+      }
+    },
+    isConversationStartEvent: (event: SessionEvent) => event.type === 'voice-edge/sync',
+    activityTimeOf: (event: SessionEvent) => (event.type === 'voice-edge/sync' ? event.time : undefined),
+  }
+  ctx.inject(['sessionController'], (scCtx) => {
+    scCtx.effect(() => {
+      const disposeSearch = scCtx.sessionController.registerSearchScopeContributor(searchScopeContributor)
+      const disposeActivity = scCtx.sessionController.registerListActivityContributor(listActivityContributor)
+      return () => {
+        disposeSearch()
+        disposeActivity()
+      }
+    }, 'voice-edge: session-controller contributors')
+  })
+
+  // Register versioned full-text extractors on sessionQuery regardless of boot order.
+  ctx.inject(['sessionQuery'], (queryCtx) => {
+    queryCtx.effect(() => {
+      const disposeSync = queryCtx.sessionQuery.registerEventExtractor('voice-edge/sync', {
+        version: '1',
+        extract: extractVoiceEdgeSync,
+      })
+      const disposeModel = queryCtx.sessionQuery.registerEventExtractor('voice-edge/model-event', {
+        version: '1',
+        extract: extractVoiceEdgeModelEvent,
+      })
+      return () => {
+        disposeSync()
+        disposeModel()
+      }
+    }, 'voice-edge: session-query extractors')
   })
 
   /** Constant-time bearer check via fixed-length SHA-256 digests; the token is the whole trust boundary. */
@@ -375,11 +677,13 @@ export function apply(ctx: Context, config: Config): void {
     key: string,
     candidates: readonly SessionId[],
     cwd: string | undefined,
+    recoveryToken?: SessionDeleteRecoveryToken,
   ): Promise<Conversation> {
     const sessionId = candidates[0] ?? sessionIdFor(key)
     for (const candidate of candidates) {
       const existing = ctx.agents.get(candidate)
       if (existing !== undefined) {
+        assertSessionWriteAllowed(candidate, recoveryToken === undefined ? undefined : { recoveryToken })
         return {
           key,
           sessionId: candidate,
@@ -399,6 +703,8 @@ export function apply(ctx: Context, config: Config): void {
       const snapshots = await persistence.list()
       resumeSessionId = candidates.find(id => snapshots.some(snapshot => snapshot.header.id === id))
     }
+    const targetSessionId = resumeSessionId ?? sessionId
+    assertSessionWriteAllowed(targetSessionId, recoveryToken === undefined ? undefined : { recoveryToken })
     let handle: AgentHandle
     try {
       const presets = ctx.get('agentPresets')
@@ -439,6 +745,14 @@ export function apply(ctx: Context, config: Config): void {
       await handle.dispose().catch(() => {})
       throw new HttpError(409, 'voice-edge: agent was disposed during bind', 'unknown_conversation')
     }
+    // Re-check archive and delete-tombstone admission BEFORE appending the
+    // default title so a concurrent archive/delete window never receives a write.
+    try {
+      assertSessionWriteAllowed(createdSessionId, recoveryToken === undefined ? undefined : { recoveryToken })
+    } catch (error) {
+      await handle.dispose().catch(() => {})
+      throw error
+    }
     // Every voice-edge session carries the placeholder title from creation —
     // and adopted pre-title sessions gain it on resume — because the client's
     // untitled display falls back to the cwd basename, which names the
@@ -476,7 +790,54 @@ export function apply(ctx: Context, config: Config): void {
     const candidateKeys = [...new Set([claimed, fullKey, bootKey].filter(Boolean))]
     const candidateSessionIds = candidateKeys.map(sessionIdFor)
 
-    let convo = lookup([claimed, fullKey, bootKey])
+    // Admit all candidate session ids before lookup/creation.
+    const registry: Partial<WorkspaceRegistry> | undefined = ctx.get('workspaceRegistry')
+    let failedDeleteSessionId: SessionId | undefined
+    for (const sid of candidateSessionIds) {
+      assertSessionWriteAllowed(sid, { allowRecoverable: true })
+      if (failedDeleteSessionId === undefined && registry?.getSessionDeleteState?.(sid) === 'delete-failed') {
+        failedDeleteSessionId = sid
+      }
+    }
+
+    let convo: Conversation | undefined
+    let recovered = false
+    if (failedDeleteSessionId !== undefined && registry?.recoverFailedDelete !== undefined) {
+      const orderedCandidates = [
+        failedDeleteSessionId,
+        ...candidateSessionIds.filter(id => id !== failedDeleteSessionId),
+      ]
+      try {
+        convo = await registry.recoverFailedDelete(failedDeleteSessionId, async (recoveryToken) => {
+          const stale = bySessionId.get(failedDeleteSessionId)
+          if (stale !== undefined) {
+            detachConversation(stale)
+            await stale.handle?.dispose().catch(() => {})
+          }
+          const created = await createConversation(key, orderedCandidates, cwd, recoveryToken)
+          if (pluginAbort.signal.aborted) {
+            await created.handle?.dispose().catch(() => {})
+            throw new HttpError(503, 'voice-edge: plugin is shutting down', 'agent_unavailable')
+          }
+          if (ctx.agents.get(created.sessionId) !== created.agent) {
+            await created.handle?.dispose().catch(() => {})
+            throw new HttpError(409, 'voice-edge: agent was disposed during bind', 'unknown_conversation')
+          }
+          return created
+        })
+        recovered = true
+      } catch (error) {
+        if (error instanceof HttpError) throw error
+        throw new HttpError(
+          503,
+          `voice-edge: failed to recover session ${JSON.stringify(failedDeleteSessionId)} (${error instanceof Error ? error.message : String(error)})`,
+          'session_recovery_failed',
+        )
+      }
+    } else {
+      convo = lookup([claimed, fullKey, bootKey])
+    }
+
     if (convo === undefined) {
       let pending: Promise<Conversation> | undefined
       for (const sid of candidateSessionIds) {
@@ -484,7 +845,24 @@ export function apply(ctx: Context, config: Config): void {
         if (pending !== undefined) break
       }
       if (pending !== undefined) {
-        convo = await pending
+        // Index every candidate sessionId of this request against the shared
+        // in-flight bind so delete-drain targeting any alias observes it.
+        const addedSids: SessionId[] = []
+        for (const sid of candidateSessionIds) {
+          if (!pendingBinds.has(sid)) {
+            pendingBinds.set(sid, pending)
+            addedSids.push(sid)
+          }
+        }
+        try {
+          convo = await pending
+        } finally {
+          for (const sid of addedSids) {
+            if (pendingBinds.get(sid) === pending) {
+              pendingBinds.delete(sid)
+            }
+          }
+        }
       } else {
         const createPromise = (async () => {
           const created = await createConversation(key, candidateSessionIds, cwd)
@@ -519,6 +897,18 @@ export function apply(ctx: Context, config: Config): void {
     if (convo.disposed || ctx.agents.get(convo.sessionId) !== convo.agent) {
       throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
     }
+    if (!recovered) {
+      try {
+        assertSessionWriteAllowed(convo.sessionId)
+      } catch (error) {
+        if (bySessionId.get(convo.sessionId) !== convo) {
+          convo.disposed = true
+          convo.abortController.abort()
+          await convo.handle?.dispose().catch(() => {})
+        }
+        throw error
+      }
+    }
 
     convo.touched = Date.now()
     conversations.set(convo.key, convo)
@@ -549,6 +939,11 @@ export function apply(ctx: Context, config: Config): void {
     const key = asString(body['conversation_key'])
     if (!key) throw new HttpError(400, 'conversation_key is required', 'missing_key')
     const convo = lookup([key])
+    if (convo !== undefined) {
+      assertSessionWriteAllowed(convo.sessionId)
+    } else {
+      assertSessionWriteAllowed(sessionIdFor(key))
+    }
     if (convo === undefined || convo.disposed || pluginAbort.signal.aborted) {
       throw new HttpError(409, `unknown conversation_key ${JSON.stringify(key)} — call session/bind first`, 'unknown_conversation')
     }
@@ -643,6 +1038,7 @@ export function apply(ctx: Context, config: Config): void {
           status: asString(body['status']) || 'completed',
         })
         await convo.chain
+        assertSessionWriteAllowed(convo.sessionId)
         if (convo.disposed || pluginAbort.signal.aborted) {
           throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
         }
@@ -682,6 +1078,7 @@ export function apply(ctx: Context, config: Config): void {
     rawArgs: JsonValue,
     res: ServerResponse,
   ): Promise<VoiceEdgeToolResult> {
+    assertSessionWriteAllowed(convo.sessionId)
     if (isConversationDisposed(convo)) {
       throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
     }

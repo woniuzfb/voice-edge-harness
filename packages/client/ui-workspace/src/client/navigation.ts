@@ -13,17 +13,22 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/client'
 // Type-only: pulls the `agentPreset` Session projection value into this program.
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/types'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type {
   IWorkspaces, WorkspaceId, WorkspaceSnapshot, WorkspaceView,
 } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { WorkspaceDeleteSessionValue } from '@deepseek-ai/dsh-api-workspace-controller/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { DraftInitializationOptions } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { RowToast } from './contract/slots.ts'
+import type {
+  PendingSessionFocus, RowToast, SessionOpenOptions, SessionPreviewTarget,
+} from './contract/slots.ts'
 import { pinOrderAccounts, pinOrderSource } from './pin-order.ts'
 import type { WorkspaceViewStoreActions } from './stores.ts'
+
+export type { PendingSessionFocus, SessionOpenOptions, SessionPreviewTarget } from './contract/slots.ts'
 
 interface MainSelection {
   readonly sessionId?: SessionId
@@ -38,11 +43,29 @@ export interface StartSessionOptions extends DraftInitializationOptions {
 
 /** Workspace archive and directory operations consumed by Client UI domains. */
 export interface UiWorkspace {
+  /** Single-slot focus handoff pending consumption by the target Session's chat view. */
+  readonly pendingFocus: ObservableSnapshot<PendingSessionFocus | null>
+  /** Current read-only preview overlay target, or null when closed. */
+  readonly previewTarget: ObservableSnapshot<SessionPreviewTarget | null>
   /**
    * Select a Session and show its Conversation as one UI navigation action.
    * @param target - known Session identity or durable direct-parent subagent address to display.
+   * @param options - optional focus sequence and highlight query handed off once to the chat view.
    */
-  openSession(target: SessionTarget): void
+  openSession(target: SessionTarget, options?: SessionOpenOptions): void
+  /**
+   * Consume the pending focus handoff for `sessionId` if it matches, clearing the slot immediately.
+   * @param sessionId - mounted Session claiming its pending focus.
+   * @returns the consumed focus handoff, or null when absent or addressed to another Session.
+   */
+  consumeFocus(sessionId: SessionId): PendingSessionFocus | null
+  /**
+   * Open the unified read-only preview overlay without touching `mainReference`.
+   * @param target - Session identity and optional initial search focus/query.
+   */
+  openPreview(target: SessionPreviewTarget): void
+  /** Close the unified read-only preview overlay without touching `mainReference`. */
+  closePreview(): void
   /**
    * Connect a Workspace and open its Session unless a later navigation supersedes it.
    * @param workspaceId - target Workspace.
@@ -98,8 +121,9 @@ export interface UiWorkspace {
   /**
    * Delete a Session durably and clear it when it is the current selection.
    * @param sessionId - Session to delete.
+   * @returns structured deletion outcome (including partial cascade failures).
    */
-  deleteSession(sessionId: SessionId): Promise<void>
+  deleteSession(sessionId: SessionId): Promise<WorkspaceDeleteSessionValue | void>
   /**
    * Unarchive a Session, restoring it to its recorded Workspace position.
    * @param sessionId - Session to unarchive.
@@ -178,6 +202,8 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   private readonly selection = createSnapshotStore<MainSelection>(
     {}, { persist: { name: 'dsh.sessions.current' } },
   )
+  private readonly pendingFocusStore = createSnapshotStore<PendingSessionFocus | null>(null)
+  private readonly previewTargetStore = createSnapshotStore<SessionPreviewTarget | null>(null)
   private mainReference: SessionReference | undefined
   private restorationNavigation: AbortSignal | undefined
 
@@ -203,11 +229,21 @@ class UiWorkspaceService extends Service implements UiWorkspace {
       return () => {
         stop()
         this.lifetime.abort()
+        this.pendingFocusStore.set(null)
+        this.previewTargetStore.set(null)
         const reference = this.mainReference
         this.mainReference = undefined
         reference?.release()
       }
     }, 'ui-workspace: Workspace navigation policy')
+  }
+
+  get pendingFocus(): ObservableSnapshot<PendingSessionFocus | null> {
+    return this.pendingFocusStore
+  }
+
+  get previewTarget(): ObservableSnapshot<SessionPreviewTarget | null> {
+    return this.previewTargetStore
   }
 
   connectWorkspace(workspaceId: WorkspaceId, options: Pick<StartSessionOptions, 'agentPreset'> = {}): Promise<SessionId> {
@@ -295,8 +331,31 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     }
   }
 
-  openSession(target: SessionTarget): void {
+  openSession(target: SessionTarget, options?: SessionOpenOptions): void {
     this.replaceMain(target, this.lifetime.signal, 'reveal')
+    if (options?.focusSeq !== undefined && this.mainReference !== undefined) {
+      const highlightQuery = options.highlightQuery?.trim()
+      this.pendingFocusStore.set({
+        sessionId: this.mainReference.sessionId,
+        focusSeq: options.focusSeq,
+        ...(highlightQuery === undefined || highlightQuery === '' ? {} : { highlightQuery }),
+      })
+    }
+  }
+
+  consumeFocus(sessionId: SessionId): PendingSessionFocus | null {
+    const current = this.pendingFocusStore.getSnapshot()
+    if (current === null || current.sessionId !== sessionId) return null
+    this.pendingFocusStore.set(null)
+    return current
+  }
+
+  openPreview(target: SessionPreviewTarget): void {
+    this.previewTargetStore.set(target)
+  }
+
+  closePreview(): void {
+    this.previewTargetStore.set(null)
   }
 
   openWorkspace(
@@ -389,9 +448,18 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     if (this.mainReference?.sessionId === sessionId) this.clearMain()
   }
 
-  async deleteSession(sessionId: SessionId): Promise<void> {
-    await this.workspaces.deleteSession(sessionId)
-    if (this.mainReference?.sessionId === sessionId) this.clearMain()
+  async deleteSession(sessionId: SessionId): Promise<WorkspaceDeleteSessionValue | void> {
+    const result = await this.workspaces.deleteSession(sessionId)
+    const mainId = this.mainReference?.sessionId
+    if (mainId !== undefined) {
+      const deletedMain = result === undefined
+        ? mainId === sessionId
+        : result.deleted
+          ? mainId === sessionId || (result.deletedIds?.includes(mainId) ?? false)
+          : (result.deletedIds?.includes(mainId) ?? false)
+      if (deletedMain) this.clearMain()
+    }
+    return result
   }
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {
@@ -523,6 +591,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
   }
 
   private clearMain(): void {
+    this.pendingFocusStore.set(null)
     const previous = this.mainReference
     this.mainReference = undefined
     this.selection.set({})
@@ -537,6 +606,7 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     beforeOpen?: (sessionId: SessionId) => void,
   ): void {
     signal.throwIfAborted()
+    this.pendingFocusStore.set(null)
     const reference = this.sessions.retain(target, { source: 'mainView' })
     try {
       signal.throwIfAborted()

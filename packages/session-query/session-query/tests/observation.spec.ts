@@ -856,4 +856,72 @@ describe('domain inspection', () => {
       expect(await reader.inspect(session.id, current => current.seq)).toBe(0)
     } finally { await ctx.fiber.dispose() }
   })
+
+  it('skips cache read, LRU refresh, and store write while forwarding memoize: false to persistence', async () => {
+    const ctx = await readerContext()
+    try {
+      const a = header('memo-a')
+      const b = header('memo-b')
+      const c = header('memo-c')
+      const store = new Map([a, b, c].map(meta => [meta.id, { header: meta, events: [messageEvent(0, meta.id)], revision: 'r1' }]))
+      const counters = { stat: 0, open: 0, read: 0 }
+      const persistence = stubPersistence(store, counters)
+      const openOptionsSeen: Array<boolean | undefined> = []
+      const originalOpen = persistence.open.bind(persistence)
+      persistence.open = (id, access, options) => {
+        openOptionsSeen.push(options?.memoize)
+        return originalOpen(id, access, options)
+      }
+      ctx.provide('sessionPersistence', persistence)
+
+      const reader = new SessionObservationReader(ctx, 2)
+      // Populate LRU with [a, b]
+      {
+        using obsA = await reader.read(a.id, { projectionMode: 'none' })
+        expect(obsA.source).toBe('prepared')
+      }
+      {
+        using obsB = await reader.read(b.id, { projectionMode: 'none' })
+        expect(obsB.source).toBe('prepared')
+      }
+      expect(counters.read).toBe(2)
+
+      // Reading `a` with memoize: false must bypass cache read AND must NOT refresh `a` in LRU
+      {
+        using obsAUnmemoized = await reader.read(a.id, { projectionMode: 'none', memoize: false })
+        expect(obsAUnmemoized.source).toBe('prepared')
+      }
+      expect(counters.read).toBe(3)
+      expect(openOptionsSeen.at(-1)).toBe(false)
+
+      // Reading `c` with memoize: false must NOT evict `a` or `b` or populate cache
+      {
+        using obsC = await reader.read(c.id, { projectionMode: 'none', memoize: false })
+        expect(obsC.source).toBe('prepared')
+      }
+      expect(counters.read).toBe(4)
+
+      // Reading `a` with default memoize: true still hits the original cached entry!
+      {
+        using obsACached = await reader.read(a.id, { projectionMode: 'none' })
+        expect(obsACached.source).toBe('prepared')
+      }
+      expect(counters.read).toBe(4)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('skips live sessions when allowLive is false and throws SESSION_QUERY_SOURCE_CONFLICT on concurrent live prepare conflict', async () => {
+    const ctx = await readerContext()
+    try {
+      const meta = header('allow-live-false')
+      const store = new Map([[meta.id, { header: meta, events: [messageEvent(0, 'cold')], revision: 'r1' }]])
+      const counters = { stat: 0, open: 0, read: 0 }
+      ctx.provide('sessionPersistence', stubPersistence(store, counters))
+      ctx.sessions.create(meta.id, { seed: [messageEvent(0, 'live')] })
+
+      const reader = new SessionObservationReader(ctx)
+      await expect(reader.read(meta.id, { projectionMode: 'none', allowLive: false }))
+        .rejects.toMatchObject({ code: 'SESSION_QUERY_SOURCE_CONFLICT' })
+    } finally { await ctx.fiber.dispose() }
+  })
 })

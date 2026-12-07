@@ -12,6 +12,7 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type { RowDragProps } from '../src/client/rows/Rows.tsx'
 import {
+  compactSnippetForRow,
   ProjectRowItem as ProjectRowItemComponent, SearchResultItem, SessionNodeItem as SessionNodeItemComponent,
 } from '../src/client/rows/Rows.tsx'
 import type { GroupNode, SearchResultNode, SessionNode } from '../src/client/tree.ts'
@@ -291,6 +292,13 @@ describe('workspace browser rows', () => {
       completed: false,
       archived: false,
       snippet: 'matching message excerpt',
+      match: {
+        kind: 'body',
+        bestMatch: { seq: 1, eventType: 'assistant/message', time: 1, snippet: 'matching message excerpt', matchRanges: [] },
+        matchCount: 1,
+      },
+      matchCount: 1,
+      sourceKind: 'standard',
     }
     render(<SearchResultItem result={result} currentId={result.id} onOpen={onOpen}
       onUnarchive={vi.fn()} useSessionAccess={allowAllAccess.useSessionAccess} t={t} />)
@@ -309,6 +317,7 @@ describe('workspace browser rows', () => {
     const result: SearchResultNode = {
       id: sid('archived-result'), title: 'Archived', workspace: 'Project',
       running: false, runningSubagentCount: 0, completed: false, archived: true,
+      match: { kind: 'title', titleRanges: [], matchCount: 0 }, matchCount: 0, sourceKind: 'standard',
     }
     const denied = vi.fn(() => false)
     const view = render(<SearchResultItem result={result} currentId={undefined}
@@ -331,6 +340,7 @@ describe('workspace browser rows', () => {
     const result: SearchResultNode = {
       id: sid(pendingInteraction), title: 'Needs input', workspace: 'Project',
       pendingInteraction, running: true, runningSubagentCount: 0, completed: false, archived: false,
+      match: { kind: 'title', titleRanges: [], matchCount: 0 }, matchCount: 0, sourceKind: 'standard',
     }
     render(<SearchResultItem result={result} currentId={undefined}
       onOpen={vi.fn()} onUnarchive={vi.fn()} useSessionAccess={allowAllAccess.useSessionAccess} t={t} />)
@@ -651,6 +661,7 @@ describe('workspace browser rows', () => {
       result={{
         id: sid('result'), title: 'Done', workspace: 'Workspace', running: false,
         runningSubagentCount: 0, completed: true, archived: false,
+        match: { kind: 'title', titleRanges: [], matchCount: 0 }, matchCount: 0, sourceKind: 'standard',
       }}
       currentId={undefined} onOpen={vi.fn()} onUnarchive={vi.fn()}
       useSessionAccess={allowAllAccess.useSessionAccess} t={t}
@@ -1302,7 +1313,7 @@ describe('workspace browser rows', () => {
       id: sid('s1'), title: 'Stored', blank: false, running: false,
       runningSubagentCount: 0, completed: false, updatedAt: 0, pinned: true, archived: true,
     }
-    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={vi.fn()}
+    const view = render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={vi.fn()}
       drag={dragProps()} t={t} />)
     const row = screen.getByRole('treeitem')
     expect(row.className).toMatch(/archived/)
@@ -1311,7 +1322,13 @@ describe('workspace browser rows', () => {
     // the pin marker stays off an archived row.
     expect(screen.queryByRole('img', { name: '已归档' })).toBeNull()
     expect(screen.queryByRole('img', { name: '已置顶' })).toBeNull()
-    expect(row.getAttribute('aria-description')).toBe('已归档对话暂时无法查看，请取消归档后查看')
+    expect(row.getAttribute('aria-description')).toBe('已归档会话，点击只读预览')
+
+    // Without `session/preview` permission (e.g. LiveShare Viewer), falls back to not-openable notice.
+    view.rerender(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={vi.fn()}
+      drag={dragProps()} useSessionAccess={(_id, action) => action !== 'session/preview'} t={t} />)
+    expect(screen.getByRole('treeitem').getAttribute('aria-description'))
+      .toBe('已归档对话暂时无法查看，请取消归档后查看')
   })
 
   it('double-clicking the title asks for the rename dialog with the current title, but not on a blank row', () => {
@@ -1369,6 +1386,7 @@ describe('workspace browser rows', () => {
     const result: SearchResultNode = {
       id: sid('result'), title: 'Old result', workspace: 'Workspace context',
       running: false, runningSubagentCount: 0, completed: false, archived: true,
+      match: { kind: 'title', titleRanges: [], matchCount: 0 }, matchCount: 0, sourceKind: 'standard',
     }
     render(<SearchResultItem result={result} currentId={undefined}
       onOpen={vi.fn()} onUnarchive={vi.fn()} useSessionAccess={allowAllAccess.useSessionAccess} t={t} />)
@@ -1539,10 +1557,101 @@ it.each([['未命名', t], ['Untitled', tEn]])('labels unnamed history as %s', (
 
 it.each([['未命名', t], ['Untitled', tEn]])('labels unnamed search results as %s', (label, translate) => {
   const result: SearchResultNode = { id: sid('unnamed-search'), title: '', workspace: 'Project',
-    running: false, runningSubagentCount: 0, completed: false, archived: false }
+    running: false, runningSubagentCount: 0, completed: false, archived: false,
+    match: { kind: 'title', titleRanges: [], matchCount: 0 }, matchCount: 0, sourceKind: 'standard' }
   const onOpen = vi.fn()
   render(<SearchResultItem result={result} currentId={undefined} onOpen={onOpen}
     onUnarchive={vi.fn()} useSessionAccess={allowAllAccess.useSessionAccess} t={translate} />)
   fireEvent.click(screen.getByText(label))
   expect(onOpen).toHaveBeenCalledWith(result.id)
+})
+
+describe('compactSnippetForRow and narrow snippet highlighting', () => {
+  it('trims long leading context before the first match, avoids UTF-16 low surrogates, and shifts highlight ranges', () => {
+    const lead = '这是一段非常长的前置上下文内容用来模拟后端返回的八十字符摘要前缀🚀'
+    const text = `${lead}needle 命中后文内容`
+    const hitStart = lead.length
+    const hitEnd = hitStart + 'needle'.length
+    const compacted = compactSnippetForRow(text, [{ start: hitStart, end: hitEnd }], 8)
+    expect(compacted.text.startsWith('…')).toBe(true)
+    expect(compacted.ranges).toHaveLength(1)
+    const [range] = compacted.ranges!
+    expect(range!.start).toBeLessThanOrEqual(10)
+    expect(compacted.text.slice(range!.start, range!.end)).toBe('needle')
+    // Must not start with an unpaired UTF-16 low surrogate after the leading ellipsis.
+    const firstCodeAfterEllipsis = compacted.text.charCodeAt(1)
+    expect(firstCodeAfterEllipsis >= 0xDC00 && firstCodeAfterEllipsis <= 0xDFFF).toBe(false)
+
+    // Does not double-prefix when sliced text already begins with an ellipsis.
+    const withEllipsis = compactSnippetForRow('0123456789…abcdefg needle tail', [{ start: 19, end: 25 }], 8)
+    expect(withEllipsis.text.startsWith('……')).toBe(false)
+    expect(withEllipsis.text.startsWith('…')).toBe(true)
+
+    // Leaves short leading context intact.
+    const short = compactSnippetForRow('hello needle world', [{ start: 6, end: 12 }], 8)
+    expect(short.text).toBe('hello needle world')
+    expect(short.ranges).toEqual([{ start: 6, end: 12 }])
+
+    // Shifts multiple highlight ranges accurately after leading trim.
+    const multiLead = '0123456789abcdefghijklmnopqrstuvwxyz'
+    const multiText = `${multiLead}alpha middle beta end`
+    const firstStart = multiLead.length
+    const firstEnd = firstStart + 'alpha'.length
+    const secondStart = firstEnd + ' middle '.length
+    const secondEnd = secondStart + 'beta'.length
+    const multiCompacted = compactSnippetForRow(
+      multiText,
+      [{ start: firstStart, end: firstEnd }, { start: secondStart, end: secondEnd }],
+      8,
+    )
+    expect(multiCompacted.text.startsWith('…')).toBe(true)
+    expect(multiCompacted.ranges).toHaveLength(2)
+    const [r1, r2] = multiCompacted.ranges!
+    expect(multiCompacted.text.slice(r1!.start, r1!.end)).toBe('alpha')
+    expect(multiCompacted.text.slice(r2!.start, r2!.end)).toBe('beta')
+  })
+
+  it('renders SearchResultItem snippet with leading trim and accurate <mark> highlight', () => {
+    const prefix = 'abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz'
+    const snippet = `${prefix}needle tail`
+    const result: SearchResultNode = {
+      id: sid('narrow-hit'),
+      title: 'Narrow Hit',
+      workspace: 'Project',
+      running: false,
+      runningSubagentCount: 0,
+      completed: false,
+      archived: false,
+      snippet,
+      matchRanges: [{ start: prefix.length, end: prefix.length + 6 }],
+      match: {
+        kind: 'body',
+        bestMatch: {
+          seq: 1,
+          eventType: 'assistant/message',
+          time: 1_000,
+          snippet,
+          matchRanges: [{ start: prefix.length, end: prefix.length + 6 }],
+        },
+        matchCount: 1,
+      },
+      matchCount: 1,
+      sourceKind: 'standard',
+    }
+    const { container } = render(
+      <SearchResultItem
+        result={result}
+        currentId={undefined}
+        onOpen={vi.fn()}
+        onUnarchive={vi.fn()}
+        useSessionAccess={allowAllAccess.useSessionAccess}
+        t={t}
+      />,
+    )
+    const mark = container.querySelector('mark')
+    expect(mark?.textContent).toBe('needle')
+    const snippetEl = mark?.parentElement
+    expect(snippetEl?.textContent?.startsWith('…')).toBe(true)
+    expect(snippetEl?.textContent?.indexOf('needle')).toBeLessThanOrEqual(7)
+  })
 })

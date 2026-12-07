@@ -42,6 +42,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { canonicalClientTimeZone } from '@deepseek-ai/dsh-util-time'
 import { Remote, RemoteError, TypertRemoteService, principalOf, type Principal } from '@deepseek-ai/dsh-typert-protocol'
+import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
 import {
   rejectPrompt, validateControlRequest,
 } from './control.ts'
@@ -451,6 +452,22 @@ export class SubagentRuntime extends TypertRemoteService {
   async prompt(request: SubagentPromptRequest, signal: AbortSignal): Promise<SubagentPromptReceipt> {
     const { childSessionId, clientTimeZone, delivery } = request
     validateControlRequest('subagent.prompt', request)
+    const registry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+    if (registry?.getSessionDeleteState?.(childSessionId) !== undefined) {
+      throw new RemoteError(
+        'subagent/delivery-unavailable',
+        `subagent "${childSessionId}" is being deleted`,
+        { childSessionId },
+      )
+    }
+    if (registry?.getSessionArchiveState?.(childSessionId) !== undefined
+      || registry?.archivedSessionIds?.includes(childSessionId) === true) {
+      throw new RemoteError(
+        'subagent/delivery-unavailable',
+        `subagent "${childSessionId}" is archived`,
+        { childSessionId },
+      )
+    }
     const canonicalTimeZone = clientTimeZone === undefined
       ? undefined
       : canonicalClientTimeZone(clientTimeZone)

@@ -163,7 +163,7 @@
 }
 
 .toolStatusError {
-  color: var(--dsw-alias-danger, #d85a30);
+  color: var(--dsw-alias-state-error-primary);
 }
 
 .toolBody {

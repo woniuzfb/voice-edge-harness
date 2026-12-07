@@ -17,12 +17,13 @@ import { apply, inject } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { WorkspaceBrowserInjected, WorkspacePickerInjected } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import {
   type ArchiveSessionInjected, menuOpenStateFactory, type PinSessionInjected,
-  type RowToastInjected, type SessionArchiveConfirmInjected, type SessionRenameDialogInjected,
-  type WorkspaceViewStoreHandle,
+  type RowToastInjected, type SessionArchiveConfirmInjected, type SessionPreviewOverlayInjected,
+  type SessionRenameDialogInjected, type WorkspaceViewStoreHandle,
 } from '../src/client/contract/slots.ts'
 import { WorkspaceBrowser } from '../src/client/rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from '../src/client/session-actions/ArchiveSession.tsx'
 import { SessionDeleteConfirmDialog } from '../src/client/session-actions/DeleteSession.tsx'
+import { SessionPreviewOverlay } from '../src/client/session-actions/SessionPreviewOverlay.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
@@ -309,7 +310,7 @@ describe('ui-workspace apply', () => {
     // The row actions follow the browser's own declaration, whenever it lands.
     expect(after.slots.entries(MENU_ITEM)).toHaveLength(0)
     expect(after.slots.entries(ROW_ACTION)).toHaveLength(2)
-    expect(after.slots.entries('shell.overlay')).toHaveLength(4)
+    expect(after.slots.entries('shell.overlay')).toHaveLength(5)
   })
 
   it('declares the two Session row lists and registers the shipped actions and overlay surfaces into them', async () => {
@@ -336,6 +337,7 @@ describe('ui-workspace apply', () => {
       ['workspace.session-rename', undefined, SessionRenameDialog, 'workspace'],
       ['workspace.session-archive', undefined, SessionArchiveConfirmDialog, 'workspace'],
       ['workspace.session-delete', undefined, SessionDeleteConfirmDialog, 'workspace'],
+      ['workspace.session-preview', undefined, SessionPreviewOverlay, 'workspace'],
       ['workspace.row-toast', undefined, RowActionToast, undefined],
     ])
     // Only archive notice entries share the browser's viewing store.
@@ -936,7 +938,7 @@ describe('ui-workspace apply', () => {
     await fiber.await()
     expect(b.slots.entries(MENU_ITEM)).toHaveLength(0)
     expect(b.slots.entries(ROW_ACTION)).toHaveLength(2)
-    expect(b.slots.entries('shell.overlay')).toHaveLength(4)
+    expect(b.slots.entries('shell.overlay')).toHaveLength(5)
     await fiber.dispose()
     expect(b.slots.entries('sidebar.workspaces')).toHaveLength(0)
     expect(b.slots.entries('conversation.hero.workspace')).toHaveLength(0)
@@ -1045,4 +1047,40 @@ it('captures Workspace menu requests, rechecks mutable access, and withdraws reg
   await pending.ready
   await fiber.dispose()
   expect(pending.source.getSnapshot()).toEqual([])
+})
+
+it('preserves this binding when invoking class-based sessions.searchEvents from SessionPreviewOverlay', async () => {
+  const b = await bench()
+  class ClassSessionsService {
+    readonly manager = {
+      hits: [
+        { seq: 2, eventType: 'user/message', time: 2_000, snippet: 'first needle', matchRanges: [{ start: 6, end: 12 }] },
+        { seq: 5, eventType: 'assistant/message', time: 5_000, snippet: 'second needle', matchRanges: [{ start: 7, end: 13 }] },
+        { seq: 9, eventType: 'assistant/message', time: 9_000, snippet: 'third needle', matchRanges: [{ start: 6, end: 12 }] },
+      ],
+    }
+
+    async searchEvents(_request: { sessionId: SessionId; query: string }, _signal?: AbortSignal) {
+      return {
+        ok: true as const,
+        value: { items: this.manager.hits, hasMore: false },
+      }
+    }
+  }
+  const existing = b.ctx.get('sessions') as ISessions
+  const service = new ClassSessionsService()
+  Object.setPrototypeOf(existing, ClassSessionsService.prototype)
+  Object.assign(existing, { manager: service.manager })
+
+  declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+  await b.ctx.plugin({ inject: [...inject], apply }).await()
+
+  const previewOverlay = faceOf(entry(b.slots, 'shell.overlay', 'workspace.session-preview')) as SessionPreviewOverlayInjected
+  expect(previewOverlay.searchSessionEvents).toBeDefined()
+  const result = await previewOverlay.searchSessionEvents!(
+    { sessionId: sid('one'), query: 'needle', queryMode: 'terms', limit: 50 },
+    new AbortController().signal,
+  )
+  expect(result.items).toHaveLength(3)
+  expect(result.items.map(item => item.seq)).toEqual([2, 5, 9])
 })

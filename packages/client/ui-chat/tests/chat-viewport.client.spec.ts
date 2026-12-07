@@ -719,3 +719,41 @@ it('releases a removed paging row without navigating to unrelated content', () =
   expect(h.viewport.preserving).toBe(false)
   expect(h.scroller.scrollTop).toBe(80)
 })
+
+it('scrollToNodeKey aligns the first visible groupPart of a split node and skips hidden rows', () => {
+  const h = fixture()
+  const hidden = h.row(h.column, 'n1', 120, 'reasoning')
+  hidden.hidden = true
+  const visible = h.row(h.column, 'n1', 360, 'response')
+  visible.dataset.chatTurn = '2'
+
+  const landing = h.viewport.scrollToNodeKey('n1')
+  expect(landing).not.toBeNull()
+  expect(landing?.turn).toBe(2)
+  expect(h.column.scrollTop).toBe(336)
+
+  visible.hidden = true
+  expect(h.viewport.scrollToNodeKey('n1')).toBeNull()
+})
+
+it('scrollToSeqAtOrAfter aligns the first visible row with anchorSeq >= target', () => {
+  const h = fixture()
+  const r1 = h.row(h.column, 'n1', 100)
+  r1.dataset.chatAnchorSeq = '10'
+  r1.dataset.chatTurn = '1'
+  const r2Hidden = h.row(h.column, 'n2', 200)
+  r2Hidden.dataset.chatAnchorSeq = '25'
+  r2Hidden.dataset.chatTurn = '2'
+  r2Hidden.hidden = true
+  const r3 = h.row(h.column, 'n3', 420)
+  r3.dataset.chatAnchorSeq = '30'
+  r3.dataset.chatTurn = '3'
+
+  const landing = h.viewport.scrollToSeqAtOrAfter(20)
+  expect(landing).not.toBeNull()
+  expect(landing?.turn).toBe(3)
+  expect(landing?.position?.anchorKey).toBe('n3')
+  expect(h.column.scrollTop).toBe(396)
+
+  expect(h.viewport.scrollToSeqAtOrAfter(99)).toBeNull()
+})

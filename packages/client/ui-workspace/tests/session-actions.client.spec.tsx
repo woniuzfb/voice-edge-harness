@@ -24,14 +24,17 @@ import type { ArchiveToastEntryProps } from '../src/client/contract/toast.ts'
 import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
-  MenuOpenState, RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
-  SessionDeleteDialogInjected, SessionDeleteTarget,
+  RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
+  SessionDeleteDialogInjected, SessionDeleteTarget, SessionPreviewOverlayInjected, SessionPreviewTarget,
   SessionRenameDialogInjected, SessionRenameTarget,
 } from '../src/client/contract/slots.ts'
 import {
   ArchiveSessionRowButton, SessionArchiveConfirmDialog,
 } from '../src/client/session-actions/ArchiveSession.tsx'
-import { DeleteSessionMenuItem, SessionDeleteConfirmDialog } from '../src/client/session-actions/DeleteSession.tsx'
+import { SessionDeleteConfirmDialog } from '../src/client/session-actions/DeleteSession.tsx'
+import {
+  PREVIEW_HISTORY_PAGE_OPTIONS, PREVIEW_JUMP_PAGE_OPTIONS, SessionPreviewOverlay,
+} from '../src/client/session-actions/SessionPreviewOverlay.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
@@ -706,28 +709,6 @@ describe('RowActionToast', () => {
     }
   })
 })
-describe('DeleteSessionMenuItem', () => {
-  it('renders the delete row and closes the menu on activation while raising the request', () => {
-    const setMenuOpen = vi.fn()
-    const state: MenuOpenState = [true, setMenuOpen]
-    const requestSessionDelete = vi.fn()
-    render(
-      <DeleteSessionMenuItem
-        {...ROW}
-        t={t}
-        {...standard}
-        useMenuOpenState={() => state}
-        useShortcuts={hook([])}
-        requestSessionDelete={requestSessionDelete}
-      />,
-    )
-    const button = screen.getByRole('menuitem', { name: '删除会话' })
-    expect(button).toBeTruthy()
-    fireEvent.click(button)
-    expect(setMenuOpen).toHaveBeenCalledWith(false)
-    expect(requestSessionDelete).toHaveBeenCalledWith(ROW.sessionId, ROW.displayTitle)
-  })
-})
 
 describe('SessionDeleteConfirmDialog', () => {
   function deleteDialog(deleteSession: SessionDeleteDialogInjected['deleteSession']) {
@@ -790,5 +771,1050 @@ describe('SessionDeleteConfirmDialog', () => {
     expect(deleteSession).toHaveBeenCalledWith(sid('del-1'))
     expect(screen.getByRole('alert').textContent).toBe('disk failure')
     expect(settleSessionDelete).not.toHaveBeenCalled()
+  })
+
+  it('shows linked subagent cascade count, running-work block, and partial failure retry list', async () => {
+    const childOne: SessionSummary = {
+      id: sid('child-1'), displayTitle: 'Child 1', running: false, blank: false,
+      updatedAt: 2, parentId: sid('root-1'), origin: 'subagent', retainedBy: {},
+    }
+    const rootRunning: SessionSummary = {
+      id: sid('root-1'), displayTitle: 'Root', running: true, blank: false,
+      updatedAt: 3, retainedBy: {},
+    }
+    const runningList: SessionListState = {
+      ids: [rootRunning.id, childOne.id],
+      byId: { [rootRunning.id]: rootRunning, [childOne.id]: childOne },
+      phase: 'ready',
+      projectionsBySession: {},
+    }
+    const request = createSnapshotStore<SessionDeleteTarget | null>({
+      sessionId: sid('root-1'), displayTitle: 'Root',
+    })
+    const deleteSession = vi.fn(async () => ({
+      deleted: false,
+      deletedIds: [sid('child-1')],
+      partial: true,
+      failed: { sessionId: sid('root-1'), code: 'workspace/session-live', message: 'root locked' },
+      remainingIds: [sid('root-1')],
+    }))
+    const settleSessionDelete = vi.fn(() => { request.set(null) })
+
+    const view = render(
+      <SessionDeleteConfirmDialog
+        {...overlay}
+        useSessions={hook(runningList)}
+        useDeleteRequest={bindSnapshotSelector(request)}
+        settleSessionDelete={settleSessionDelete}
+        deleteSession={deleteSession}
+      />,
+    )
+    expect(screen.getByText('将同时永久删除 1 个关联子智能体会话。')).toBeTruthy()
+    expect(screen.getByText('会话仍有运行中的工作，请先停止后再删除。')).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '删除会话' }).disabled).toBe(true)
+
+    // Once idle, partial failure keeps the dialog open with a retryable list.
+    const idleList: SessionListState = {
+      ...runningList,
+      byId: { ...runningList.byId, [rootRunning.id]: { ...rootRunning, running: false } },
+    }
+    view.rerender(
+      <SessionDeleteConfirmDialog
+        {...overlay}
+        useSessions={hook(idleList)}
+        useDeleteRequest={bindSnapshotSelector(request)}
+        settleSessionDelete={settleSessionDelete}
+        deleteSession={deleteSession}
+      />,
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    })
+    expect(settleSessionDelete).not.toHaveBeenCalled()
+    expect(screen.getByText('部分子会话已删除，但以下会话删除失败，可重试：')).toBeTruthy()
+    expect(screen.getByText('root locked')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '重试删除' })).toBeTruthy()
+  })
+})
+
+describe('SessionPreviewOverlay', () => {
+  const makeRecord = (seq: number, text: string, type = 'assistant/message') => ({
+    type: 'event' as const,
+    event: { seq, type, time: seq * 1000, data: { content: text } },
+  })
+
+  it('aligns native pagination constants, loops with JUMP_PAGE_OPTIONS for focusSeq, and hands off focus on open', async () => {
+    expect(PREVIEW_HISTORY_PAGE_OPTIONS).toEqual({
+      maxMessages: 500,
+      turnWindow: { minMessages: 50, minTurns: 2 },
+    })
+    expect(PREVIEW_JUMP_PAGE_OPTIONS).toEqual({
+      maxMessages: 500,
+      turnWindow: { minMessages: 200, minTurns: 2 },
+    })
+
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 12,
+      highlightQuery: 'needle',
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const previewSession = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async (req) => {
+      if (req.beforeSeq === undefined) {
+        return {
+          sessionId: one.id,
+          isArchived: false,
+          sourceKind: 'standard',
+          cursor: 50,
+          hasMore: true,
+          records: [makeRecord(40, 'later message'), makeRecord(50, 'latest message')],
+        }
+      }
+      return {
+        sessionId: one.id,
+        isArchived: false,
+        sourceKind: 'standard',
+        cursor: 39,
+        hasMore: false,
+        records: [makeRecord(12, 'found needle here'), makeRecord(25, 'middle message')],
+        matchRanges: { 12: [{ start: 6, end: 12 }] },
+      }
+    })
+    const searchSessionEvents: NonNullable<SessionPreviewOverlayInjected['searchSessionEvents']> = vi.fn(async () => ({
+      items: [{ seq: 12, eventType: 'assistant/message', time: 12_000, snippet: 'found needle here', matchRanges: [{ start: 6, end: 12 }] }],
+      hasMore: false,
+    }))
+    const closePreview = vi.fn(() => { targetStore.set(null) })
+    const openSession = vi.fn()
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={closePreview}
+        previewSession={previewSession}
+        searchSessionEvents={searchSessionEvents}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={openSession}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('needle')).toBeTruthy()
+    })
+    expect(previewSession).toHaveBeenCalledTimes(2)
+    expect(previewSession).toHaveBeenNthCalledWith(1, {
+      sessionId: one.id,
+      ...PREVIEW_JUMP_PAGE_OPTIONS,
+      query: 'needle',
+    }, expect.any(AbortSignal))
+    expect(previewSession).toHaveBeenNthCalledWith(2, {
+      sessionId: one.id,
+      beforeSeq: 40,
+      ...PREVIEW_JUMP_PAGE_OPTIONS,
+      query: 'needle',
+    }, expect.any(AbortSignal))
+    expect(searchSessionEvents).toHaveBeenCalledWith(
+      { sessionId: one.id, query: 'needle', queryMode: 'terms', limit: 50 },
+      expect.any(AbortSignal),
+    )
+
+    // Click another message to update currentFocusSeq, then click Open.
+    fireEvent.click(screen.getByText('middle message'))
+    fireEvent.click(screen.getByRole('button', { name: '打开' }))
+    expect(closePreview).toHaveBeenCalledOnce()
+    expect(openSession).toHaveBeenCalledExactlyOnceWith(one.id, { focusSeq: 25, highlightQuery: 'needle' })
+  })
+
+  it('handles three-state transitions and blocks openSession when concurrent archiveRequestSeq keeps session archived', async () => {
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 5,
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set([one.id]))
+    const sessionsStore = createSnapshotStore<SessionListState>(sessions)
+    let stillArchived = true
+    const unarchiveSession = vi.fn(async () => {})
+    const closePreview = vi.fn(() => { targetStore.set(null) })
+    const openSession = vi.fn()
+    const previewSession: SessionPreviewOverlayInjected['previewSession'] = vi.fn(async () => ({
+      sessionId: one.id,
+      isArchived: true,
+      sourceKind: 'voice-edge',
+      cursor: 5,
+      hasMore: false,
+      records: [makeRecord(5, 'archived mirror content', 'voice-edge/sync')],
+    }))
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        useSessions={bindSnapshotSelector(sessionsStore)}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={closePreview}
+        previewSession={previewSession}
+        unarchiveSession={unarchiveSession}
+        isSessionArchived={() => stillArchived}
+        openSession={openSession}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('archived mirror content')).toBeTruthy()
+    })
+    const mirrorBadge = screen.getByText('Mirror')
+    const readOnlyBadge = screen.getByText('只读预览')
+    const primaryBtn = screen.getByRole('button', { name: '取消归档并打开' })
+    expect(mirrorBadge.closest('[class*="footerBadges"]')).toBe(readOnlyBadge.closest('[class*="footerBadges"]'))
+    expect(mirrorBadge.closest('[class*="footerBar"]')).toBe(primaryBtn.closest('[class*="footerBar"]'))
+
+    // Concurrent re-archive race: isSessionArchived still true -> must NOT call openSession.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '取消归档并打开' }))
+    })
+    expect(unarchiveSession).toHaveBeenCalledOnce()
+    expect(openSession).not.toHaveBeenCalled()
+    expect(closePreview).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert').textContent).toBe('会话仍处于归档状态，请重试取消归档后再打开。')
+
+    // Reactive archive flip while reading switches button in place without dropping content.
+    act(() => {
+      stillArchived = false
+      archivedStore.set(new Set())
+    })
+    expect(screen.getByRole('button', { name: '打开' })).toBeTruthy()
+    expect(screen.getByText('archived mirror content')).toBeTruthy()
+
+    // External deletion disables the primary button and displays deleted status.
+    act(() => {
+      sessionsStore.set({ ids: [], byId: {}, phase: 'ready', projectionsBySession: {} })
+    })
+    expect(screen.getByText('该会话已删除')).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '打开' }).disabled).toBe(true)
+  })
+
+  it('extracts and highlights text from voice-edge/sync records carrying data.messages arrays', async () => {
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      highlightQuery: 'needle',
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const syncRecord = {
+      type: 'event' as const,
+      event: {
+        seq: 7,
+        type: 'voice-edge/sync',
+        time: 7_000,
+        data: {
+          messages: [
+            { text: '  first sync line  ' },
+            { text: '   ' },
+            { ignored: true },
+            { text: 'second needle line' },
+          ],
+        },
+      },
+    }
+    const previewSession: SessionPreviewOverlayInjected['previewSession'] = vi.fn(async () => ({
+      sessionId: one.id,
+      isArchived: false,
+      sourceKind: 'voice-edge',
+      cursor: 7,
+      hasMore: false,
+      records: [syncRecord],
+      // 'first sync line\nsecond '.length === 23, 'needle'.length === 6
+      matchRanges: { 7: [{ start: 23, end: 29 }] },
+    }))
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('needle')).toBeTruthy()
+    })
+    const row = document.querySelector<HTMLElement>('[data-preview-seq="7"]')
+    expect(row).not.toBeNull()
+    const body = row?.querySelector('p')
+    expect(body?.textContent).toBe('first sync line\nsecond needle line')
+    const mark = row?.querySelector('mark')
+    expect(mark?.textContent).toBe('needle')
+  })
+
+  it('scrolls after commit on initial focusSeq, cross-page jumpToMatch, and 120-entry search hits', async () => {
+    const scrolled: Array<{ tag: string; seq: string | undefined; arg: ScrollIntoViewOptions | boolean | undefined }> = []
+    const originalDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(function (this: HTMLElement, arg?: ScrollIntoViewOptions | boolean) {
+        scrolled.push({
+          tag: this.tagName,
+          seq: this.closest<HTMLElement>('[data-preview-seq]')?.dataset.previewSeq,
+          arg,
+        })
+      }),
+    })
+    onTestFinished(() => {
+      if (originalDescriptor === undefined) {
+        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+      } else {
+        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalDescriptor)
+      }
+    })
+
+    // Part 1: initial focusSeq + cross-page jumpToMatch (prefers scrolling the <mark> highlight to center).
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 50,
+      highlightQuery: 'needle',
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const previewSession = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async (req) => {
+      if (req.beforeSeq === undefined) {
+        return {
+          sessionId: one.id,
+          isArchived: false,
+          sourceKind: 'standard',
+          cursor: 50,
+          hasMore: true,
+          records: [makeRecord(40, 'older context'), makeRecord(50, 'later needle match')],
+          matchRanges: { 50: [{ start: 6, end: 12 }] },
+        }
+      }
+      return {
+        sessionId: one.id,
+        isArchived: false,
+        sourceKind: 'standard',
+        cursor: 39,
+        hasMore: false,
+        records: [makeRecord(10, 'early needle match')],
+        matchRanges: { 10: [{ start: 6, end: 12 }] },
+      }
+    })
+    const searchSessionEvents: NonNullable<SessionPreviewOverlayInjected['searchSessionEvents']> = vi.fn(async () => ({
+      items: [
+        { seq: 10, eventType: 'assistant/message', time: 10_000, snippet: 'early needle match', matchRanges: [{ start: 6, end: 12 }] },
+        { seq: 50, eventType: 'assistant/message', time: 50_000, snippet: 'later needle match', matchRanges: [{ start: 6, end: 12 }] },
+      ],
+      hasMore: false,
+    }))
+
+    const view = render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        searchSessionEvents={searchSessionEvents}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(scrolled).toContainEqual({ tag: 'MARK', seq: '50', arg: { block: 'center' } })
+    })
+    const readOnlyBadge = screen.getByText('只读预览')
+    const openBtn = screen.getByRole('button', { name: '打开' })
+    expect(readOnlyBadge.closest('[class*="footerBar"]')).toBe(openBtn.closest('[class*="footerBar"]'))
+    await waitFor(() => {
+      expect(screen.getByText('命中 2/2')).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '上一处命中' }))
+
+    await waitFor(() => {
+      expect(scrolled).toContainEqual({ tag: 'MARK', seq: '10', arg: { block: 'center' } })
+    })
+    expect(previewSession).toHaveBeenCalledTimes(2)
+    view.unmount()
+
+    // Part 2: 120-entry session scrolls directly to the 100th entry's <mark> in one shot
+    // without unmounting it, pulling to top, or triggering loadOlder.
+    scrolled.length = 0
+    const largeRecords = Array.from({ length: 120 }, (_, i) => (
+      i + 1 === 100
+        ? makeRecord(100, 'target needle hit at row 100')
+        : makeRecord(i + 1, `conversation row ${String(i + 1)}`)
+    ))
+    const largeTarget = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 100,
+      highlightQuery: 'needle',
+    })
+    const largePreview = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async () => ({
+      sessionId: one.id,
+      isArchived: false,
+      sourceKind: 'standard',
+      cursor: 120,
+      hasMore: true,
+      records: largeRecords,
+      matchRanges: { 100: [{ start: 7, end: 13 }] },
+    }))
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(function (this: HTMLElement, arg?: ScrollIntoViewOptions | boolean) {
+        scrolled.push({
+          tag: this.tagName,
+          seq: this.closest<HTMLElement>('[data-preview-seq]')?.dataset.previewSeq,
+          arg,
+        })
+        const viewport = this.closest<HTMLElement>('[data-testid="session-preview-viewport"]')
+        if (viewport !== null) {
+          viewport.scrollTop = 6400
+          viewport.dispatchEvent(new Event('scroll'))
+        }
+      }),
+    })
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(largeTarget)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={largePreview}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(scrolled).toEqual([{ tag: 'MARK', seq: '100', arg: { block: 'center' } }])
+    })
+    const viewport = screen.getByTestId('session-preview-viewport')
+    expect(viewport.scrollTop).toBe(6400)
+    const targetRow = document.querySelector<HTMLElement>('[data-preview-seq="100"]')
+    expect(targetRow).not.toBeNull()
+    expect(targetRow?.querySelector('mark')?.textContent).toBe('needle')
+    expect(viewport.querySelectorAll('[aria-hidden="true"]')).toHaveLength(0)
+    fireEvent.scroll(viewport)
+    expect(viewport.scrollTop).toBe(6400)
+    expect(largePreview).toHaveBeenCalledTimes(1)
+  })
+
+  it('renders assistant/message data.message.content blocks, filters system-injected user records and internal events, and syncs match navigation', async () => {
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 2,
+      highlightQuery: 'needle',
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const previewSession: SessionPreviewOverlayInjected['previewSession'] = vi.fn(async () => ({
+      sessionId: one.id,
+      isArchived: false,
+      sourceKind: 'standard',
+      cursor: 9,
+      hasMore: false,
+      records: [
+        // System-injected user/message records must be excluded.
+        {
+          type: 'event' as const,
+          event: {
+            seq: 1,
+            type: 'user/message',
+            time: 1_000,
+            data: { content: 'Time sampled while preparing turn 1 needle', source: { kind: 'time-context' } },
+          },
+        },
+        {
+          type: 'event' as const,
+          event: {
+            seq: 2,
+            type: 'user/message',
+            time: 2_000,
+            data: { content: 'real user needle question', source: { kind: 'user' } },
+          },
+        },
+        {
+          type: 'event' as const,
+          event: {
+            seq: 3,
+            type: 'user/message',
+            time: 3_000,
+            data: { content: '<system-reminder>agent instructions needle</system-reminder>', source: { kind: 'agent-instructions' } },
+          },
+        },
+        {
+          type: 'event' as const,
+          event: {
+            seq: 4,
+            type: 'tool/call',
+            time: 4_000,
+            data: { text: 'internal tool call needle' },
+          },
+        },
+        {
+          type: 'event' as const,
+          event: {
+            seq: 5,
+            type: 'assistant/message',
+            time: 5_000,
+            data: {
+              message: {
+                role: 'assistant',
+                content: [
+                  { type: 'reasoning', text: 'hidden chain of thought' },
+                  { type: 'tool-call', text: 'hidden tool call' },
+                  { type: 'text', text: 'assistant block needle answer' },
+                ],
+              },
+            },
+          },
+        },
+        {
+          type: 'event' as const,
+          event: {
+            seq: 6,
+            type: 'assistant/message',
+            time: 6_000,
+            data: {
+              message: {
+                role: 'assistant',
+                content: 'assistant string needle reply',
+              },
+            },
+          },
+        },
+      ],
+      matchRanges: {
+        1: [{ start: 36, end: 42 }],
+        2: [{ start: 10, end: 16 }],
+        3: [{ start: 36, end: 42 }],
+        5: [{ start: 16, end: 22 }],
+        6: [{ start: 17, end: 23 }],
+      },
+    }))
+    const searchSessionEvents: NonNullable<SessionPreviewOverlayInjected['searchSessionEvents']> = vi.fn(async () => ({
+      items: [
+        { seq: 1, eventType: 'user/message', time: 1_000, snippet: 'time-context needle', matchRanges: [{ start: 13, end: 19 }] },
+        { seq: 2, eventType: 'user/message', time: 2_000, snippet: 'real user needle question', matchRanges: [{ start: 10, end: 16 }] },
+        { seq: 4, eventType: 'tool/call', time: 4_000, snippet: 'internal tool call needle', matchRanges: [{ start: 19, end: 25 }] },
+        { seq: 5, eventType: 'assistant/message', time: 5_000, snippet: 'assistant block needle answer', matchRanges: [{ start: 16, end: 22 }] },
+        { seq: 6, eventType: 'assistant/message', time: 6_000, snippet: 'assistant string needle reply', matchRanges: [{ start: 17, end: 23 }] },
+      ],
+      hasMore: false,
+    }))
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        searchSessionEvents={searchSessionEvents}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('命中 1/3')).toBeTruthy()
+    })
+
+    // Real user message and both assistant/message variants are rendered; reasoning/tool-call/system-injected are excluded.
+    expect(document.querySelector('[data-preview-seq="1"]')).toBeNull()
+    const userRow = document.querySelector<HTMLElement>('[data-preview-seq="2"]')
+    expect(userRow?.dataset.previewRole).toBe('user')
+    expect(userRow?.getAttribute('aria-label')).toBe('用户 #2')
+    expect(userRow?.textContent).toBe('real user needle question')
+    expect(userRow?.querySelector('[class*="bubble"]')).not.toBeNull()
+    expect(document.querySelector('[data-preview-seq="3"]')).toBeNull()
+    expect(document.querySelector('[data-preview-seq="4"]')).toBeNull()
+    const assistantBlockRow = document.querySelector<HTMLElement>('[data-preview-seq="5"]')
+    expect(assistantBlockRow?.dataset.previewRole).toBe('assistant')
+    expect(assistantBlockRow?.getAttribute('aria-label')).toBe('助手 #5')
+    expect(assistantBlockRow?.textContent).toBe('assistant block needle answer')
+    expect(assistantBlockRow?.querySelector('[class*="bubble"]')).toBeNull()
+    expect(assistantBlockRow?.textContent).not.toContain('hidden chain of thought')
+    const assistantStringRow = document.querySelector<HTMLElement>('[data-preview-seq="6"]')
+    expect(assistantStringRow?.dataset.previewRole).toBe('assistant')
+    expect(assistantStringRow?.textContent).toBe('assistant string needle reply')
+
+    // Multi-match navigation buttons are enabled and advance through 1/3 -> 2/3 -> 3/3.
+    const prevButton = screen.getByRole<HTMLButtonElement>('button', { name: '上一处命中' })
+    const nextButton = screen.getByRole<HTMLButtonElement>('button', { name: '下一处命中' })
+    expect(prevButton.disabled).toBe(false)
+    expect(nextButton.disabled).toBe(false)
+    fireEvent.click(nextButton)
+    expect(screen.getByText('命中 2/3')).toBeTruthy()
+    fireEvent.click(nextButton)
+    expect(screen.getByText('命中 3/3')).toBeTruthy()
+  })
+
+  it('disables match prev/next buttons for a single match and warns on non-abort searchSessionEvents errors', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    onTestFinished(() => { warnSpy.mockRestore() })
+
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 5,
+      highlightQuery: 'needle',
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const previewSession: SessionPreviewOverlayInjected['previewSession'] = vi.fn(async () => ({
+      sessionId: one.id,
+      isArchived: false,
+      sourceKind: 'standard',
+      cursor: 5,
+      hasMore: false,
+      records: [makeRecord(5, 'only needle match')],
+      matchRanges: { 5: [{ start: 5, end: 11 }] },
+    }))
+    const searchSessionEvents: NonNullable<SessionPreviewOverlayInjected['searchSessionEvents']> = vi.fn(async () => {
+      throw new TypeError('search failed')
+    })
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        searchSessionEvents={searchSessionEvents}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('命中 1/1')).toBeTruthy()
+    })
+    await waitFor(() => {
+      expect(warnSpy).toHaveBeenCalled()
+    })
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '上一处命中' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '下一处命中' }).disabled).toBe(true)
+  })
+
+  it('surfaces loadError and preserves active match index when cross-page jumpToMatch rejects', async () => {
+    const unhandledRejections: unknown[] = []
+    const onUnhandled = (reason: unknown): void => { unhandledRejections.push(reason) }
+    process.on('unhandledRejection', onUnhandled)
+    onTestFinished(() => { process.off('unhandledRejection', onUnhandled) })
+
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 10,
+      highlightQuery: 'needle',
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    let failJumpPage = true
+    const previewSession = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async (req) => {
+      if (req.beforeSeq === undefined) {
+        return {
+          sessionId: one.id,
+          isArchived: false,
+          sourceKind: 'standard',
+          cursor: 10,
+          hasMore: true,
+          records: [makeRecord(10, 'latest needle match')],
+          matchRanges: { 10: [{ start: 7, end: 13 }] },
+        }
+      }
+      if (failJumpPage) {
+        throw new Error('jump page failed')
+      }
+      return {
+        sessionId: one.id,
+        isArchived: false,
+        sourceKind: 'standard',
+        cursor: 2,
+        hasMore: false,
+        records: [makeRecord(2, 'older needle match')],
+        matchRanges: { 2: [{ start: 6, end: 12 }] },
+      }
+    })
+    const searchSessionEvents: NonNullable<SessionPreviewOverlayInjected['searchSessionEvents']> = vi.fn(async () => ({
+      items: [
+        { seq: 2, eventType: 'user/message', time: 2_000, snippet: 'older needle match', matchRanges: [{ start: 6, end: 12 }] },
+        { seq: 10, eventType: 'user/message', time: 10_000, snippet: 'latest needle match', matchRanges: [{ start: 7, end: 13 }] },
+      ],
+      hasMore: false,
+    }))
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        searchSessionEvents={searchSessionEvents}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('命中 2/2')).toBeTruthy()
+    })
+
+    const prevButton = screen.getByRole<HTMLButtonElement>('button', { name: '上一处命中' })
+    fireEvent.click(prevButton)
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('jump page failed')
+    })
+    expect(screen.getByText('命中 2/2')).toBeTruthy()
+    expect(unhandledRejections).toEqual([])
+
+    // Retrying clears the stale error and advances to the earlier match once the page loads.
+    failJumpPage = false
+    fireEvent.click(prevButton)
+
+    await waitFor(() => {
+      expect(screen.getByText('命中 1/2')).toBeTruthy()
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(unhandledRejections).toEqual([])
+  })
+
+  it('does not trigger loadOlder when initial or programmatic positioning lands near top without upward scroll', async () => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(function (this: HTMLElement) {
+        const viewport = this.closest<HTMLElement>('[data-testid="session-preview-viewport"]')
+        if (viewport !== null) {
+          viewport.scrollTop = 12
+          viewport.dispatchEvent(new Event('scroll'))
+        }
+      }),
+    })
+    onTestFinished(() => {
+      if (originalDescriptor === undefined) {
+        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+      } else {
+        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalDescriptor)
+      }
+    })
+
+    // Case 1: programmatic focusSeq lands near top (scrollTop = 12 <= 40).
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 40,
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const previewSession = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async () => ({
+      sessionId: one.id,
+      isArchived: false,
+      sourceKind: 'standard',
+      cursor: 50,
+      hasMore: true,
+      records: [makeRecord(40, 'near top message'), makeRecord(50, 'later message')],
+    }))
+
+    const view = render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('near top message')).toBeTruthy()
+
+    const viewport = screen.getByTestId('session-preview-viewport')
+    expect(viewport.scrollTop).toBe(12)
+    fireEvent.scroll(viewport)
+    // Even after the 150ms programmatic scroll guard expires, stationary or downward scroll near top must not loadOlder.
+    act(() => { vi.advanceTimersByTime(200) })
+    fireEvent.scroll(viewport)
+    viewport.scrollTop = 28
+    fireEvent.scroll(viewport)
+    expect(previewSession).toHaveBeenCalledTimes(1)
+    view.unmount()
+
+    // Case 2: initial load without focusSeq starts at scrollTop = 0; non-upward scroll near top must not loadOlder.
+    const initialTargetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+    })
+    const initialPreview = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async () => ({
+      sessionId: one.id,
+      isArchived: false,
+      sourceKind: 'standard',
+      cursor: 50,
+      hasMore: true,
+      records: [makeRecord(40, 'initial top message'), makeRecord(50, 'initial bottom message')],
+    }))
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(initialTargetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={initialPreview}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('initial top message')).toBeTruthy()
+    const initialViewport = screen.getByTestId('session-preview-viewport')
+    initialViewport.scrollTop = 0
+    fireEvent.scroll(initialViewport)
+    initialViewport.scrollTop = 20
+    fireEvent.scroll(initialViewport)
+    expect(initialPreview).toHaveBeenCalledTimes(1)
+  })
+
+  it('triggers loadOlder only on manual upward scroll and compensates viewport scrollTop by real scrollHeight delta without chaining', async () => {
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const initialRecords = Array.from({ length: 90 }, (_, i) => makeRecord(i + 21, `existing message ${String(i + 21)}`))
+    const olderRecords = Array.from({ length: 20 }, (_, i) => makeRecord(i + 1, `older prepended message ${String(i + 1)}`))
+    const previewSession = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async (req) => {
+      if (req.beforeSeq === undefined) {
+        return {
+          sessionId: one.id,
+          isArchived: false,
+          sourceKind: 'standard',
+          cursor: 110,
+          hasMore: true,
+          records: initialRecords,
+        }
+      }
+      return {
+        sessionId: one.id,
+        isArchived: false,
+        sourceKind: 'standard',
+        cursor: 20,
+        hasMore: true,
+        records: olderRecords,
+      }
+    })
+
+    render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('existing message 21')).toBeTruthy()
+    })
+
+    const viewport = screen.getByTestId('session-preview-viewport')
+    Object.defineProperty(viewport, 'scrollHeight', {
+      configurable: true,
+      get: () => (viewport.querySelector('[data-preview-seq="1"]') !== null ? 9200 : 6000),
+    })
+
+    // Scrolling downward to 200 establishes previous scroll position without loading older messages.
+    viewport.scrollTop = 200
+    fireEvent.scroll(viewport)
+    expect(previewSession).toHaveBeenCalledTimes(1)
+
+    // Manual upward scroll from 200 to 20 (<= 40) triggers loadOlder.
+    viewport.scrollTop = 20
+    fireEvent.scroll(viewport)
+
+    await waitFor(() => {
+      expect(screen.getByText('older prepended message 1')).toBeTruthy()
+    })
+
+    // Compensates by real scrollHeight delta: 20 + (9200 - 6000) = 3220.
+    expect(viewport.scrollTop).toBe(3220)
+    expect(document.querySelector('[data-preview-seq="21"]')).not.toBeNull()
+    fireEvent.scroll(viewport)
+    expect(previewSession).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears the programmatic scroll guard early on scrollend and removes the listener on unmount when onscrollend is supported', async () => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
+
+    const originalOnScrollEnd = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onscrollend')
+    Object.defineProperty(HTMLElement.prototype, 'onscrollend', {
+      configurable: true,
+      writable: true,
+      value: null,
+    })
+    onTestFinished(() => {
+      if (originalOnScrollEnd === undefined) {
+        Reflect.deleteProperty(HTMLElement.prototype, 'onscrollend')
+      } else {
+        Object.defineProperty(HTMLElement.prototype, 'onscrollend', originalOnScrollEnd)
+      }
+    })
+
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: vi.fn(function (this: HTMLElement) {
+        const viewport = this.closest<HTMLElement>('[data-testid="session-preview-viewport"]')
+        if (viewport !== null) {
+          viewport.scrollTop = 200
+          viewport.dispatchEvent(new Event('scroll'))
+        }
+      }),
+    })
+    onTestFinished(() => {
+      if (originalScrollIntoView === undefined) {
+        Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+      } else {
+        Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScrollIntoView)
+      }
+    })
+
+    const addListenerSpy = vi.spyOn(HTMLElement.prototype, 'addEventListener')
+    const removeListenerSpy = vi.spyOn(HTMLElement.prototype, 'removeEventListener')
+    onTestFinished(() => {
+      addListenerSpy.mockRestore()
+      removeListenerSpy.mockRestore()
+    })
+
+    // Part 1: scrollend releases the programmatic scroll guard before the 150ms fallback timer elapses.
+    const targetStore = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 50,
+    })
+    const archivedStore = createSnapshotStore<ReadonlySet<SessionId>>(new Set())
+    const previewSession = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async (req) => {
+      if (req.beforeSeq === undefined) {
+        return {
+          sessionId: one.id,
+          isArchived: false,
+          sourceKind: 'standard',
+          cursor: 50,
+          hasMore: true,
+          records: [makeRecord(40, 'older context'), makeRecord(50, 'focused message')],
+        }
+      }
+      return {
+        sessionId: one.id,
+        isArchived: false,
+        sourceKind: 'standard',
+        cursor: 39,
+        hasMore: false,
+        records: [makeRecord(30, 'loaded older message')],
+      }
+    })
+
+    const firstView = render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(targetStore)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={previewSession}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('focused message')).toBeTruthy()
+    const viewport = screen.getByTestId('session-preview-viewport')
+    expect(viewport.scrollTop).toBe(200)
+
+    // While the guard is active and before scrollend fires, upward scroll near top is ignored.
+    viewport.scrollTop = 10
+    fireEvent.scroll(viewport)
+    expect(previewSession).toHaveBeenCalledTimes(1)
+
+    // Restore scrollTop to 200, then fire scrollend without advancing the 150ms timer.
+    viewport.scrollTop = 200
+    fireEvent.scroll(viewport)
+    act(() => {
+      viewport.dispatchEvent(new Event('scrollend'))
+    })
+
+    // Now an immediate upward scroll near top must trigger loadOlder even though 0ms has elapsed.
+    viewport.scrollTop = 10
+    fireEvent.scroll(viewport)
+    await act(async () => { await Promise.resolve() })
+    expect(previewSession).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('loaded older message')).toBeTruthy()
+    firstView.unmount()
+
+    // Part 2: unmounting while the programmatic scroll guard is still active removes the scrollend listener.
+    addListenerSpy.mockClear()
+    removeListenerSpy.mockClear()
+    const secondTarget = createSnapshotStore<SessionPreviewTarget | null>({
+      sessionId: one.id,
+      focusSeq: 50,
+    })
+    const secondPreview = vi.fn<SessionPreviewOverlayInjected['previewSession']>(async () => ({
+      sessionId: one.id,
+      isArchived: false,
+      sourceKind: 'standard',
+      cursor: 50,
+      hasMore: true,
+      records: [makeRecord(40, 'second older context'), makeRecord(50, 'second focused message')],
+    }))
+
+    const secondView = render(
+      <SessionPreviewOverlay
+        {...overlay}
+        usePreviewTarget={bindSnapshotSelector(secondTarget)}
+        useArchived={bindSnapshotSelector(archivedStore)}
+        closePreview={vi.fn()}
+        previewSession={secondPreview}
+        unarchiveSession={vi.fn(async () => {})}
+        isSessionArchived={() => false}
+        openSession={vi.fn()}
+      />,
+    )
+
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByText('second focused message')).toBeTruthy()
+
+    const scrollEndAddCall = addListenerSpy.mock.calls.find(([eventName]) => eventName === 'scrollend')
+    expect(scrollEndAddCall).toBeDefined()
+    const scrollEndHandler = scrollEndAddCall?.[1]
+    expect(scrollEndAddCall?.[2]).toEqual({ once: true })
+
+    secondView.unmount()
+
+    expect(removeListenerSpy).toHaveBeenCalledWith('scrollend', scrollEndHandler)
+    act(() => { vi.advanceTimersByTime(200) })
   })
 })

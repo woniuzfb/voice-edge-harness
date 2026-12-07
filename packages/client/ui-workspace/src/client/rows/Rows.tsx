@@ -9,10 +9,11 @@
  * `sidebar.workspaces.session.row.action` list. Session and Workspace
  * hover cards are suppressed while their menu is open.
  */
-import { useEffect, useMemo, useRef } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef } from 'react'
 import type { PointerEvent, RefObject } from 'react'
 import clsx from 'clsx'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import type { SessionSearchMatchRange } from '@deepseek-ai/dsh-api-session-controller/types'
 import {
   HoverCard, IconArchiveOutlineRegular,
   IconFolderCloseRegular, IconFolderOpenRegular,
@@ -26,6 +27,72 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/clie
 import type { WorkspaceBrowserProps } from '../contract/slots.ts'
 import type { GroupNode, SearchResultNode, SessionNode } from '../tree.ts'
 import css from './Rows.module.css'
+
+/** Trim leading context before the first match so narrow sidebar rows keep the highlighted hit in view. */
+export function compactSnippetForRow(
+  text: string,
+  ranges: readonly SessionSearchMatchRange[] | undefined,
+  maxLeadChars = 6,
+): { text: string; ranges: readonly SessionSearchMatchRange[] | undefined } {
+  if (ranges === undefined || ranges.length === 0) return { text, ranges }
+  let firstStart = Number.POSITIVE_INFINITY
+  for (const range of ranges) {
+    const start = Math.max(0, Math.min(text.length, range.start))
+    const end = Math.max(0, Math.min(text.length, range.end))
+    if (end > start && start < firstStart) firstStart = start
+  }
+  if (!Number.isFinite(firstStart) || firstStart <= maxLeadChars) return { text, ranges }
+  let cut = Math.max(0, firstStart - maxLeadChars)
+  if (cut > 0 && cut < text.length) {
+    const code = text.charCodeAt(cut)
+    const prevCode = text.charCodeAt(cut - 1)
+    if (code >= 0xDC00 && code <= 0xDFFF && prevCode >= 0xD800 && prevCode <= 0xDBFF) {
+      cut -= 1
+    }
+  }
+  if (cut === 0) return { text, ranges }
+  const sliced = text.slice(cut)
+  const prefix = sliced.startsWith('…') ? '' : '…'
+  const compactedText = prefix + sliced
+  const shift = prefix.length - cut
+  const shiftedRanges = ranges
+    .map(range => ({
+      start: Math.max(prefix.length, range.start + shift),
+      end: Math.min(compactedText.length, range.end + shift),
+    }))
+    .filter(range => range.end > range.start)
+  return { text: compactedText, ranges: shiftedRanges }
+}
+
+/** Render UTF-16 highlight slices inside a title or content snippet. */
+function renderHighlighted(
+  text: string,
+  ranges: readonly SessionSearchMatchRange[] | undefined,
+): ReactNode {
+  if (ranges === undefined || ranges.length === 0) return text
+  const clamped = ranges
+    .map(range => ({
+      start: Math.max(0, Math.min(text.length, range.start)),
+      end: Math.max(0, Math.min(text.length, range.end)),
+    }))
+    .filter(range => range.end > range.start)
+    .sort((a, b) => a.start - b.start || a.end - b.end)
+  if (clamped.length === 0) return text
+  const parts: ReactNode[] = []
+  let cursor = 0
+  for (const range of clamped) {
+    if (range.start < cursor) continue
+    if (range.start > cursor) parts.push(text.slice(cursor, range.start))
+    parts.push(
+      <mark key={`${range.start}-${range.end}`} className={css.searchHighlight}>
+        {text.slice(range.start, range.end)}
+      </mark>,
+    )
+    cursor = range.end
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor))
+  return parts
+}
 
 /** Sidebar-owned layout values needed by row copies mounted outside the sidebar. */
 const DRAG_PREVIEW_PROPERTIES = [
@@ -511,25 +578,43 @@ function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
  * @returns the result row.
  */
 export function SearchResultItem({
-  result, currentId, onOpen, onUnarchive, useSessionAccess, t,
+  result, currentId, onOpen, onPreview, onUnarchive, useSessionAccess, t,
 }: {
   result: SearchResultNode
   currentId: string | undefined
   onOpen: (id: SearchResultNode['id']) => void
+  onPreview?: (id: SearchResultNode['id'], result: SearchResultNode) => void
   onUnarchive: (id: SearchResultNode['id']) => void
   t: RowTranslate
 } & Pick<WorkspaceBrowserProps, 'useSessionAccess'>) {
   const selected = result.id === currentId
   const canUnarchive = useSessionAccess(result.id, 'workspace/unarchiveSession')
+  const canPreview = useSessionAccess(result.id, 'session/preview')
   const statuses = sessionStatuses(result, t)
   const primaryStatus = statuses[0]
+  const titleText = result.title || t('session.untitled')
+  const snippetRanges = result.matchRanges ?? (
+    result.match.kind === 'body' || result.match.kind === 'both'
+      ? result.match.bestMatch.matchRanges
+      : undefined
+  )
+  const compactedSnippet = result.snippet === undefined
+    ? undefined
+    : compactSnippetForRow(result.snippet, snippetRanges)
+  const matchCount = result.matchCount
   return (
     <div
       className={clsx(css.searchResultRow, selected && css.selected, result.archived && css.archived)}
       role="treeitem"
       aria-selected={selected}
-      aria-description={result.archived ? t('toast.archivedNotOpenable') : undefined}
-      onClick={() => { onOpen(result.id) }}
+      aria-description={result.archived ? t(canPreview ? 'row.archivedPreviewHint' : 'toast.archivedNotOpenable') : undefined}
+      onClick={() => {
+        if (canPreview && onPreview !== undefined) {
+          onPreview(result.id, result)
+          return
+        }
+        onOpen(result.id)
+      }}
     >
       <span className={css.searchResultHeading}>
         {/* Like session rows, the leading slot owns every row marker; on
@@ -540,7 +625,20 @@ export function SearchResultItem({
             <SessionStatusDots statuses={statuses} />
           )}
         </span>
-        <span className={css.searchResultTitle}>{result.title || t('session.untitled')}</span>
+        <span className={css.searchResultTitle}>{titleText}</span>
+        <span className={css.searchBadges}>
+          {result.sourceKind === 'voice-edge' && (
+            <span className={clsx(css.searchBadge, css.searchBadgeMirror)}>{t('search.badge.mirror')}</span>
+          )}
+          {result.archived && (
+            <span className={css.searchBadge}>{t('row.archived')}</span>
+          )}
+          {matchCount > 0 && (
+            <span className={clsx(css.searchBadge, css.searchMatchCount)}>
+              {t('search.matchCount', { n: matchCount })}
+            </span>
+          )}
+        </span>
         {result.archived && canUnarchive && (
           <span className={css.rowActions}>
             <Tooltip label={t('actions.unarchive')} side="bottom" align="end" delayMs={500} portal>
@@ -558,8 +656,10 @@ export function SearchResultItem({
       </span>
       <span className={css.searchResultMeta}>
         <span className={css.searchResultWorkspace}>{result.workspace || t('group.ungrouped')}</span>
-        {result.snippet !== undefined && (
-          <span className={css.searchResultSnippet}>{result.snippet}</span>
+        {compactedSnippet !== undefined && (
+          <span className={css.searchResultSnippet}>
+            {renderHighlighted(compactedSnippet.text, compactedSnippet.ranges)}
+          </span>
         )}
       </span>
     </div>
@@ -594,7 +694,7 @@ export function SearchResultItem({
  * @returns the session row.
  */
 export function SessionNodeItem({
-  node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuTarget,
+  node, currentId, now, onOpen, onPreview, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuTarget,
   useContextMenu, onReveal, drag, home, useSessionAccess, t,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
@@ -604,6 +704,7 @@ export function SessionNodeItem({
   currentId: string | undefined
   now: number
   onOpen: (id: SessionNode['id']) => void
+  onPreview?: (id: SessionNode['id']) => void
   /** Open the rename dialog from a title double-click (id + current title); see the function JSDoc for the press precondition. */
   onRenameRequest: (id: SessionNode['id'], currentTitle: string) => void
   /** Scroll this row into view after search navigation, then acknowledge it. */
@@ -631,6 +732,7 @@ export function SessionNodeItem({
   // their drop targets to fellow pinned rows.
   const renamable = useSessionAccess(node.id, 'session/rename')
   const reorderable = useSessionAccess(node.id, 'workspace/insertSessionBefore')
+  const canPreview = useSessionAccess(node.id, 'session/preview')
   const draggable = drag !== undefined && reorderable && !row.blank && !row.archived
   const menuOpen = useContextMenuTarget(target => target?.kind === 'session' && target.value.sessionId === node.id)
   const dragPreview = useRowDragPreview(css.dragPreview as string, DRAG_PREVIEW_PROPERTIES)
@@ -662,14 +764,24 @@ export function SessionNodeItem({
       )}
       role="treeitem"
       aria-selected={selected}
-      aria-description={row.archived ? t('toast.archivedNotOpenable') : undefined}
+      aria-description={row.archived ? t(canPreview ? 'row.archivedPreviewHint' : 'toast.archivedNotOpenable') : undefined}
       tabIndex={0}
 
-      onClick={() => { onOpen(node.id) }}
+      onClick={() => {
+        if (row.archived && canPreview && onPreview !== undefined) {
+          onPreview(node.id)
+          return
+        }
+        onOpen(node.id)
+      }}
       {...getTriggerProps(row.blank ? undefined : { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } }, { onKeyDown: (event) => {
         if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         event.preventDefault()
+        if (row.archived && canPreview && onPreview !== undefined) {
+          onPreview(node.id)
+          return
+        }
         onOpen(node.id)
       } })}
       onPointerEnter={marquee.enter}

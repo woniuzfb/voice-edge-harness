@@ -26,18 +26,26 @@ export interface ColdSessionLog {
  * @param persistence - the mounted persistence service.
  * @param sessionId - the stored session to read.
  * @param signal - optional cancellation for the open and read work.
+ * @param memoize - whether persistence may read from or populate its cold-log memo; defaults to `true`.
  * @returns an adoptable seed in a caller-owned outer array, ready for in-place Session restoration.
  */
 export async function readColdSessionLog(
   persistence: SessionPersistence,
   sessionId: SessionId,
   signal?: AbortSignal,
+  memoize?: boolean,
 ): Promise<ColdSessionLog> {
-  const options = signal === undefined ? undefined : { signal }
-  const handle = await persistence.open(sessionId, 'read', options)
+  const openOptions = signal === undefined && memoize === undefined
+    ? undefined
+    : {
+      ...(signal === undefined ? {} : { signal }),
+      ...(memoize === undefined ? {} : { memoize }),
+    }
+  const readOptions = signal === undefined ? undefined : { signal }
+  const handle = await persistence.open(sessionId, 'read', openOptions)
   let read: SessionHandleReadResult
   try {
-    read = await handle.read(0, undefined, options)
+    read = await handle.read(0, undefined, readOptions)
   } catch (error: unknown) {
     try {
       await handle.close()

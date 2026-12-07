@@ -39,6 +39,28 @@ export function installJobArchiveAdmission(ctx: Context, registry: JobRegistry):
       }
     }
   })
+  ctx.on('workspace/session-delete-drain', async ({ sessionId, signal }) => {
+    signal.throwIfAborted()
+    const active = runningJobs(registry, sessionId)
+    if (active.length === 0) return
+    for (const job of active) {
+      registry.kill(job.id, sessionId, 'session deleted')
+    }
+    while (runningJobs(registry, sessionId).length > 0) {
+      signal.throwIfAborted()
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        }, 20)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+  })
 }
 
 /** The jobs the Session owns that have not settled; unowned jobs in the same listing belong to nobody. */

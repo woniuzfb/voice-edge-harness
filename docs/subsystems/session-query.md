@@ -160,6 +160,8 @@ type SessionSearchCursor = Branded<'SessionSearchCursor'>
 interface SessionSearchRequest {
   /** Full-text query interpreted as data, never executable FTS syntax. */
   query: string
+  /** Query interpretation mode; defaults to `'phrase'` for backward compatibility. */
+  queryMode?: SessionSearchQueryMode
   /** Logical-session predicates applied before event ranking. */
   sessionFilters?: readonly SessionResultFilter[]
   /** Event predicates applied before event ranking. */
@@ -178,6 +180,8 @@ interface SessionEventSearchRequest {
   sessionId: SessionId
   /** Full-text query interpreted as data, never executable FTS syntax. */
   query: string
+  /** Query interpretation mode; defaults to `'phrase'` for backward compatibility. */
+  queryMode?: SessionSearchQueryMode
   /** Event predicates applied before ranking. */
   filters?: readonly SessionEventMetadataFilter[]
   /** Maximum events in this page. */
@@ -194,6 +198,8 @@ interface SessionSearchPage<T> {
   items: readonly T[]
   /** Opaque continuation cursor, absent on the final page. */
   nextCursor?: SessionSearchCursor
+  /** Present while an incremental cold index build is still in progress. */
+  indexing?: SessionSearchIndexingProgress
 }
 ```
 
@@ -212,6 +218,8 @@ interface SessionEventSearchPage extends SessionSearchPage<SessionEventSearchHit
 interface SessionEventSearchHit extends SessionEventRecord {
   /** Plain text excerpt selected around the match. */
   snippet: string
+  /** Optional UTF-16 highlight ranges relative to `snippet`. */
+  matchRanges?: readonly SessionSearchMatchRange[]
 }
 ```
 
@@ -220,6 +228,8 @@ interface SessionEventSearchHit extends SessionEventRecord {
 interface SessionSearchHit extends SessionRecord {
   /** Strongest matching event for this session. */
   bestMatch: SessionEventSearchHit
+  /** Optional count of matching events within this session. */
+  matchCount?: number
 }
 ```
 
@@ -398,6 +408,16 @@ observeSession( sessionId: SessionId, options: SessionObservationOptions = {}, )
  * @returns the getter's value at the current live or prepared cut.
  */
 inspectSession<T>(sessionId: SessionId, read: (session: Session) => T, signal?: AbortSignal): Promise<T>
+
+/**
+ * Register a versioned custom text extractor for a session event type.
+ * Replacing an existing extractor or changing its version updates
+ * {@link extractorRegistryEpoch} and notifies backend subclasses.
+ * @param eventType - exact session event type discriminant.
+ * @param descriptor - versioned extractor descriptor.
+ * @returns idempotent disposer that unregisters this descriptor when still active.
+ */
+registerEventExtractor( eventType: string, descriptor: SessionEventExtractorDescriptor, ): () => void
 
 /**
  * Search the live-preferred logical corpus and group by session.

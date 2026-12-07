@@ -948,3 +948,58 @@ describe('SessionProjectionCache summary reads', () => {
     expect(cache.cachedSnapshot(headerOf(SessionId('summary-absent')), summaryKeys)).toBeUndefined()
   })
 })
+
+describe('SessionProjectionCache delete tombstones, purge-derived, and safe startup sweep', () => {
+  it('blocks flushSoft and put while tombstoned and purges on workspace/session-purge-derived', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-tombstone-'))
+    roots.push(root)
+    const { ctx, cache } = await harness({ root })
+    const tombstone = { state: undefined as 'deleting' | undefined }
+    ctx.provide('workspaceRegistry', {
+      getSessionDeleteState: (id: SessionId) => (id === SessionId('tombstoned') ? tombstone.state : undefined),
+    } as never)
+
+    const meta = headerOf(SessionId('tombstoned'))
+    const created = whenWritten(ctx, meta.id)
+    cache.coldSnapshot(meta, SessionLogOffset(0), [])
+    await created
+    expect(cache.cachedSnapshot(meta)).toBeDefined()
+
+    // Purge derived deletes the cached record.
+    await ctx.parallel('workspace/session-purge-derived', { sessionId: meta.id })
+    expect(cache.cachedSnapshot(meta)).toBeUndefined()
+
+    // While tombstoned, coldSnapshot -> put() is blocked and never resurrects the row.
+    tombstone.state = 'deleting'
+    cache.coldSnapshot(meta, SessionLogOffset(0), [])
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(cache.cachedSnapshot(meta)).toBeUndefined()
+  })
+
+  it('skips startup orphan sweep when sessionPersistence.list() fails', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-projcache-orphan-'))
+    roots.push(root)
+    await seedRecord(root, 'survivor', {
+      'cache-test/marks': { ver: 1, seq: SessionSeq(1), val: { marks: ['keep'] } },
+    })
+    const ctx = new Context()
+    contexts.push(ctx)
+    await ctx.plugin(Storage)
+    await ctx.plugin({ name: storageJsonName, inject: storageJsonInject, apply: storageJsonApply, Config: storageJsonConfig }, { root })
+    await ctx.plugin({ name: storageDomainName, inject: storageDomainInject, apply: storageDomainApply, Config: storageDomainConfig }, { backend: 'json' })
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.sessionProjections.register(marksUnit())
+    ctx.provide('workspaceRegistry', {
+      getSessionDeleteState: () => undefined,
+    } as never)
+    ctx.provide('sessionPersistence', {
+      list: async () => { throw new Error('disk temporarily offline') },
+    } as never)
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    await ctx.plugin(SessionProjectionCache, { writeEveryEvents: 100, writeIntervalMs: 60_000 })
+
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('skipping startup orphan sweep'))
+    expect(ctx.sessionProjectionCache.cachedSnapshot(headerOf(SessionId('survivor')))).toBeDefined()
+  })
+})

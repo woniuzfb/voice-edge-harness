@@ -55,7 +55,15 @@ async function harness(options: HarnessOptions = {}) {
   const list = vi.fn(async (): Promise<SessionPersistenceSnapshot[]> =>
     listed.map(header => ({ header, revision: SessionPersistenceRevision(`rev-${header.id}`) })))
   const open = vi.fn(() => { throw new Error('event bodies must not be opened') })
-  const stat = vi.fn(() => { throw new Error('per-session stat must not be needed') })
+  const stat = vi.fn(async (id: SessionId): Promise<SessionPersistenceSnapshot | undefined> => {
+    const found = listed.find(item => item.id === id)
+    if (found === undefined) return undefined
+    return {
+      header: found,
+      revision: SessionPersistenceRevision(`rev-${found.id}`),
+      location: { kind: 'jsonl', path: `/mock/${found.id}.jsonl` },
+    }
+  })
   const deleteLog = vi.fn(async (_id: SessionId) => {})
   ctx.provide('sessionPersistence', { list, open, stat, delete: deleteLog } as never)
 
@@ -210,7 +218,13 @@ describe('WorkspaceRegistry lifecycle and bootstrap', () => {
     await fiber.await()
     expect(ctx.workspaceRegistry.list()).toEqual([])
     expect(list).toHaveBeenCalledTimes(1)
-    expect(storedState(pool)).toEqual({ initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    expect(storedState(pool)).toEqual({
+      initialized: true,
+      workspaceIds: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      pendingSessionDeletes: [],
+    })
   })
 
   it('bootstraps once from list headers only, in workspace/session createdAt order', async () => {
@@ -245,6 +259,7 @@ describe('WorkspaceRegistry lifecycle and bootstrap', () => {
       workspaceIds: result.registry.list().map(workspace => workspace.id),
       archivedSessionIds: [],
       pinnedSessionIds: [],
+      pendingSessionDeletes: [],
     })
   })
 
@@ -273,7 +288,13 @@ describe('WorkspaceRegistry lifecycle and bootstrap', () => {
     const second = await harness({ pool, sessions: [header('late', late, 100)] })
     expect(second.list).not.toHaveBeenCalled()
     expect(second.registry.list()).toEqual([])
-    expect(storedState(pool)).toEqual({ initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    expect(storedState(pool)).toEqual({
+      initialized: true,
+      workspaceIds: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      pendingSessionDeletes: [],
+    })
   })
 
   it('reuses partial records after a bootstrap record write fails', async () => {
@@ -527,7 +548,13 @@ describe('WorkspaceRegistry create and lookup', () => {
     await expect(result.registry.delete(workspace.id)).resolves.toBe(false)
     expect(result.registry.get(workspace.id)).toBeUndefined()
     expect(result.registry.list()).toEqual([])
-    expect(storedState(result.pool)).toEqual({ initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    expect(storedState(result.pool)).toEqual({
+      initialized: true,
+      workspaceIds: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      pendingSessionDeletes: [],
+    })
     expect(result.pool.media.get('workspace')!.tables.get('workspaces')!.has(workspace.id)).toBe(false)
     await expect(realpath(dir)).resolves.toBe(dir)
     expect(result.list).toHaveBeenCalledTimes(1)
@@ -572,6 +599,7 @@ describe('WorkspaceRegistry create and lookup', () => {
       workspaceIds: [],
       archivedSessionIds: [],
       pinnedSessionIds: [],
+      pendingSessionDeletes: [],
       pendingMutation: { operation: 'delete', workspaceId: workspace.id },
     })
     const reregistered = await first.registry.create(dir)
@@ -581,6 +609,7 @@ describe('WorkspaceRegistry create and lookup', () => {
       workspaceIds: [reregistered.id],
       archivedSessionIds: [],
       pinnedSessionIds: [],
+      pendingSessionDeletes: [],
     })
     await first.fiber.dispose()
 
@@ -1004,7 +1033,13 @@ describe('header-validated membership projection', () => {
     const createRecovery = await harness({ pool: interruptedCreate })
     expect(createRecovery.registry.list()).toEqual([])
     expect(interruptedCreate.media.get('workspace')!.tables.get('workspaces')!.has(createId)).toBe(false)
-    expect(storedState(interruptedCreate)).toEqual({ initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    expect(storedState(interruptedCreate)).toEqual({
+      initialized: true,
+      workspaceIds: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      pendingSessionDeletes: [],
+    })
 
     const interruptedDelete = storedPool(
       [[deleteId, record(deleteDir, [])]],
@@ -1017,7 +1052,13 @@ describe('header-validated membership projection', () => {
     const deleteRecovery = await harness({ pool: interruptedDelete })
     expect(deleteRecovery.registry.list()).toEqual([])
     expect(interruptedDelete.media.get('workspace')!.tables.get('workspaces')!.has(deleteId)).toBe(false)
-    expect(storedState(interruptedDelete)).toEqual({ initialized: true, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] })
+    expect(storedState(interruptedDelete)).toEqual({
+      initialized: true,
+      workspaceIds: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      pendingSessionDeletes: [],
+    })
 
     const corruptPending = storedPool(
       [[deleteId, record(deleteDir, [])]],
@@ -1266,7 +1307,10 @@ describe('registry session delete', () => {
     // id, but the durable archive set still lists it.
     const second = await harness({ pool, sessions: [] })
     expect(second.registry.archivedSessionIds).toEqual(['s1'])
-    await expect(second.registry.deleteSession(SessionId('s1'))).resolves.toBeUndefined()
+    await expect(second.registry.deleteSession(SessionId('s1'))).resolves.toEqual({
+      deleted: true,
+      deletedIds: [SessionId('s1')],
+    })
     expect(second.deleteLog).not.toHaveBeenCalled()
     expect(second.registry.archivedSessionIds).toEqual([])
     expect(storedState(pool).archivedSessionIds).toEqual([])
@@ -1652,5 +1696,323 @@ describe('archive follow-up lifecycle', () => {
       expect(storedState(result.pool).archivedSessionIds).toEqual(['cleanup-error'])
       expect(warning).toHaveBeenCalled()
     } finally { await result.ctx.fiber.dispose() }
+  })
+})
+
+describe('4-state delete tombstone machine, fail-closed recovery, archiving guard, and subagent cascade', () => {
+  it('rolls back tombstone on pre-drain live check failure, and refuses rollback after entering delete-drain', async () => {
+    const dir = await makeDir('tombstone-boundary')
+    const id = SessionId('live-boundary')
+    const result = await harness({ sessions: [header(id, dir, 100)], liveSessions: [header(id, dir, 100)] })
+    try {
+      const drainCalled = vi.fn()
+      result.ctx.on('workspace/session-delete-drain', drainCalled)
+
+      // Zero-side-effect pre-check fails before first delete-drain -> rolls back to undefined.
+      await expect(result.registry.deleteSession(id)).rejects.toThrow(/cannot delete session.*it is live/)
+      expect(drainCalled).not.toHaveBeenCalled()
+      expect(result.registry.getSessionDeleteState(id)).toBeUndefined()
+
+      // Once delete-drain runs, disposeAgent returning false crosses the irreversible boundary -> 'delete-failed'.
+      await expect(result.registry.deleteSession(id, {
+        hasLiveAgent: () => true,
+        disposeAgent: async () => false,
+      })).rejects.toThrow(/cannot delete session.*it is live/)
+      expect(drainCalled).toHaveBeenCalledTimes(1)
+      expect(result.registry.getSessionDeleteState(id)).toBe('delete-failed')
+      expect(storedState(result.pool).pendingSessionDeletes).toEqual([])
+
+      // archive / unarchive / pin are all rejected while under a tombstone.
+      await expect(result.registry.archiveSession(id)).rejects.toThrow(/delete state/)
+      await expect(result.registry.unarchiveSession(id)).rejects.toThrow(/delete state/)
+      await expect(result.registry.pinSession(id)).rejects.toThrow(/delete state/)
+
+      // Controlled recovery transitions through 'recovering' and clears on success.
+      const seenStates: (string | undefined)[] = []
+      await result.registry.recoverFailedDelete(id, async (token) => {
+        seenStates.push(result.registry.getSessionDeleteState(id))
+        expect(result.registry.isValidRecoveryToken(id, token)).toBe(true)
+      })
+      expect(seenStates).toEqual(['recovering'])
+      expect(result.registry.getSessionDeleteState(id)).toBeUndefined()
+    } finally { await result.ctx.fiber.dispose() }
+  })
+
+  it('enforces double fail-closed on disk delete error and strict monotonicity for cleanup-pending', async () => {
+    const dir = await makeDir('double-fail-closed')
+    const id = SessionId('drifted-delete')
+    const result = await harness({ sessions: [header(id, dir, 100)] })
+    try {
+      // Simulate revision drift after delete throws (e.g. partial multi-gen delete v4 -> v1).
+      result.stat
+        .mockResolvedValueOnce({
+          header: header(id, dir, 100),
+          revision: SessionPersistenceRevision('rev-v4'),
+          location: { kind: 'jsonl', path: '/mock/v4.jsonl' },
+        })
+        .mockResolvedValueOnce({
+          header: header(id, dir, 100),
+          revision: SessionPersistenceRevision('rev-v1'),
+          location: { kind: 'jsonl', path: '/mock/v1.jsonl' },
+        })
+      result.deleteLog.mockRejectedValueOnce(new Error('partial delete failure'))
+
+      await expect(result.registry.deleteSession(id)).rejects.toThrow(/partial delete failure/)
+      expect(result.registry.getSessionDeleteState(id)).toBe('cleanup-pending')
+      expect(storedState(result.pool).pendingSessionDeletes).toEqual([id])
+
+      // Monotonicity: while cleanup replay keeps failing, recoverFailedDelete is refused and state stays cleanup-pending.
+      result.deleteLog.mockRejectedValueOnce(new Error('replay still failing'))
+      await expect(result.registry.recoverFailedDelete(id, async () => {})).rejects.toThrow(/cannot recover/)
+      expect(result.registry.getSessionDeleteState(id)).toBe('cleanup-pending')
+
+      result.deleteLog.mockRejectedValueOnce(new Error('retry io error'))
+      await expect(result.registry.deleteSession(id)).rejects.toThrow(/retry io error/)
+      expect(result.registry.getSessionDeleteState(id)).toBe('cleanup-pending')
+      expect(storedState(result.pool).pendingSessionDeletes).toEqual([id])
+
+      // Subsequent idempotent retry succeeds and clears pendingSessionDeletes + emits deleted.
+      result.deleteLog.mockResolvedValueOnce(undefined)
+      await expect(result.registry.deleteSession(id)).resolves.toEqual({ deleted: true, deletedIds: [id] })
+      expect(result.registry.getSessionDeleteState(id)).toBeUndefined()
+      expect(storedState(result.pool).pendingSessionDeletes).toEqual([])
+      expect(result.sessionDeletedEvents).toContain(id)
+    } finally { await result.ctx.fiber.dispose() }
+  })
+
+  it('replays pendingSessionDeletes fail-closed on startup without reviving remaining older generation', async () => {
+    const dir = await makeDir('startup-pending-delete')
+    const id = SessionId('crashed-v4-to-v1')
+    const pool = storedPool(
+      [[WorkspaceId('ws-1'), record(dir, [id])]],
+      {
+        initialized: true,
+        workspaceIds: [WorkspaceId('ws-1')],
+        archivedSessionIds: [id],
+        pinnedSessionIds: [],
+        pendingSessionDeletes: [id],
+      },
+    )
+    // Persistence still lists the old generation on disk; startup MUST replay delete, never revive.
+    const booted = await harness({ pool, sessions: [header(id, dir, 100)] })
+    try {
+      expect(booted.deleteLog).toHaveBeenCalledWith(id)
+      expect(booted.registry.getSessionDeleteState(id)).toBeUndefined()
+      expect(storedState(pool).pendingSessionDeletes).toEqual([])
+      expect(booted.registry.archivedSessionIds).toEqual([])
+      expect(booted.registry.list()[0]?.sessionIds).toEqual([])
+      expect(booted.sessionDeletedEvents).toEqual([id])
+    } finally { await booted.ctx.fiber.dispose() }
+  })
+
+  it('exposes transient archiving state during activity waterfall and blocks pinSession', async () => {
+    const dir = await makeDir('archiving-toctou')
+    const id = SessionId('archiving-s')
+    const result = await harness({ sessions: [header(id, dir, 100)] })
+    try {
+      let observedArchiveState: string | undefined
+      result.ctx.on('workspace/session-activity', async ({ sessionId }, next) => {
+        if (sessionId === id) {
+          observedArchiveState = result.registry.getSessionArchiveState(id)
+        }
+        return next()
+      })
+      await result.registry.archiveSession(id)
+      expect(observedArchiveState).toBe('archiving')
+      expect(result.registry.getSessionArchiveState(id)).toBe('archived')
+    } finally { await result.ctx.fiber.dispose() }
+  })
+
+  it('cascades origin=subagent descendants in post-order while preserving ordinary user forks', async () => {
+    const dir = await makeDir('cascade-subagent-vs-fork')
+    const rootId = SessionId('root-p')
+    const childId = SessionId('sub-1')
+    const grandchildId = SessionId('sub-1-1')
+    const forkId = SessionId('fork-1')
+    const forkChildId = SessionId('fork-sub-1')
+    const sessions: SessionHeader[] = [
+      header(rootId, dir, 100),
+      { ...header(childId, dir, 200), origin: 'subagent', parentSession: rootId },
+      { ...header(grandchildId, dir, 300), origin: 'subagent', parentSession: childId },
+      { ...header(forkId, dir, 400), parentSession: rootId, isSeeded: true },
+      { ...header(forkChildId, dir, 500), origin: 'subagent', parentSession: forkId },
+    ]
+    const result = await harness({ sessions })
+    try {
+      const deletedOrder: SessionId[] = []
+      result.deleteLog.mockImplementation(async (deletedId: SessionId) => {
+        deletedOrder.push(deletedId)
+        result.setSessions(sessions.filter(item => !deletedOrder.includes(item.id)))
+      })
+
+      const outcome = await result.registry.deleteSession(rootId)
+      expect(outcome).toEqual({
+        deleted: true,
+        deletedIds: [grandchildId, childId, rootId],
+      })
+      expect(deletedOrder).toEqual([grandchildId, childId, rootId])
+      // Ordinary fork and its subagent must remain completely untouched.
+      expect(result.registry.getSessionDeleteState(forkId)).toBeUndefined()
+      expect(result.registry.getSessionDeleteState(forkChildId)).toBeUndefined()
+    } finally { await result.ctx.fiber.dispose() }
+  })
+
+  it('classifies post-drain cold scan failure and clears all deleting tombstones to delete-failed', async () => {
+    const dir = await makeDir('post-drain-scan-failure')
+    const rootId = SessionId('root-scan-fail')
+    const childId = SessionId('sub-scan-fail')
+    const sessions: SessionHeader[] = [
+      header(rootId, dir, 100),
+      { ...header(childId, dir, 200), origin: 'subagent', parentSession: rootId },
+    ]
+    const result = await harness({ sessions })
+    try {
+      let scanCalls = 0
+      const baseList = result.list.getMockImplementation()
+      result.list.mockImplementation(async () => {
+        scanCalls += 1
+        if (scanCalls === 2) {
+          throw new Error('post-drain list failure')
+        }
+        return baseList ? baseList() : []
+      })
+
+      const outcome = await result.registry.deleteSession(rootId)
+      expect(outcome).toEqual({
+        deleted: false,
+        deletedIds: [],
+        partial: true,
+        failed: {
+          sessionId: rootId,
+          code: 'workspace/delete-failed',
+          message: 'post-drain list failure',
+        },
+        remainingIds: [childId, rootId],
+      })
+      expect(result.registry.getSessionDeleteState(childId)).toBe('delete-failed')
+      expect(result.registry.getSessionDeleteState(rootId)).toBe('delete-failed')
+    } finally { await result.ctx.fiber.dispose() }
+  })
+
+  it('classifies pre-root final cold scan failure as partial result and transitions root tombstone to delete-failed', async () => {
+    const dir = await makeDir('final-scan-failure')
+    const rootId = SessionId('root-final-fail')
+    const childId = SessionId('sub-final-fail')
+    const sessions: SessionHeader[] = [
+      header(rootId, dir, 100),
+      { ...header(childId, dir, 200), origin: 'subagent', parentSession: rootId },
+    ]
+    const result = await harness({ sessions })
+    try {
+      const deletedOrder: SessionId[] = []
+      result.deleteLog.mockImplementation(async (deletedId: SessionId) => {
+        deletedOrder.push(deletedId)
+        result.setSessions(sessions.filter(item => !deletedOrder.includes(item.id)))
+      })
+
+      let scanCalls = 0
+      const baseList = result.list.getMockImplementation()
+      result.list.mockImplementation(async () => {
+        scanCalls += 1
+        if (scanCalls === 3) {
+          throw new Error('final scan list failure')
+        }
+        return baseList ? baseList() : []
+      })
+
+      const outcome = await result.registry.deleteSession(rootId)
+      expect(outcome).toEqual({
+        deleted: false,
+        deletedIds: [childId],
+        partial: true,
+        failed: {
+          sessionId: rootId,
+          code: 'workspace/delete-failed',
+          message: 'final scan list failure',
+        },
+        remainingIds: [rootId],
+      })
+      expect(result.registry.getSessionDeleteState(childId)).toBeUndefined()
+      expect(result.registry.getSessionDeleteState(rootId)).toBe('delete-failed')
+    } finally { await result.ctx.fiber.dispose() }
+  })
+
+  it('recomputes strict leaf-to-root post-order when a grandchild materializes during drain and prevents orphans on leaf failure', async () => {
+    const dir = await makeDir('post-drain-grandchild-order')
+    const rootId = SessionId('root-gen1')
+    const childId = SessionId('child-gen2')
+    const grandchildId = SessionId('grandchild-gen3')
+    const initialSessions: SessionHeader[] = [
+      header(rootId, dir, 100),
+      { ...header(childId, dir, 200), origin: 'subagent', parentSession: rootId },
+    ]
+    const grandchildHeader: SessionHeader = {
+      ...header(grandchildId, dir, 300),
+      origin: 'subagent',
+      parentSession: childId,
+    }
+
+    // (1) Full success: deletion order must strictly be C -> B -> R.
+    const okHarness = await harness({ sessions: initialSessions })
+    try {
+      let currentSessions = [...initialSessions]
+      okHarness.ctx.on('workspace/session-delete-drain', ({ sessionId }) => {
+        if (sessionId === rootId) {
+          currentSessions = [...currentSessions, grandchildHeader]
+          okHarness.setSessions(currentSessions)
+        }
+      })
+      const deletedOrder: SessionId[] = []
+      okHarness.deleteLog.mockImplementation(async (deletedId: SessionId) => {
+        deletedOrder.push(deletedId)
+        currentSessions = currentSessions.filter(item => item.id !== deletedId)
+        okHarness.setSessions(currentSessions)
+      })
+
+      const outcome = await okHarness.registry.deleteSession(rootId)
+      expect(outcome).toEqual({
+        deleted: true,
+        deletedIds: [grandchildId, childId, rootId],
+      })
+      expect(deletedOrder).toEqual([grandchildId, childId, rootId])
+    } finally { await okHarness.ctx.fiber.dispose() }
+
+    // (2) Leaf failure: when C fails to delete, neither B nor R may be deleted.
+    const failHarness = await harness({ sessions: initialSessions })
+    try {
+      let currentSessions = [...initialSessions]
+      failHarness.ctx.on('workspace/session-delete-drain', ({ sessionId }) => {
+        if (sessionId === rootId) {
+          currentSessions = [...currentSessions, grandchildHeader]
+          failHarness.setSessions(currentSessions)
+        }
+      })
+      const deletedOrder: SessionId[] = []
+      failHarness.deleteLog.mockImplementation(async (deletedId: SessionId) => {
+        if (deletedId === grandchildId) {
+          throw new Error('grandchild delete failed')
+        }
+        deletedOrder.push(deletedId)
+        currentSessions = currentSessions.filter(item => item.id !== deletedId)
+        failHarness.setSessions(currentSessions)
+      })
+
+      const outcome = await failHarness.registry.deleteSession(rootId)
+      expect(outcome).toEqual({
+        deleted: false,
+        deletedIds: [],
+        partial: true,
+        failed: {
+          sessionId: grandchildId,
+          code: 'workspace/delete-failed',
+          message: 'grandchild delete failed',
+        },
+        remainingIds: [grandchildId, childId, rootId],
+      })
+      expect(deletedOrder).toEqual([])
+      expect(failHarness.registry.getSessionDeleteState(grandchildId)).toBe('delete-failed')
+      expect(failHarness.registry.getSessionDeleteState(childId)).toBe('delete-failed')
+      expect(failHarness.registry.getSessionDeleteState(rootId)).toBe('delete-failed')
+    } finally { await failHarness.ctx.fiber.dispose() }
   })
 })

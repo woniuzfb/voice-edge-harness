@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { scheduler } from 'node:timers/promises'
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import { SessionAlreadyOwnedError, type SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
   assertNoRetiredHeaderFields, encodeSegment, eventLines, generationLogFilename, generationLogPath,
@@ -1069,9 +1069,11 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     const writer = await ctx.sessionPersistence.open(header.id, 'write')
     await writer.close()
     expect((await readdir(directory)).filter(name => name.startsWith('session')).sort())
-      .toEqual(process.platform === 'win32'
-        ? ['session.jsonl', 'session.v1.jsonl', `session.v${SESSION_FORMAT_VERSION}.jsonl`]
-        : ['session.jsonl', 'session.lock', 'session.v1.jsonl', `session.v${SESSION_FORMAT_VERSION}.jsonl`])
+      .toEqual(['session.jsonl', 'session.v1.jsonl', `session.v${SESSION_FORMAT_VERSION}.jsonl`])
+    if (process.platform !== 'win32') {
+      const locksEntries = await readdir(join(root, '.locks'))
+      expect(locksEntries.some(name => name.endsWith('.lock') && name.length === 69)).toBe(true)
+    }
 
     await writeFile(v0Path, 'corrupt lower v0\n')
     await writeFile(v1Path, 'corrupt lower v1\n')
@@ -2878,8 +2880,8 @@ describe('JsonlSessionPersistence listing concurrency', () => {
     return (await readdir(dir, { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => join(dir, entry.name))
   }
 
-  it('validates listConcurrency as a positive integer that defaults to 3', () => {
-    expect(JsonlSessionPersistence.Config({ root: listingRoot }).listConcurrency).toBe(3)
+  it('validates listConcurrency as a positive integer that defaults to 16', () => {
+    expect(JsonlSessionPersistence.Config({ root: listingRoot }).listConcurrency).toBe(16)
     expect(JsonlSessionPersistence.Config({ root: listingRoot, listConcurrency: 1 }).listConcurrency).toBe(1)
     expect(() => JsonlSessionPersistence.Config({ root: listingRoot, listConcurrency: 0 })).toThrow()
     expect(() => JsonlSessionPersistence.Config({ root: listingRoot, listConcurrency: 1.5 })).toThrow()
@@ -2920,5 +2922,90 @@ describe('JsonlSessionPersistence listing concurrency', () => {
     await expect(listingCtx.sessionPersistence.list()).rejects.toBe(laterSessionFailure)
     listingProbe.failures.set(earlierSession, earlierSessionFailure)
     await expect(listingCtx.sessionPersistence.list()).rejects.toBe(earlierSessionFailure)
+  })
+})
+
+describe('JsonlSessionPersistence memoize: false and delete barriers', () => {
+  let root: string
+  let ctx: Context
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'dsh-jsonl-memoize-'))
+    ctx = new Context()
+    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+  })
+
+  afterEach(async () => {
+    await ctx.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
+  })
+
+  it('memoize: false performs a single decode for current logs without touching coldLogMemo', async () => {
+    const id = SessionId('no-memo-current')
+    await writeLog(ctx.sessionPersistence, meta(id, '/work'), oneTurnLog())
+
+    const coldMemo: unknown = Reflect.get(ctx.sessionPersistence, 'coldLogMemo')
+    expect(coldMemo instanceof Map).toBe(true)
+    const memoMap = coldMemo as Map<SessionId, unknown>
+    expect(memoMap.size).toBe(0)
+
+    const reader = await ctx.sessionPersistence.open(id, 'read', { memoize: false })
+    expect(memoMap.size).toBe(0)
+    const firstRead = await reader.read()
+    expect(firstRead.events).toEqual(oneTurnLog())
+    expect(memoMap.size).toBe(0)
+    // Subsequent read on the same handle still bypasses coldLogMemo.
+    const secondRead = await reader.read()
+    expect(secondRead.events).toEqual(oneTurnLog())
+    expect(memoMap.size).toBe(0)
+    await reader.close()
+  })
+
+  it('delete waits for closing writer and rejects active writer with SessionAlreadyOwnedError', async () => {
+    const id = SessionId('delete-barrier-active')
+    const writer = await ctx.sessionPersistence.open(
+      (await writeLog(ctx.sessionPersistence, meta(id, '/work'), oneTurnLog()), id),
+      'write',
+    )
+    await expect(ctx.sessionPersistence.delete?.(id)).rejects.toThrow(/already owned|owned/i)
+    await writer.close()
+    await ctx.sessionPersistence.delete?.(id)
+    await expect(ctx.sessionPersistence.stat(id)).resolves.toBeUndefined()
+  })
+
+  it('delete re-checks writer ownership after findLog before clearing pending state', async () => {
+    const id = SessionId('delete-race-pending-writer')
+    type PersistenceWithFindLog = typeof ctx.sessionPersistence & {
+      findLog: (sessionId: SessionId) => Promise<unknown>
+    }
+    const persistence = ctx.sessionPersistence as PersistenceWithFindLog
+    let enteredFindLog!: () => void
+    const findLogEntered = new Promise<void>((resolvePromise) => { enteredFindLog = resolvePromise })
+    let releaseFindLog!: () => void
+    const findLogRelease = new Promise<void>((resolvePromise) => { releaseFindLog = resolvePromise })
+
+    const findLogSpy = vi.spyOn(persistence, 'findLog').mockImplementationOnce(async () => {
+      enteredFindLog()
+      await findLogRelease
+      return undefined
+    })
+
+    const deleting = ctx.sessionPersistence.delete?.(id)
+    await findLogEntered
+
+    // Concurrently create a pending writer for the same id while delete is suspended in findLog.
+    const writer = await ctx.sessionPersistence.create(meta(id, '/work'))
+    releaseFindLog()
+
+    await expect(deleting).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+    findLogSpy.mockRestore()
+
+    // Pending state must remain intact while the writer still owns the session.
+    const reader = await ctx.sessionPersistence.open(id, 'read')
+    expect(reader.header.id).toBe(id)
+    await reader.close()
+    await writer.close()
+    await ctx.sessionPersistence.delete?.(id)
+    await expect(ctx.sessionPersistence.stat(id)).resolves.toBeUndefined()
   })
 })

@@ -235,6 +235,38 @@ export interface SessionSearchPage<T> {
   items: readonly T[]
   /** Opaque continuation cursor, absent on the final page. */
   nextCursor?: SessionSearchCursor
+  /** Present while an incremental cold index build is still in progress. */
+  indexing?: SessionSearchIndexingProgress
+}
+
+/** Progress metadata reported while an incremental cold index build is running. */
+export interface SessionSearchIndexingProgress {
+  /** Number of persisted sessions indexed so far in the current cold-build pass. */
+  readonly indexedSessions: number
+  /** Total persisted sessions discovered for the current cold-build pass. */
+  readonly totalSessions: number
+}
+
+/** Query compilation mode for full-text search requests. */
+export type SessionSearchQueryMode = 'phrase' | 'terms'
+
+/** Half-open UTF-16 code-unit highlight span relative to a snippet string. */
+export interface SessionSearchMatchRange {
+  /** Inclusive UTF-16 start offset in the snippet. */
+  readonly start: number
+  /** Exclusive UTF-16 end offset in the snippet. */
+  readonly end: number
+}
+
+/** Extractor function producing searchable semantic text for one custom session event. */
+export type SessionEventExtractor = (event: SessionEvent) => string
+
+/** Versioned custom event extractor descriptor registered on `SessionQueryEngine`. */
+export interface SessionEventExtractorDescriptor {
+  /** Monotonic extractor version string; changing it triggers index rebuilds. */
+  readonly version: string
+  /** Pure text extractor invoked for matching event types. */
+  readonly extract: SessionEventExtractor
 }
 
 /** Event-search results bound to the indexed target-session observation. */
@@ -253,6 +285,8 @@ export interface SessionSearchExecContext {
 export interface SessionSearchRequest {
   /** Full-text query interpreted as data, never executable FTS syntax. */
   query: string
+  /** Query interpretation mode; defaults to `'phrase'` for backward compatibility. */
+  queryMode?: SessionSearchQueryMode
   /** Logical-session predicates applied before event ranking. */
   sessionFilters?: readonly SessionResultFilter[]
   /** Event predicates applied before event ranking. */
@@ -269,6 +303,8 @@ export interface SessionEventSearchRequest {
   sessionId: SessionId
   /** Full-text query interpreted as data, never executable FTS syntax. */
   query: string
+  /** Query interpretation mode; defaults to `'phrase'` for backward compatibility. */
+  queryMode?: SessionSearchQueryMode
   /** Event predicates applied before ranking. */
   filters?: readonly SessionEventMetadataFilter[]
   /** Maximum events in this page. */
@@ -281,10 +317,14 @@ export interface SessionEventSearchRequest {
 export interface SessionEventSearchHit extends SessionEventRecord {
   /** Plain text excerpt selected around the match. */
   snippet: string
+  /** Optional UTF-16 highlight ranges relative to `snippet`. */
+  matchRanges?: readonly SessionSearchMatchRange[]
 }
 
-/** One grouped cross-session hit, ranked by its strongest matching event. */
+/** One grouped cross-session hit, ordered newest-first by latest session activity time and then ranked by its strongest matching event. */
 export interface SessionSearchHit extends SessionRecord {
   /** Strongest matching event for this session. */
   bestMatch: SessionEventSearchHit
+  /** Optional count of matching events within this session. */
+  matchCount?: number
 }

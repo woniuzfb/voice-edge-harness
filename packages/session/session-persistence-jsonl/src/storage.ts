@@ -51,10 +51,10 @@ export interface JsonlHandleStorage {
   /** Resolve the current-generation artifact path, or `undefined` when absent. */
   resolveCurrentLog(id: SessionId, signal?: AbortSignal): Promise<string | undefined>
   /** Read and validate the stored log at `path`, including its established event aliasing state. */
-  readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal): Promise<SessionHandleReadResult>
+  readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal, memoize?: boolean): Promise<SessionHandleReadResult>
   /** Whether the id is still a created-but-unmaterialized session here. */
   hasPendingSession(id: SessionId): boolean
-  /** Acquire the session's cross-process write lock in its artifact directory. */
+  /** Acquire the session's cross-process write lock in the dedicated lock directory. */
   acquireWriteLease(header: SessionHeader): Promise<SessionWriteLease>
   /** Drop the handle's bookkeeping on close. */
   releaseHandle(handle: JsonlSessionHandle, materialized: boolean): void
@@ -72,8 +72,12 @@ export interface StorageHandleState {
   recoveredTail?: SessionEvent[] | undefined
   /** Exact fork-inherited prefix length stored with the log; `0` when unseeded. */
   inheritedEventCount: SessionLogOffset
-  /** The validated stored prefix from a write open, served to reads until the first append. */
+  /** Validated stored prefix retained at open time. */
   primed?: SessionHandleReadResult | undefined
+  /** Origin of `primed`: `'current'` for a one-shot current-generation read, `'prepared'` for historical migration. */
+  primedSource?: 'current' | 'prepared' | undefined
+  /** Whether subsequent reads on this handle may read/populate the backend cold-log memo. Defaults to `true`. */
+  memoize?: boolean | undefined
 }
 
 /**
@@ -93,6 +97,8 @@ export class JsonlSessionHandle implements SessionHandle {
   private drainPaused = false
   private draining: Promise<void> | undefined
 
+  private readonly memoize: boolean
+
   constructor(
     private readonly storage: JsonlHandleStorage,
     readonly id: SessionId,
@@ -101,7 +107,14 @@ export class JsonlSessionHandle implements SessionHandle {
     private readonly state: StorageHandleState,
     /** The cross-process write lock; a create handle acquires it lazily at first materialization. */
     private lease?: SessionWriteLease,
-  ) {}
+  ) {
+    this.memoize = state.memoize ?? true
+  }
+
+  /** Whether {@link close} has been initiated on this handle. */
+  get isClosing(): boolean {
+    return this.closing !== undefined
+  }
 
   /** Exact fork-inherited prefix length stored with this session's log. */
   get inheritedEventCount(): SessionLogOffset {
@@ -131,12 +144,17 @@ export class JsonlSessionHandle implements SessionHandle {
     if (primed !== undefined) {
       if (this.access === 'write') {
         result = this.readPrimed(primed, offset, length)
+      } else if (this.state.primedSource === 'current') {
+        this.state.primed = undefined
+        this.state.primedSource = undefined
+        result = this.readPrimed(primed, offset, length)
       } else {
         const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal)
         if (currentPath === undefined) {
           result = this.readPrimed(primed, offset, length)
         } else {
           this.state.primed = undefined
+          this.state.primedSource = undefined
           result = await this.readCurrent(currentPath, offset, length, options?.signal)
         }
       }
@@ -168,7 +186,7 @@ export class JsonlSessionHandle implements SessionHandle {
     length: number,
     signal?: AbortSignal,
   ): Promise<SessionHandleReadResult> {
-    const source = await this.storage.readStoredLog(path, this.id, signal)
+    const source = await this.storage.readStoredLog(path, this.id, signal, this.memoize)
     if (source.events.length < this.observedLength) {
       throw new Error(`session "${this.id}": stored log shrank below a previously observed prefix (${source.events.length} < ${this.observedLength})`)
     }
@@ -253,6 +271,8 @@ export class JsonlSessionHandle implements SessionHandle {
         /* v8 ignore next -- lock releases reject with Error */
         failures.push(releaseFailure instanceof Error ? releaseFailure : new Error(errorChain(releaseFailure)))
       }
+      this.state.primed = undefined
+      this.state.primedSource = undefined
       this.storage.releaseHandle(this, this.state.materialized)
       if (failures.length > 1) throw new AggregateError(failures, `session "${this.id}": close failed to drain and to release its write lock`)
       if (failures[0] !== undefined) throw failures[0]
@@ -339,6 +359,7 @@ export class JsonlSessionHandle implements SessionHandle {
     this.state.materialized = true
     this.state.cursor += batch.length
     this.state.primed = undefined
+    this.state.primedSource = undefined
     this.observedLength = this.state.cursor
   }
 
@@ -463,6 +484,32 @@ export class JsonlBackendTracker {
    */
   pendingEntries(): IterableIterator<[SessionId, PendingSession]> {
     return this.pending.entries()
+  }
+
+  /**
+   * Look up the active write handle or in-progress claim (`null`) for one session.
+   * @param id - the session to inspect.
+   * @returns the active handle, `null` while a write claim is in progress, or `undefined`.
+   */
+  getWriter(id: SessionId): JsonlSessionHandle | null | undefined {
+    return this.writers.get(id)
+  }
+
+  /**
+   * Whether a write handle or in-progress claim exists for one session.
+   * @param id - the session to test.
+   * @returns true when an active writer or `null` claim placeholder is present.
+   */
+  hasWriter(id: SessionId): boolean {
+    return this.writers.has(id)
+  }
+
+  /**
+   * Drop any unmaterialized pending entry for one session.
+   * @param id - the session to clear.
+   */
+  clearPending(id: SessionId): void {
+    this.pending.delete(id)
   }
 
   /**

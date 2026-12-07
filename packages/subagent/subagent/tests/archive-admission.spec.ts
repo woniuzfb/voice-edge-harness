@@ -278,6 +278,44 @@ describe('Subagent archive admission: lifetime', () => {
     await stop(ctx, parent.id)
     expect(child.cancels).toEqual([[{ kind: 'parent' }, undefined]])
   })
+
+  it('rejects agent/pre-step under archiving and delete tombstone states while permitting ordinary forks', async () => {
+    const ctx = await harness()
+    const parentId = SessionId('gated-parent')
+    const child = await liveAgent(ctx, childOf(ctx, 'gated-child', parentId), 'idle')
+    const fork = await liveAgent(ctx, ctx.sessions.create(SessionId('gated-fork'), { meta: { parentSession: parentId } }), 'idle')
+    let archiveState: 'archiving' | undefined
+    let parentDeleteState: 'deleting' | 'cleanup-pending' | undefined
+    let childDeleteState: 'deleting' | 'cleanup-pending' | undefined
+    ctx.provide('workspaceRegistry', {
+      archivedSessionIds: [],
+      getSessionArchiveState: (id: SessionId) => (id === parentId ? archiveState : undefined),
+      getSessionDeleteState: (id: SessionId) => {
+        if (id === parentId) return parentDeleteState
+        if (id === child.id) return childDeleteState
+        return undefined
+      },
+    } as never)
+
+    expect(await proposed(ctx, child)).toEqual({ kind: 'enter', messages: [] })
+
+    archiveState = 'archiving'
+    expect(await proposed(ctx, child)).toEqual({ kind: 'reject' })
+    expect(await proposed(ctx, fork)).toEqual({ kind: 'enter', messages: [] })
+
+    archiveState = undefined
+    parentDeleteState = 'deleting'
+    expect(await proposed(ctx, child)).toEqual({ kind: 'reject' })
+    expect(await proposed(ctx, fork)).toEqual({ kind: 'enter', messages: [] })
+
+    parentDeleteState = undefined
+    childDeleteState = 'cleanup-pending'
+    expect(await proposed(ctx, child)).toEqual({ kind: 'reject' })
+    expect(await proposed(ctx, fork)).toEqual({ kind: 'enter', messages: [] })
+
+    childDeleteState = undefined
+    expect(await proposed(ctx, child)).toEqual({ kind: 'enter', messages: [] })
+  })
 })
 
 // The runtime knows only its own family; this suite merges a trailing one to observe ordering.

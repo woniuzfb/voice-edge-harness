@@ -42,7 +42,7 @@ kind: "package-reference"
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `path` | 必填 | 专用派生索引 SQLite 路径，或 `:memory:`；POSIX 上缺失的路径会以仅所有者可访问的方式创建 |
+| `path` | 可选 | 专用派生索引 SQLite 路径，或 `:memory:`；按 `ctx.launcherSessionQueryPath ?? config.path ?? ':memory:'` 解析；POSIX 上缺失的路径会以仅所有者可访问的方式创建 |
 | `openAt` | `startup` | `startup` 在激活时打开；`first-search` 把 SQLite 模块推迟到首次搜索；`never` 关闭全文搜索，继承的读取保持可用 |
 | `journalMode` | `wal` | `wal`、`delete`、`truncate` 或 `persist` |
 | `defaultLimit` | `20` | 请求省略 `limit` 时的分页大小 |
@@ -56,19 +56,19 @@ kind: "package-reference"
 
 ### 搜索行为
 
-`searchSessions` 搜索整个语料库，并按每个会话匹配最强的事件分组结果；`searchEvents` 搜索一个逻辑会话。查询是字面短语：首尾空白会被移除、内部空白会被规范化，引号、`OR`、`NEAR` 和 `*` 等 FTS5 语法被视为数据，绝不作为可执行查询语法。元数据过滤器（会话 id、cwd、创建时间、父级、可用性、事件 seq/时间/类型/表层）在排序前缩小结果。默认搜索全部 `current`、`shadowed` 与 `log-only` 事件；传入表层过滤器可缩小范围。
+`searchSessions` 搜索整个语料库，按每个会话匹配最强的事件分组结果（附带 `matchCount`），并按每个会话的最新活动时间（`updated_at`，涵盖会话内全部已观察事件）降序优先于 `created_at`、事件排序（`bm25` 或 `matchCount`）及确定性决胜条件对匹配会话排序；`searchEvents` 搜索一个逻辑会话。请求支持 `queryMode?: 'phrase' | 'terms'`（默认 `'phrase'`）：`'phrase'` 将调用方文本引成限定在 `text` 列的字面 FTS5 短语，使引号、`OR`、`NEAR` 和 `*` 等语法保持惰性数据；`'terms'` 将中英混合查询拆分为带列前缀的 `text`、`cjk_grams`（2-gram 及 CJK 邻接词项）与 `cjk_chars`（CJK 单字）子句，在排序与分页前通过确定性 `dsh_phrase_match` SQLite UDF 精校引号短语，按 `bm25` 排序，并在 JS 侧计算 UTF-16 `matchRanges`。元数据过滤器（会话 id、cwd、创建时间、父级、可用性、事件 seq/时间/类型/表层）在排序前缩小结果；超大规模会话 id 白名单通过连接本地临时表 `temp.allowed_sessions` 的 `INNER JOIN` 零截断下推。
 
-排序是确定性的：实际 FTS5 高亮匹配 span 更多的在前，然后文档更短的在前，事件时间、会话 id 与 seq 打破平局。结果携带按 `snippetChars` 个 Unicode 码点截断的纯文本摘录，没有提供方专用数值分数。分页通过不透明 `SessionSearchCursor` 延续，游标绑定到规范化后的确切请求；相关语料库变化时游标变为陈旧（`SESSION_QUERY_STALE_CURSOR`），会话内游标可在不相关会话变化后延续，跨会话游标则不能。
+默认仅索引用户与助手正文事件（`user/message`、`assistant/message`）；其他事件类型可通过 `registerEventExtractor(eventType, { version, extract })` 注册，注册/变更会更新确定性 SHA-256 `extractor_registry_epoch` 并自动触发重建。分页通过绑定到定长 SHA-256 请求指纹（含 `queryMode`）与语料世代的不透明 `SessionSearchCursor` 延续；相关语料库变化时游标变为陈旧（`SESSION_QUERY_STALE_CURSOR`）。大规模冷库建索引采用单次搜索 1.5 秒时间片、每批 50 会话的增量提交，未完成整轮前返回 `indexing` 进度且不签发 `nextCursor`。
 
-`unicode61` tokenizer 匹配 token 与短语，而非任意子字符串：`AI` 不匹配 token `BRAID`。需要执行字面、空白灵活的字符串子串扫描时，使用带 `text` 子句的 `ctx.sessionQuery.filterEvents()`。
+`unicode61` tokenizer 匹配拉丁词元与短语，而非更大拉丁词元内部的子串（`AI` 不匹配 `BRAID`）；CJK 2-gram 与单字在专用列中独立索引。需要执行字面、空白灵活的字符串子串扫描时，使用带 `text` 子句的 `ctx.sessionQuery.filterEvents()`。
 
 ### 何时推迟或关闭搜索
 
-使用 `openAt: first-search` 时，服务在不导入 `node:sqlite`、不打开索引的情况下激活，把 SQLite 的实验性警告推迟到首次实际搜索；无效数据库让首次搜索失败，而不是服务激活失败。使用 `openAt: never` 时，全文搜索对该部署关闭：`searchSessions` 与 `searchEvents` 在任何请求规范化之前就以 `SESSION_QUERY_SEARCH_DISABLED` 失败，而继承的全部精确读取、过滤与追踪保持可用。请求超过编译谓词预算（跨会话 14 个组合谓词、会话内 13 个）或 SQLite 可移植的 32,766 绑定上限时，会在准备语句前以 `SESSION_QUERY_INVALID_FILTER` 失败。
+使用 `openAt: first-search`（已发布基础 bundle 的默认配置）时，服务在不导入 `node:sqlite`、不打开索引的情况下激活，把 SQLite 的实验性警告推迟到首次实际搜索；无效数据库让首次搜索失败，而不是服务激活失败。使用 `openAt: never` 时，全文搜索对该部署关闭：`searchSessions` 与 `searchEvents` 在任何请求规范化之前就以 `SESSION_QUERY_SEARCH_DISABLED` 失败，而继承的全部精确读取、过滤与追踪保持可用。请求超过编译谓词预算（跨会话 14 个组合谓词、会话内 13 个）或非 id 过滤超过 SQLite 可移植的 32,766 绑定上限时，会在准备语句前以 `SESSION_QUERY_INVALID_FILTER` 失败。
 
 ### 失败与恢复
 
-带类型的 `SessionQueryError` 失败携带稳定代码：搜索配置为关闭时 `SESSION_QUERY_SEARCH_DISABLED`；索引无法打开或对账时 `SESSION_QUERY_INDEX_FAILED`；搜索目标不存在时 `SESSION_QUERY_SESSION_NOT_FOUND`；语料库在分页之间变化时 `SESSION_QUERY_STALE_CURSOR`——请重试完整的搜索调用；游标不属于该请求时 `SESSION_QUERY_INVALID_CURSOR`。取消在同步 SQLite 调用之间被尊重；已在 JavaScript 线程上执行的语句无法被中断。
+带类型的 `SessionQueryError` 失败携带稳定代码：搜索配置为关闭时 `SESSION_QUERY_SEARCH_DISABLED`；索引无法打开或对账时 `SESSION_QUERY_INDEX_FAILED`；搜索目标不存在时 `SESSION_QUERY_SESSION_NOT_FOUND`；语料库在分页之间变化时 `SESSION_QUERY_STALE_CURSOR`——请重试完整的搜索调用；游标不属于该请求时 `SESSION_QUERY_INVALID_CURSOR`。当另一进程已持有目标磁盘路径的内核排他锁时，打开过程记录 warn 日志并安全回退至 `:memory:`，不产生孤儿临时数据库文件。取消在同步 SQLite 调用之间被尊重；已在 JavaScript 线程上执行的语句无法被中断。
 
 -----
 
@@ -85,9 +85,9 @@ kind: "package-reference"
 本后端建立在一个分离与三项承诺之上：
 
 - **派生索引，绝不动源存储。** FTS 行存放在专用可丢弃数据库中；这里的代码从不打开 session-persistence 数据库。
-- **实时优先的观察。** 一个串行化状态机比较持久化快照修订，只通过短生命周期读取句柄读取新增或已更改日志，并在一个事务中对账，因此搜索反映最新的稳定状态。
-- **世代绑定的游标。** 每次语料库变化都会递增世代；游标携带其创建时的世代，宁可陈旧失败也不返回偏移后的页面。
-- **字面短语即数据。** 调用方查询文本被引成一个 FTS5 短语，查询语法保持惰性；保留高亮标记在索引前从文档中剥离。
+- **实时优先的观察。** 一个串行化状态机比较持久化快照修订，只通过短生命周期读取句柄读取新增或已更改日志，遵守工作区删除墓碑与 `workspace/session-purge-derived`，并在事务中对账，因此搜索反映最新的稳定状态。
+- **世代绑定的游标。** 每次语料库或提取器注册表变化都会递增世代；游标携带其创建时的 SHA-256 请求指纹与世代，宁可陈旧失败也不返回偏移后的页面。
+- **安全查询编译。** 调用方查询文本被编译为带列前缀的 FTS5 表达式，查询语法保持惰性；保留高亮标记在索引前从文档中剥离。
 
 设计历史记录在 [SQLite FTS5 会话搜索笔记](../../../.agents/notes/archived/feature/2026-07-10-sqlite-session-query-provider.md)与[统一服务决策](../../../.agents/notes/archived/architecture/2026-07-23-unified-session-query-service.md)中。
 
@@ -95,17 +95,18 @@ kind: "package-reference"
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 服务：配置、openAt 生命周期、串行化对账、查询执行、游标 |
-| [`src/query.ts`](src/query.ts) | 请求规范化、参数化谓词、摘录、谓词与绑定预算 |
-| [`src/schema.ts`](src/schema.ts) | 数据库 schema、application id 归属、原地重置、仅所有者文件创建 |
+| [`src/index.ts`](src/index.ts) | 服务：配置、openAt 生命周期、串行化对账、增量冷建、查询执行、游标 |
+| [`src/lock.ts`](src/lock.ts) | 跨平台内核排他锁（POSIX `flock` + Windows 经 `koffi` 命名信号量） |
+| [`src/query.ts`](src/query.ts) | 请求规范化、CJK/terms 查询编译、`dshPhraseMatch`、参数化谓词、摘录与 UTF-16 高亮范围 |
+| [`src/schema.ts`](src/schema.ts) | 数据库 schema v10、application id 归属、原地重置、仅所有者文件创建 |
 
 ### 索引生命周期
 
-持久化 FTS 行存放在专用派生数据库中并跨重启保留；实时会话使用连接本地 TEMP 表，遮蔽同一会话的持久化基库，并在实时所有者脱离后再次显示基库。两类表都在数字 `seed_length` 中保留精确继承切点；重建的 header 只公开 `isSeeded`，而切点参与实时指纹与持久来源修订。每次搜索执行一次串行化观察：列出持久化快照、把逐会话修订与已索引行比较、只通过读取句柄读取新增或已更改日志（在内存中补齐被中断的末尾轮次，从不写回）、提取语义文档，并在运行查询前于一个事务中提交对账。重复查询与不变的重新打开不读取任何内容；切换存储或观察到新增、已更改、已删除或经外部修复的来源时，会在下次稳定观察时对账。来源或事务失败不提交任何内容，下一次搜索重试。
+持久化 FTS 行存放在专用派生数据库中并跨重启保留；实时会话使用连接本地 TEMP 表，遮蔽同一会话的持久化基库，并在实时所有者脱离后再次显示基库。两类表都在数字 `seed_length` 中保留精确继承切点并持久化 `origin`；重建的 header 公开 `isSeeded` 与 `origin`，而切点参与实时指纹与持久来源修订。每次搜索执行一次串行化观察：列出持久化快照、把逐会话修订与已索引行比较、只通过读取句柄读取新增或已更改日志（在内存中补齐被中断的末尾轮次，从不写回）、提取语义文档，并在运行查询前提交对账。重复查询与不变的重新打开不读取任何内容；切换存储或观察到新增、已更改、已删除或经外部修复的来源时，会在下次稳定观察时对账。来源或事务失败不提交任何内容，下一次搜索重试。
 
 ### Schema 归属
 
-数据库携带 application id 与 schema 版本 8。打开时拒绝其他应用程序拥有的文件或规范数据库，拒绝未知用户表；只有已识别的不兼容派生 schema 才会原地重置——因此不相关或 session-persistence 数据库绝不会被触碰。在 POSIX 文件系统上，缺失的目录与数据库文件以仅所有者可访问的方式创建（进程 umask 前为 `0700` 与 `0600`）。每个派生索引路径在一个进程中只能由一个服务拥有；世代与 TEMP 遮蔽状态由连接持有。
+数据库携带 application id 与 schema 版本 10。打开时拒绝其他应用程序拥有的文件或规范数据库，拒绝未知用户表；只有已识别的不兼容派生 schema 才会原地重置——因此不相关或 session-persistence 数据库绝不会被触碰。在 POSIX 文件系统上，缺失的目录与数据库文件以仅所有者可访问的方式创建（进程 umask 前为 `0700` 与 `0600`）。每个磁盘索引路径受非阻塞内核排他锁保护；若另一进程持有该锁，本实例记录 warn 日志并回退至 `:memory:`。
 
 </details>
 

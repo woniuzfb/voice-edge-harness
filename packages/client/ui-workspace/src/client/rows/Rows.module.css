@@ -76,35 +76,31 @@
 
 .searchResultMeta {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
   min-width: 0;
   margin-left: calc(16px + var(--dsh-sidebar-label-gap));
 }
 
-.searchResultWorkspace,
-.searchResultSnippet {
+.searchResultWorkspace {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
   line-height: 17px;
-}
-
-.searchResultWorkspace {
-  flex: none;
-  max-width: 40%;
   color: var(--dsw-alias-label-tertiary);
 }
 
-/* The 40% share only protects a snippet; a snippetless match keeps the row. */
-.searchResultWorkspace:only-child {
-  max-width: 100%;
-}
-
 .searchResultSnippet {
-  flex: 1;
-  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: normal;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 17px;
   color: var(--dsw-alias-label-secondary);
 }
 
@@ -488,4 +484,39 @@
     animation: none;
     transition: none;
   }
+}
+
+.searchHighlight {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--dsw-alias-link) 14%, transparent);
+  color: var(--dsw-alias-link);
+  font-weight: 500;
+}
+
+.searchBadges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-left: auto;
+}
+
+.searchBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: var(--dsw-radius-xs);
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.searchBadgeMirror {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.searchMatchCount {
+  color: var(--dsw-alias-label-tertiary);
 }

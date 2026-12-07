@@ -353,6 +353,17 @@ describe('WorkspaceController commands', () => {
           },
           revision: 'rev1',
         }]),
+        stat: (id: SessionId) => Promise.resolve(deletedSessions.includes(id) ? undefined : {
+          header: {
+            id,
+            version: 1,
+            formatVersion: 4,
+            createdAt: '2026-01-01T00:00:00.000Z',
+            cwd: stageDir(root, 'del-session'),
+            isSeeded: false,
+          },
+          revision: 'rev1',
+        }),
         delete: (id: SessionId) => { deletedSessions.push(id); return Promise.resolve() },
       }),
     })
@@ -362,7 +373,7 @@ describe('WorkspaceController commands', () => {
     await controller.pinSession({ sessionId })
 
     await expect(controller.deleteSession({ sessionId }))
-      .resolves.toEqual({ deleted: true })
+      .resolves.toEqual({ deleted: true, deletedIds: [sessionId] })
 
     expect(deletedSessions).toContain(sessionId)
     const updated = ctx.workspaceRegistry.get(created.workspace.workspaceId)
@@ -375,6 +386,37 @@ describe('WorkspaceController commands', () => {
     })
     await expect(controller.deleteSession({ sessionId: liveSession.id }))
       .rejects.toMatchObject({ code: 'workspace/session-live' })
+  })
+
+  it('returns structured partial cascade deletion results without dropping rootId', async () => {
+    const rootId = SessionId('cascade-root')
+    const childOk = SessionId('cascade-child-ok')
+    const childFail = SessionId('cascade-child-fail')
+    const { controller, ctx, root } = await harness()
+    const wsPath = stageDir(root, 'cascade-dir')
+    const created = await controller.create({ path: wsPath })
+    const ws = ctx.workspaceRegistry.get(created.workspace.workspaceId)
+    ctx.sessions.create(rootId, { meta: { cwd: wsPath } })
+    await ws?.attachSession(rootId)
+    // Stub deleteSession on workspaceRegistry to return a partial cascade result
+    const deleteSpy = vi.spyOn(ctx.workspaceRegistry, 'deleteSession').mockImplementationOnce(async () => ({
+      deleted: false as const,
+      deletedIds: [childOk],
+      partial: true as const,
+      failed: { sessionId: childFail, code: 'DELETE_IO', message: 'disk busy' },
+      remainingIds: [childFail, rootId],
+    }))
+
+    const result = await controller.deleteSession({ sessionId: rootId })
+    expect(result).toEqual({
+      deleted: false,
+      deletedIds: [childOk],
+      partial: true,
+      failed: { sessionId: childFail, code: 'DELETE_IO', message: 'disk busy' },
+      remainingIds: [childFail, rootId],
+    })
+    expect(ctx.workspaceRegistry.get(created.workspace.workspaceId)?.sessionIds).toContain(rootId)
+    deleteSpy.mockRestore()
   })
 })
 

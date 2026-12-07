@@ -212,6 +212,13 @@ export const zh = {
   'json.truncated': '… 已截断，共 {total} 字符',
   'clock.md': '{m}月{d}日',
   'clock.ymd': '{y}年{m}月{d}日',
+  'chat.searchJump.label': '会话内匹配导航',
+  'chat.searchJump.searching': '正在定位匹配…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': '未找到匹配',
+  'chat.searchJump.previous': '上一处匹配',
+  'chat.searchJump.next': '下一处匹配',
+  'chat.searchJump.close': '关闭匹配导航',
 } satisfies Record<string, string>
 
 /** Chat dictionary key union. */
@@ -426,6 +433,13 @@ export const en = {
   'json.truncated': '… truncated, {total} characters total',
   'clock.md': '{m}/{d}',
   'clock.ymd': '{y}-{m}-{d}',
+  'chat.searchJump.label': 'In-session match navigation',
+  'chat.searchJump.searching': 'Finding matches…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': 'No matches',
+  'chat.searchJump.previous': 'Previous match',
+  'chat.searchJump.next': 'Next match',
+  'chat.searchJump.close': 'Close match navigation',
 } satisfies Record<ChatKey, string>
 
 /** Japanese copy, checked against the English keys. */
@@ -637,6 +651,13 @@ export const ja = {
   'json.truncated': '… 省略表示、全{total}文字',
   'clock.md': '{m}/{d}',
   'clock.ymd': '{y}-{m}-{d}',
+  'chat.searchJump.label': 'セッション内の一致ナビゲーション',
+  'chat.searchJump.searching': '一致を検索中…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': '一致なし',
+  'chat.searchJump.previous': '前の一致',
+  'chat.searchJump.next': '次の一致',
+  'chat.searchJump.close': '一致ナビゲーションを閉じる',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -848,6 +869,13 @@ export const es = {
   'json.truncated': '… truncado, caracteres {total} en total',
   'clock.md': '{m}/{d}',
   'clock.ymd': '{y}-{m}-{d}',
+  'chat.searchJump.label': 'Navegación de coincidencias en la sesión',
+  'chat.searchJump.searching': 'Buscando coincidencias…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': 'Sin coincidencias',
+  'chat.searchJump.previous': 'Coincidencia anterior',
+  'chat.searchJump.next': 'Siguiente coincidencia',
+  'chat.searchJump.close': 'Cerrar navegación de coincidencias',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -1059,6 +1087,13 @@ export const fr = {
   'json.truncated': '… tronqué, nombre total de caractères {total}',
   'clock.md': '{m}/{d}',
   'clock.ymd': '{y}-{m}-{d}',
+  'chat.searchJump.label': 'Navigation des correspondances de la session',
+  'chat.searchJump.searching': 'Recherche des correspondances…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': 'Aucune correspondance',
+  'chat.searchJump.previous': 'Correspondance précédente',
+  'chat.searchJump.next': 'Correspondance suivante',
+  'chat.searchJump.close': 'Fermer la navigation des correspondances',
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -1270,6 +1305,13 @@ export const de = {
   'json.truncated': '… gekürzt, {total} Zeichen insgesamt',
   'clock.md': '{m}/{d}',
   'clock.ymd': '{y}-{m}-{d}',
+  'chat.searchJump.label': 'Treffernavigation in der Sitzung',
+  'chat.searchJump.searching': 'Treffer werden gesucht…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': 'Keine Treffer',
+  'chat.searchJump.previous': 'Vorheriger Treffer',
+  'chat.searchJump.next': 'Nächster Treffer',
+  'chat.searchJump.close': 'Treffernavigation schließen',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -1481,6 +1523,13 @@ export const ru = {
   'json.truncated': '… усечено, всего символов {total}',
   'clock.md': '{m}/{d}',
   'clock.ymd': '{y}-{m}-{d}',
+  'chat.searchJump.label': 'Навигация по совпадениям в сессии',
+  'chat.searchJump.searching': 'Поиск совпадений…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': 'Совпадений нет',
+  'chat.searchJump.previous': 'Предыдущее совпадение',
+  'chat.searchJump.next': 'Следующее совпадение',
+  'chat.searchJump.close': 'Закрыть навигацию по совпадениям',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -1692,4 +1741,11 @@ export const pt = {
   'json.truncated': '… truncado, {total} caracteres no total',
   'clock.md': '{m}/{d}',
   'clock.ymd': '{y}-{m}-{d}',
+  'chat.searchJump.label': 'Navegação de correspondências na sessão',
+  'chat.searchJump.searching': 'Procurando correspondências…',
+  'chat.searchJump.counter': '{current} / {total}',
+  'chat.searchJump.empty': 'Sem correspondências',
+  'chat.searchJump.previous': 'Correspondência anterior',
+  'chat.searchJump.next': 'Próxima correspondência',
+  'chat.searchJump.close': 'Fechar navegação de correspondências',
 } satisfies Record<keyof typeof en, string>

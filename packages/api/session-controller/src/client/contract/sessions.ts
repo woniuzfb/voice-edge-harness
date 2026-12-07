@@ -10,7 +10,14 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { AgentContext } from '../scope.ts'
-import type { SessionSearchResultItem } from '../sessions/manager.ts'
+import type {
+  SessionPreviewRequest,
+  SessionPreviewValue,
+  SessionSearchEventsRequest,
+  SessionSearchEventsValue,
+  SessionSearchRequest,
+  SessionSearchValue,
+} from '../../types.ts'
 import type { SessionBinding, SessionListState } from '../sessions/service.ts'
 import type { SessionFace } from './session.ts'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
@@ -113,14 +120,36 @@ export interface ISessions {
   /**
    * Search the Host's visible message-content index. Results stay
    * request-local; the list snapshot remains the metadata authority.
-   * @param query - non-blank literal phrase.
+   * @param query - non-blank search query.
    * @param signal - cancellation for a superseded search.
+   * @param options - optional queryMode, workspaceId, scope, sourceKind, limit, and cursor.
    * @returns bounded results, or a business/transport error.
    */
   search(
     query: string,
     signal: AbortSignal,
-  ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>>
+    options?: Omit<SessionSearchRequest, 'query'>,
+  ): Promise<RemoteResult<SessionSearchValue>>
+  /**
+   * Search matching body events within one Session without activating an Agent.
+   * @param request - target session, query, optional queryMode, limit, and cursor.
+   * @param signal - cancellation for a superseded event search.
+   * @returns bounded event hits, or a business/transport error.
+   */
+  searchEvents?(
+    request: SessionSearchEventsRequest,
+    signal: AbortSignal,
+  ): Promise<RemoteResult<SessionSearchEventsValue>>
+  /**
+   * Read one read-only preview page of a Session without activating an Agent.
+   * @param request - target session, native history page window, and optional highlight query.
+   * @param signal - cancellation for a superseded preview read.
+   * @returns standard history page plus read-only preview metadata.
+   */
+  preview?(
+    request: SessionPreviewRequest,
+    signal: AbortSignal,
+  ): Promise<RemoteResult<SessionPreviewValue>>
   /**
    * Fork a session from an exact inclusive prefix of the source; on
    * resolution the child is catalogued and can be explicitly retained.

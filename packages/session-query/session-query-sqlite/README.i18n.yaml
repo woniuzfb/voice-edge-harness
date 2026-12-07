@@ -21,32 +21,32 @@
   en: d77054a6e8023089
   zh: d44f9a5cd54dd43a
 /deepseek-ai-dsh-session-query-sqlite/use-this-package/minimal-configuration:
-  en: 1c9d4d7e60b93c65
-  zh: b55bc598768398d3
+  en: e564c6f369119b13
+  zh: cd610ad896905968
 /deepseek-ai-dsh-session-query-sqlite/use-this-package/search-behavior:
-  en: 746bd842a7b9c157
-  zh: 2515443f5d3f6656
+  en: ca57919db561bacd
+  zh: c63eeed90f86b7b2
 /deepseek-ai-dsh-session-query-sqlite/use-this-package/when-to-defer-or-disable-search:
-  en: 8df2c14374a1f3a6
-  zh: e1dd3ff73de187c4
+  en: 8a1ff66aa8597e9a
+  zh: 2cb76b5d73d44503
 /deepseek-ai-dsh-session-query-sqlite/use-this-package/failures-and-recovery:
-  en: 2baafe3969855b2a
-  zh: 2781c97457191214
+  en: 1ca9a7ac26bd640f
+  zh: d0c11126b3ba34c2
 /deepseek-ai-dsh-session-query-sqlite/understand-the-implementation:
   en: 1b4ba96f994a361d
   zh: 50148b7af190aa0c
 /deepseek-ai-dsh-session-query-sqlite/understand-the-implementation/design-philosophy:
-  en: 97d8f71fda5ed9b6
-  zh: fe1d0bd886dc2437
+  en: 7c46c2509653a61b
+  zh: 08ab1305ccf5e115
 /deepseek-ai-dsh-session-query-sqlite/understand-the-implementation/source-map:
-  en: b3815ff8f97ba2c2
-  zh: 2955152a8f33b40a
+  en: ed3120d06e750718
+  zh: 1a41b1d40c6b0b7b
 /deepseek-ai-dsh-session-query-sqlite/understand-the-implementation/index-lifecycle:
-  en: 3a99cf9f8f64ec0e
-  zh: 40585b4764282881
+  en: d1fe9b2d8a751d27
+  zh: d07e3dbf1dfde4ce
 /deepseek-ai-dsh-session-query-sqlite/understand-the-implementation/schema-ownership:
-  en: cb1e6861a47a618c
-  zh: 18863cdd4986f4b7
+  en: 2c8e78c02d6e9f7b
+  zh: 0fd3368063035a85
 /deepseek-ai-dsh-session-query-sqlite/further-exploration:
   en: b563921a29050088
   zh: 9a0b3d365b38bbb8

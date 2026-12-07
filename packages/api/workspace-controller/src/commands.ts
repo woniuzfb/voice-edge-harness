@@ -10,6 +10,7 @@ import {
   WorkspaceLiveSessionError,
   WorkspaceMoveInvalidError,
   WorkspaceOrderInvalidError,
+  WorkspaceSessionDeletingError,
   WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
@@ -181,6 +182,14 @@ export class WorkspaceCommands {
           { cause: error },
         )
       }
+      if (error instanceof WorkspaceSessionDeletingError) {
+        throw new RemoteError(
+          'workspace/session-deleting',
+          error.message,
+          { sessionId: error.sessionId, state: error.deleteState },
+          { cause: error },
+        )
+      }
       throw error
     }
     return { archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds] }
@@ -194,7 +203,19 @@ export class WorkspaceCommands {
    * @returns the complete resulting archive set.
    */
   async unarchiveSession(request: WorkspaceUnarchiveSessionRequest): Promise<WorkspaceArchiveValue> {
-    await this.ctx.workspaceRegistry.unarchiveSession(request.sessionId)
+    try {
+      await this.ctx.workspaceRegistry.unarchiveSession(request.sessionId)
+    } catch (error) {
+      if (error instanceof WorkspaceSessionDeletingError) {
+        throw new RemoteError(
+          'workspace/session-deleting',
+          error.message,
+          { sessionId: error.sessionId, state: error.deleteState },
+          { cause: error },
+        )
+      }
+      throw error
+    }
     return { archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds] }
   }
 
@@ -212,6 +233,14 @@ export class WorkspaceCommands {
       }
       if (error instanceof WorkspaceArchivedSessionPinError) {
         throw new RemoteError('gateway/bad-request', error.message, {}, { cause: error })
+      }
+      if (error instanceof WorkspaceSessionDeletingError) {
+        throw new RemoteError(
+          'workspace/session-deleting',
+          error.message,
+          { sessionId: error.sessionId, state: error.deleteState },
+          { cause: error },
+        )
       }
       throw error
     }
@@ -232,9 +261,10 @@ export class WorkspaceCommands {
 
   /**
    * Permanently delete one Session's durable log and every registry reference.
-   * A live agent is disposed structurally through the agent registry first.
+   * Subagent descendants are cascaded in post-order (leaves before root), and
+   * any live agents are disposed structurally through the agent registry.
    * @param request - Session identity to delete.
-   * @returns deletion receipt.
+   * @returns structured deletion receipt.
    */
   deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue> {
     return this.enqueue(async () => {
@@ -243,30 +273,51 @@ export class WorkspaceCommands {
         get(id: SessionId): unknown
         dispose(id: SessionId): Promise<boolean>
       } | undefined
-      if (agents?.get(sessionId) !== undefined) {
-        const disposed = await agents.dispose(sessionId)
-        if (!disposed) {
-          throw new RemoteError(
-            'workspace/session-live',
-            `cannot delete session '${sessionId}': it is live without a disposable handle; dispose it first`,
-            { sessionId },
-          )
-        }
-      }
       try {
-        await this.ctx.workspaceRegistry.deleteSession(sessionId)
+        const result = await this.ctx.workspaceRegistry.deleteSession(sessionId, {
+          ...(agents === undefined ? {} : {
+            hasLiveAgent: (id: SessionId) => agents.get(id) !== undefined,
+            disposeAgent: (id: SessionId) => agents.dispose(id),
+          }),
+        })
+        if (result.deleted) {
+          return {
+            deleted: true,
+            deletedIds: [...result.deletedIds],
+          }
+        }
+        return {
+          deleted: false,
+          deletedIds: [...result.deletedIds],
+          partial: true,
+          failed: result.failed,
+          remainingIds: [...result.remainingIds],
+        }
       } catch (error) {
         if (error instanceof WorkspaceLiveSessionError) {
           throw new RemoteError(
             'workspace/session-live',
             error.message,
-            { sessionId },
+            { sessionId: error.sessionId },
             { cause: error },
           )
         }
-        throw error
+        if (error instanceof WorkspaceSessionDeletingError) {
+          throw new RemoteError(
+            'workspace/session-deleting',
+            error.message,
+            { sessionId: error.sessionId, state: error.deleteState },
+            { cause: error },
+          )
+        }
+        if (remoteErrorOf(error) !== undefined) throw error
+        throw new RemoteError(
+          'workspace/session-delete-failed',
+          errorMessage(error),
+          { sessionId },
+          { cause: error },
+        )
       }
-      return { deleted: true }
     })
   }
 

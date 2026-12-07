@@ -250,6 +250,8 @@ export class AgentRegistry extends Service {
   private store = new Map<SessionId, AgentEntry>()
   /** Handles minted by {@link create}/{@link resume}, kept for structural {@link dispose}. */
   private readonly handles = new Map<SessionId, AgentHandle>()
+  /** In-flight structural/owner disposals keyed by session id to deduplicate concurrent callers. */
+  private readonly disposing = new Map<SessionId, Promise<void>>()
   private factory: FactorySlot | undefined
   private readonly initiators = new AsyncLocalStorage<Agent | undefined>()
   private readonly initiatorRuns = new AsyncLocalStorage<InitiatorRun>()
@@ -418,7 +420,8 @@ export class AgentRegistry extends Service {
     const { target } = this.requireFactory()
     const receiver = getTraceable(ownerCtx, target)
     // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply intentionally supplies the caller-traced receiver
-    const handle = await Reflect.apply(target.createAgent, receiver, [ownerCtx, options])
+    const rawHandle = await Reflect.apply(target.createAgent, receiver, [ownerCtx, options])
+    const handle = this.wrapHandle(rawHandle)
     this.handles.set(handle.agent.id, handle)
     return handle
   }
@@ -435,7 +438,8 @@ export class AgentRegistry extends Service {
     const { target } = this.requireFactory()
     const receiver = getTraceable(ownerCtx, target)
     // oxlint-disable-next-line typescript/unbound-method -- Reflect.apply intentionally supplies the caller-traced receiver
-    const handle = await Reflect.apply(target.resume, receiver, [ownerCtx, options])
+    const rawHandle = await Reflect.apply(target.resume, receiver, [ownerCtx, options])
+    const handle = this.wrapHandle(rawHandle)
     this.handles.set(handle.agent.id, handle)
     return handle
   }
@@ -456,10 +460,56 @@ export class AgentRegistry extends Service {
    */
   async dispose(id: SessionId): Promise<boolean> {
     const handle = this.handles.get(id)
-    if (handle === undefined) return false
-    this.handles.delete(id)
+    if (handle === undefined) {
+      const inFlight = this.disposing.get(id)
+      if (inFlight !== undefined) {
+        await inFlight
+        return true
+      }
+      return false
+    }
     await handle.dispose()
     return true
+  }
+
+  /** Wrap a factory-minted handle so owner and structural disposes share deduplication and cleanup. */
+  private wrapHandle(rawHandle: AgentHandle): AgentHandle {
+    const id = rawHandle.agent.id
+    const wrapped: AgentHandle = {
+      agent: rawHandle.agent,
+      dispose: () => this.disposeTrackedHandle(id, wrapped, () => rawHandle.dispose()),
+    }
+    return wrapped
+  }
+
+  /** Deduplicate in-flight disposal and clean `handles` only on resolve or detached failure. */
+  private disposeTrackedHandle(
+    id: SessionId,
+    handle: AgentHandle,
+    rawDispose: () => Promise<void>,
+  ): Promise<void> {
+    const isCurrent = this.handles.get(id) === handle
+    if (isCurrent) {
+      const existing = this.disposing.get(id)
+      if (existing !== undefined) return existing
+    }
+    const ref: { task?: Promise<void> } = {}
+    const task = (async () => {
+      try {
+        await rawDispose()
+        if (this.handles.get(id) === handle) this.handles.delete(id)
+      } catch (error: unknown) {
+        if (this.store.get(id)?.agent !== handle.agent && this.handles.get(id) === handle) {
+          this.handles.delete(id)
+        }
+        throw error
+      } finally {
+        if (this.disposing.get(id) === ref.task) this.disposing.delete(id)
+      }
+    })()
+    ref.task = task
+    if (isCurrent) this.disposing.set(id, task)
+    return task
   }
 
   /**

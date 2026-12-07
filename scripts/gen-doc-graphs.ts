@@ -988,6 +988,13 @@ const SERVICE_ROLES: ServiceRole[] = [
     mode: 'service',
     note: 'Publishes the owner share-management operations as one Typert Remote namespace that the owner client face calls; every method delegates to the same operations the same-origin routes used.',
   },
+  {
+    key: 'voiceEdge',
+    pkg: 'voice-edge',
+    title: 'Voice Edge bridge mirror state',
+    mode: 'service',
+    note: 'Read-only host service reporting whether a Session is bound to a live voice-edge mirror conversation, has queued or active tool executions, or has a pending bind.',
+  },
 ]
 
 function generatedHeader(title: string): string[] {

@@ -786,6 +786,38 @@ export class ChatViewport {
   }
 
   /**
+   * Align a visible rendered node (or the first visible groupPart of a split node) by node key.
+   * @param nodeKey - stable Chat node key to align below the scrollport's top edge.
+   * @returns the actual landing, or null when no visible DOM row matches.
+   */
+  scrollToNodeKey(nodeKey: string): ViewportLanding | null {
+    const row = this.anchor(nodeKey, 'node')
+    if (row === null) return null
+    const rawTurn = row.dataset.chatTurn
+    const parsedTurn = rawTurn === undefined ? NaN : Number(rawTurn)
+    return this.align(row, 24, Number.isSafeInteger(parsedTurn) ? parsedTurn : null)
+  }
+
+  /**
+   * Align the first visible rendered node whose anchor sequence is at or after `seq`.
+   * @param seq - minimum sequence number for a mounted visible fallback row.
+   * @returns the fallback landing, or null when no eligible visible row exists.
+   */
+  scrollToSeqAtOrAfter(seq: number): ViewportLanding | null {
+    if (this.elements === null) return null
+    for (const row of this.elements.list.querySelectorAll<HTMLElement>('[data-chat-anchor-key]:not([hidden]):not([hidden] *)')) {
+      const rawSeq = row.dataset.chatAnchorSeq
+      if (rawSeq === undefined) continue
+      const candidate = Number(rawSeq)
+      if (!Number.isFinite(candidate) || candidate < seq) continue
+      const rawTurn = row.dataset.chatTurn
+      const parsedTurn = rawTurn === undefined ? NaN : Number(rawTurn)
+      return this.align(row, 24, Number.isSafeInteger(parsedTurn) ? parsedTurn : null)
+    }
+    return null
+  }
+
+  /**
    * Restore a semantic anchor with a raw-position fallback.
    * @param position - semantic scroll memory; raw top is used only if its row is absent.
    * @returns the actual landing, or null while detached.

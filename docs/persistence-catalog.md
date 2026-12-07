@@ -1321,7 +1321,7 @@ Source: [`packages/core/session/src/types.ts:315`](../packages/core/session/src/
 }
 ```
 
-Source: [`packages/host/voice-edge/src/types.ts:59`](../packages/host/voice-edge/src/types.ts)
+Source: [`packages/host/voice-edge/src/types.ts:62`](../packages/host/voice-edge/src/types.ts)
 
 <a id="voice-edgemodel-event--log-only"></a>
 
@@ -1344,7 +1344,7 @@ Source: [`packages/host/voice-edge/src/types.ts:59`](../packages/host/voice-edge
 }
 ```
 
-Source: [`packages/host/voice-edge/src/types.ts:35`](../packages/host/voice-edge/src/types.ts)
+Source: [`packages/host/voice-edge/src/types.ts:38`](../packages/host/voice-edge/src/types.ts)
 
 <a id="voice-edgesync--log-only"></a>
 
@@ -1369,7 +1369,7 @@ Source: [`packages/host/voice-edge/src/types.ts:35`](../packages/host/voice-edge
 }
 ```
 
-Source: [`packages/host/voice-edge/src/types.ts:21`](../packages/host/voice-edge/src/types.ts)
+Source: [`packages/host/voice-edge/src/types.ts:24`](../packages/host/voice-edge/src/types.ts)
 
 <a id="voice-edgetool-call--log-only"></a>
 
@@ -1384,7 +1384,7 @@ Source: [`packages/host/voice-edge/src/types.ts:21`](../packages/host/voice-edge
 }
 ```
 
-Source: [`packages/host/voice-edge/src/types.ts:44`](../packages/host/voice-edge/src/types.ts)
+Source: [`packages/host/voice-edge/src/types.ts:47`](../packages/host/voice-edge/src/types.ts)
 
 <a id="voice-edgetool-result--log-only"></a>
 
@@ -1402,7 +1402,7 @@ Source: [`packages/host/voice-edge/src/types.ts:44`](../packages/host/voice-edge
 }
 ```
 
-Source: [`packages/host/voice-edge/src/types.ts:50`](../packages/host/voice-edge/src/types.ts)
+Source: [`packages/host/voice-edge/src/types.ts:53`](../packages/host/voice-edge/src/types.ts)
 
 ### `web/*`
 
@@ -5621,7 +5621,7 @@ Array of [`UserMessage`](#persistence-type-sha256-74e0e5885d2ddf04530ddf341b25cd
 
 SHA-256: `f0661da16edc73935c8ce872750e628e0616d6e7f957219c1b4893c7fedb9a15`
 
-Sources: [`packages/host/voice-edge/src/types.ts:67`](../packages/host/voice-edge/src/types.ts)
+Sources: [`packages/host/voice-edge/src/types.ts:70`](../packages/host/voice-edge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5647,7 +5647,7 @@ Array of [`VoiceEdgeMessageProjection`](#persistence-type-sha256-f0661da16edc739
 
 SHA-256: `7b908cc4e87829051de7d4c6aab8205d7688951cbbdcb1e6726b99a8e065fdc7`
 
-Sources: [`packages/host/voice-edge/src/types.ts:76`](../packages/host/voice-edge/src/types.ts)
+Sources: [`packages/host/voice-edge/src/types.ts:79`](../packages/host/voice-edge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -5853,7 +5853,7 @@ Array of `number`.
 
 SHA-256: `4cd48f3e5108bd6ebedf7301c3638839b8b2b9db8dbd493974177fbdeb91a01b`
 
-Sources: [`packages/api/session-controller/src/types.ts:391`](../packages/api/session-controller/src/types.ts) · [`packages/attachment/attachment/src/brand.ts:6`](../packages/attachment/attachment/src/brand.ts) · [`packages/compaction/compaction/src/brand.ts:4`](../packages/compaction/compaction/src/brand.ts) · [`packages/core/session/src/types.ts:21`](../packages/core/session/src/types.ts) · [`packages/experimental/webhook/src/brand.ts:12`](../packages/experimental/webhook/src/brand.ts) · [`packages/experimental/webhook/src/brand.ts:6`](../packages/experimental/webhook/src/brand.ts) · [`packages/experimental/webhook/src/brand.ts:9`](../packages/experimental/webhook/src/brand.ts) · [`packages/feedback/message-feedback/src/types.ts:14`](../packages/feedback/message-feedback/src/types.ts) · [`packages/goal/goal/src/types.ts:17`](../packages/goal/goal/src/types.ts) · [`packages/interaction/commands/src/brand.ts:31`](../packages/interaction/commands/src/brand.ts) · [`packages/interaction/user-approval/src/types.ts:17`](../packages/interaction/user-approval/src/types.ts) · [`packages/jobs/jobs/src/brand.ts:19`](../packages/jobs/jobs/src/brand.ts) · [`packages/llm/llm-retry/src/brand.ts:4`](../packages/llm/llm-retry/src/brand.ts) · [`packages/llm/llm/src/brand.ts:16`](../packages/llm/llm/src/brand.ts) · [`packages/llm/llm/src/brand.ts:31`](../packages/llm/llm/src/brand.ts) · [`packages/llm/llm/src/brand.ts:43`](../packages/llm/llm/src/brand.ts) · [`packages/llm/llm/src/brand.ts:67`](../packages/llm/llm/src/brand.ts) · [`packages/schedule/schedule/src/types.ts:14`](../packages/schedule/schedule/src/types.ts) · [`packages/session/session-title/src/index.ts:42`](../packages/session/session-title/src/index.ts) · [`packages/session/session-title/src/types.ts:17`](../packages/session/session-title/src/types.ts) · [`packages/team/agent-team/src/types.ts:20`](../packages/team/agent-team/src/types.ts) · [`packages/team/agent-team/src/types.ts:32`](../packages/team/agent-team/src/types.ts) · [`packages/team/agent-team/src/types.ts:8`](../packages/team/agent-team/src/types.ts) · [`packages/workflow/workflow/src/types.ts:13`](../packages/workflow/workflow/src/types.ts)
+Sources: [`packages/api/session-controller/src/types.ts:521`](../packages/api/session-controller/src/types.ts) · [`packages/attachment/attachment/src/brand.ts:6`](../packages/attachment/attachment/src/brand.ts) · [`packages/compaction/compaction/src/brand.ts:4`](../packages/compaction/compaction/src/brand.ts) · [`packages/core/session/src/types.ts:21`](../packages/core/session/src/types.ts) · [`packages/experimental/webhook/src/brand.ts:12`](../packages/experimental/webhook/src/brand.ts) · [`packages/experimental/webhook/src/brand.ts:6`](../packages/experimental/webhook/src/brand.ts) · [`packages/experimental/webhook/src/brand.ts:9`](../packages/experimental/webhook/src/brand.ts) · [`packages/feedback/message-feedback/src/types.ts:14`](../packages/feedback/message-feedback/src/types.ts) · [`packages/goal/goal/src/types.ts:17`](../packages/goal/goal/src/types.ts) · [`packages/interaction/commands/src/brand.ts:31`](../packages/interaction/commands/src/brand.ts) · [`packages/interaction/user-approval/src/types.ts:17`](../packages/interaction/user-approval/src/types.ts) · [`packages/jobs/jobs/src/brand.ts:19`](../packages/jobs/jobs/src/brand.ts) · [`packages/llm/llm-retry/src/brand.ts:4`](../packages/llm/llm-retry/src/brand.ts) · [`packages/llm/llm/src/brand.ts:16`](../packages/llm/llm/src/brand.ts) · [`packages/llm/llm/src/brand.ts:31`](../packages/llm/llm/src/brand.ts) · [`packages/llm/llm/src/brand.ts:43`](../packages/llm/llm/src/brand.ts) · [`packages/llm/llm/src/brand.ts:67`](../packages/llm/llm/src/brand.ts) · [`packages/schedule/schedule/src/types.ts:14`](../packages/schedule/schedule/src/types.ts) · [`packages/session/session-title/src/index.ts:42`](../packages/session/session-title/src/index.ts) · [`packages/session/session-title/src/types.ts:17`](../packages/session/session-title/src/types.ts) · [`packages/team/agent-team/src/types.ts:20`](../packages/team/agent-team/src/types.ts) · [`packages/team/agent-team/src/types.ts:32`](../packages/team/agent-team/src/types.ts) · [`packages/team/agent-team/src/types.ts:8`](../packages/team/agent-team/src/types.ts) · [`packages/workflow/workflow/src/types.ts:13`](../packages/workflow/workflow/src/types.ts)
 
 `string`
 
@@ -6115,7 +6115,7 @@ Sources: [`packages/interaction/commands/src/types.ts:105`](../packages/interact
 
 SHA-256: `02e82fd8fa617961eb02eeaea55486ff9178b3583f8cb9a50c27e42d9669b5bd`
 
-Sources: [`packages/host/voice-edge/src/types.ts:44`](../packages/host/voice-edge/src/types.ts)
+Sources: [`packages/host/voice-edge/src/types.ts:47`](../packages/host/voice-edge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -6145,7 +6145,7 @@ Sources: [`packages/core/session/src/types.ts:369`](../packages/core/session/src
 
 SHA-256: `4e9360fbc2e2b8ae9bfd70f5de8408c5ccfdd39eef614daa9e61a4dc20b41f0a`
 
-Sources: [`packages/host/voice-edge/src/types.ts:21`](../packages/host/voice-edge/src/types.ts)
+Sources: [`packages/host/voice-edge/src/types.ts:24`](../packages/host/voice-edge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -6162,7 +6162,7 @@ Sources: [`packages/host/voice-edge/src/types.ts:21`](../packages/host/voice-edg
 
 SHA-256: `3ca7f4d98cadca68670c904563de0e74a0cffbc8e29047cd9f57d5514be558b9`
 
-Sources: [`packages/host/voice-edge/src/types.ts:50`](../packages/host/voice-edge/src/types.ts)
+Sources: [`packages/host/voice-edge/src/types.ts:53`](../packages/host/voice-edge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -6667,7 +6667,7 @@ Sources: [`packages/llm/llm/src/types.ts:168`](../packages/llm/llm/src/types.ts)
 
 SHA-256: `b64bf2c8bc2ed663cb03d1561da604dae019831dec0d3f56076cc40d27b2d3f7`
 
-Sources: [`packages/host/voice-edge/src/types.ts:35`](../packages/host/voice-edge/src/types.ts)
+Sources: [`packages/host/voice-edge/src/types.ts:38`](../packages/host/voice-edge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -7563,7 +7563,7 @@ SHA-256: `db06ef35b27a38425046b2228fa6bce9582abe140d781d363137eb2f4d233a1c`
 
 SHA-256: `8f1062573ea9184129dfdec43df1e8136eb5808746fd809bf6b539f3fd11362e`
 
-Sources: [`packages/api/session-controller/src/types.ts:402`](../packages/api/session-controller/src/types.ts)
+Sources: [`packages/api/session-controller/src/types.ts:532`](../packages/api/session-controller/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8082,7 +8082,7 @@ Sources: [`packages/core/tools/src/index.ts:28`](../packages/core/tools/src/inde
 
 SHA-256: `a4afec59b75aad5d13ef82d6931f35cc2d98918503916cf069355b77c5e42302`
 
-Sources: [`packages/api/session-controller/src/types.ts:400`](../packages/api/session-controller/src/types.ts)
+Sources: [`packages/api/session-controller/src/types.ts:530`](../packages/api/session-controller/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|
@@ -8356,7 +8356,7 @@ Sources: [`packages/web/web-search-deepseek/src/provider.ts:64`](../packages/web
 
 SHA-256: `b81df74ce468345736a9320ef24205f6aaca5031de84822a056dbe0667d72509`
 
-Sources: [`packages/host/voice-edge/src/types.ts:59`](../packages/host/voice-edge/src/types.ts)
+Sources: [`packages/host/voice-edge/src/types.ts:62`](../packages/host/voice-edge/src/types.ts)
 
 | Property | Presence | Type |
 |---|---|---|

@@ -47,15 +47,44 @@ import type {
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type { EmptyWorkspaceOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
-import type { SessionSearchResultItem } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  SessionPreviewRequest, SessionPreviewValue, SessionSearchEventsRequest, SessionSearchEventsValue,
+  SessionSearchRequest, SessionSearchValue,
+} from '@deepseek-ai/dsh-api-session-controller/types'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
-import type { SessionActivity, WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type {
+  SessionActivity, WorkspaceId, WorkspaceView,
+} from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { WorkspaceDeleteSessionValue } from '@deepseek-ai/dsh-api-workspace-controller/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ShortcutCatalogEntry } from '@deepseek-ai/dsh-client-shortcuts/client'
 import type { WorkspaceShortcutState } from '../shortcuts.ts'
 import type { StartSessionOptions } from '../navigation.ts'
 import type {} from './toast.ts'
 import type { createWorkspaceViewStore } from '../stores.ts'
+
+/** Optional navigation focus handed off when opening a Session. */
+export interface SessionOpenOptions {
+  readonly focusSeq?: number
+  readonly highlightQuery?: string
+}
+
+/** Single-slot focus handoff consumed once by the target Session's chat view. */
+export interface PendingSessionFocus {
+  readonly sessionId: SessionId
+  readonly focusSeq: number
+  readonly highlightQuery?: string
+}
+
+/** Target opened in the unified read-only Session preview overlay. */
+export interface SessionPreviewTarget {
+  readonly sessionId: SessionId
+  readonly focusSeq?: number
+  readonly highlightQuery?: string
+}
+
+/** Optional filter and pagination arguments forwarded to `session/search`. */
+export type SessionSearchOptions = Omit<SessionSearchRequest, 'query'>
 
 declare module '@deepseek-ai/dsh-client-ui-context-menu/client' {
   interface ContextMenuTargetMap {
@@ -300,16 +329,19 @@ export type WorkspaceBrowserInjected = {
    * then the recent Workspace, or clear into the New Session view.
    */
   startSession: (workspaceId?: WorkspaceId, options?: StartSessionOptions) => void
-  /** Open a real Session. */
-  open: (sessionId: SessionId) => void
+  /** Open a real Session, optionally handing off focusSeq and highlightQuery. */
+  open: (sessionId: SessionId, options?: SessionOpenOptions) => void
+  /** Open the unified read-only preview overlay without touching mainReference. */
+  openPreview?: (target: SessionPreviewTarget) => void
   /**
    * Search current visible conversation messages. The Host fixes the result
-   * bound; `hasMore` means the query needs narrowing.
+   * bound; `hasMore` means the query needs narrowing or pagination.
    */
   searchSessions: (
     query: string,
     signal: AbortSignal,
-  ) => Promise<{ items: readonly SessionSearchResultItem[]; hasMore: boolean }>
+    options?: SessionSearchOptions,
+  ) => Promise<SessionSearchValue>
   /** Maximum number of merged rows rendered for one search. */
   searchResultLimit: number
   /** Open the Session rename dialog (a row title double-click); the rename action entry raises the same request. */
@@ -502,8 +534,8 @@ export interface SessionDeleteDialogInjected {
   }
   /** Consume or cancel the pending request. */
   settleSessionDelete: () => void
-  /** Delete a Session durably; resolves on host acceptance. */
-  deleteSession: (sessionId: SessionId) => Promise<void>
+  /** Delete a Session durably; resolves with structured cascade outcome when reported. */
+  deleteSession: (sessionId: SessionId) => Promise<WorkspaceDeleteSessionValue | void>
 }
 
 /** Props of the delete dialog entry in `shell.overlay`. */
@@ -512,6 +544,41 @@ export type SessionDeleteDialogProps =
   & PropsLocale<'workspace'>
   & Omit<SessionDeleteDialogInjected, 'hooks'>
   & PropsHooks<SessionDeleteDialogInjected['hooks']>
+
+/** Unified read-only preview overlay share in `shell.overlay`. */
+export interface SessionPreviewOverlayInjected {
+  hooks: {
+    /** Current preview target, or null when closed. */
+    previewTarget: HostObservable<SessionPreviewTarget | null>
+    /** Current registry-global archived Session ids for reactive three-state controls. */
+    archived: HostObservable<ReadonlySet<SessionId>>
+  }
+  /** Close the read-only preview overlay without touching mainReference. */
+  closePreview: () => void
+  /** Fetch one read-only preview page using native history pagination. */
+  previewSession: (
+    request: SessionPreviewRequest,
+    signal: AbortSignal,
+  ) => Promise<SessionPreviewValue>
+  /** Search matching body events within one Session for hit navigation. */
+  searchSessionEvents?: (
+    request: SessionSearchEventsRequest,
+    signal: AbortSignal,
+  ) => Promise<SessionSearchEventsValue>
+  /** Unarchive a Session before opening it from preview. */
+  unarchiveSession: (sessionId: SessionId) => Promise<void>
+  /** Re-read live archived status after unarchive to guard against concurrent archive races. */
+  isSessionArchived: (sessionId: SessionId) => boolean
+  /** Hand off to the main conversation view with optional focusSeq and highlightQuery. */
+  openSession: (sessionId: SessionId, options?: SessionOpenOptions) => void
+}
+
+/** Props of the unified read-only Session preview overlay in `shell.overlay`. */
+export type SessionPreviewOverlayProps =
+  PropsRuntime<'shell.overlay'>
+  & PropsLocale<'workspace'>
+  & Omit<SessionPreviewOverlayInjected, 'hooks'>
+  & PropsHooks<SessionPreviewOverlayInjected['hooks']>
 
 /** Existing overlay share: the current notice and its dismissal. */
 export interface RowToastInjected {

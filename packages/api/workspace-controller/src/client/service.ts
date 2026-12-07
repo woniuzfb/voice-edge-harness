@@ -4,7 +4,7 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RemoteFailure } from '@deepseek-ai/dsh-typert-protocol'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
-import type { WorkspaceView } from '../types.ts'
+import type { WorkspaceDeleteSessionValue, WorkspaceView } from '../types.ts'
 import type { ClientWorkspaceModel, WorkspaceSnapshot } from './model.ts'
 
 /** Structured create failure for callers that distinguish Host business errors. */
@@ -103,8 +103,9 @@ export interface IWorkspaces {
   /**
    * Permanently delete a Session's durable log and every registry reference.
    * @param sessionId - Session to delete.
+   * @returns structured deletion outcome (including partial cascade failures).
    */
-  deleteSession(sessionId: SessionId): Promise<void>
+  deleteSession(sessionId: SessionId): Promise<WorkspaceDeleteSessionValue | void>
   /**
    * Move a Session within one Workspace account.
    * @param workspaceId - owning Workspace.
@@ -180,9 +181,10 @@ export class WorkspaceController extends Service implements IWorkspaces {
     if (!result.ok) throw commandError('session unpin', result.error)
   }
 
-  async deleteSession(sessionId: SessionId): Promise<void> {
+  async deleteSession(sessionId: SessionId): Promise<WorkspaceDeleteSessionValue> {
     const result = await this.model.deleteSession(sessionId)
     if (!result.ok) throw commandError('session delete', result.error)
+    return result.value
   }
 
   async insertSessionBefore(

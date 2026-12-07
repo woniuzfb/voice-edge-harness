@@ -53,7 +53,7 @@ function isUnknownArray(value: unknown): value is unknown[] {
 }
 
 function runRepositoryOxlint(args: readonly string[], env: NodeJS.ProcessEnv = {}) {
-  return spawnSync(process.execPath, [tsxCli, join(sourceRepositoryRoot, 'scripts/run-oxlint.ts'), ...args], {
+  return spawnSync(process.execPath, [tsxCli, join(repositoryRoot, 'scripts/run-oxlint.ts'), ...args], {
     cwd: repositoryRoot,
     encoding: 'utf8',
     env: { ...process.env, NO_COLOR: '1', ...env },
@@ -505,12 +505,14 @@ export function unrelatedRead(): void {
 
   it('ignores .memory degraded-review snapshots in main and staged configs while failing if .memory/** is removed', async () => {
     const suffix = randomUUID()
-    const snapshotPkgRoot = '.memory/DEGRADED_REVIEW/synthetic-snapshot/files/packages/host/fake-pkg'
+    const snapshotRoot = `.memory/DEGRADED_REVIEW/synthetic-snapshot-${suffix}`
+    const snapshotPkgRoot = `${snapshotRoot}/files/packages/host/fake-pkg`
     const snapshotSrcDir = join(repositoryRoot, snapshotPkgRoot, 'src')
     const snapshotTsPath = `${snapshotPkgRoot}/src/index.ts`
     const snapshotTsxPath = `${snapshotPkgRoot}/src/view.tsx`
     const mutatedMainConfig = `.oxlintrc.mutated-main-${suffix}.json`
     const mutatedStagedConfig = `.oxlintrc.mutated-staged-${suffix}.json`
+    const sentinelPath = join(repositoryRoot, '.memory', `sentinel-${suffix}.md`)
 
     const readParsedConfig = async (filename: string): Promise<Record<string, unknown>> => {
       const fullPath = join(repositoryRoot, filename)
@@ -525,6 +527,8 @@ export function unrelatedRead(): void {
       return config
     }
 
+    await mkdir(join(repositoryRoot, '.memory'), { recursive: true })
+    await writeFile(sentinelPath, 'sentinel\n')
     try {
       await mkdir(snapshotSrcDir, { recursive: true })
       await writeFile(join(repositoryRoot, snapshotPkgRoot, 'tsconfig.json'), JSON.stringify({
@@ -596,10 +600,75 @@ export function unrelatedRead(): void {
       expect(mutatedStagedOutput).toContain('Unused oxlint-disable directive')
     } finally {
       await Promise.all([
-        rm(join(repositoryRoot, '.memory'), { recursive: true, force: true }),
+        rm(join(repositoryRoot, snapshotRoot), { recursive: true, force: true }),
         rm(join(repositoryRoot, mutatedMainConfig), { force: true }),
         rm(join(repositoryRoot, mutatedStagedConfig), { force: true }),
       ])
+      try {
+        expect(existsSync(sentinelPath)).toBe(true)
+      } finally {
+        await rm(sentinelPath, { force: true })
+      }
+    }
+  }, 90_000)
+
+  it('avoids nested .memory/.oxlintrc.json discovery by defaulting to the root config', async () => {
+    const suffix = randomUUID()
+    const snapshotRoot = `.memory/DEGRADED_REVIEW/synthetic-snapshot-${suffix}`
+    const snapshotPkgRoot = `${snapshotRoot}/files/packages/host/fake-pkg`
+    const snapshotSrcDir = join(repositoryRoot, snapshotPkgRoot, 'src')
+    const snapshotTsPath = `${snapshotPkgRoot}/src/index.ts`
+    const snapshotTsxPath = `${snapshotPkgRoot}/src/view.tsx`
+    const sentinelPath = join(repositoryRoot, '.memory', `sentinel-${suffix}.md`)
+
+    await mkdir(join(repositoryRoot, '.memory'), { recursive: true })
+    await writeFile(sentinelPath, 'sentinel\n')
+    try {
+      await mkdir(snapshotSrcDir, { recursive: true })
+      await writeFile(
+        join(repositoryRoot, snapshotRoot, '.oxlintrc.json'),
+        JSON.stringify({ options: { typeAware: true } }, null, 2),
+      )
+      await writeFile(
+        join(repositoryRoot, snapshotTsPath),
+        '// oxlint-disable-next-line no-console\nexport const snapshotValue = 1\n',
+      )
+      await writeFile(
+        join(repositoryRoot, snapshotTsxPath),
+        "// oxlint-disable-next-line no-console\nexport function SnapshotView(): string {\n  return 'snapshot'\n}\n",
+      )
+
+      const rawResult = runOxlint([
+        '--format', 'unix', '--no-error-on-unmatched-pattern',
+        '.memory', snapshotTsPath,
+      ])
+      const rawOutput = normalizedOutput(rawResult)
+      expect(rawResult.error).toBeUndefined()
+      expect(rawResult.status, rawOutput).not.toBe(0)
+      expect(rawOutput).toContain('typeAware')
+
+      const repoMemoryResult = runRepositoryOxlint([
+        '--format', 'unix', '--deny-warnings', '--no-error-on-unmatched-pattern',
+        '.memory', snapshotTsPath, snapshotTsxPath,
+      ])
+      const repoMemoryOutput = normalizedOutput(repoMemoryResult)
+      expect(repoMemoryResult.error).toBeUndefined()
+      expect(repoMemoryResult.status, repoMemoryOutput).toBe(0)
+      expect(repoMemoryOutput).not.toContain('Unused oxlint-disable directive')
+
+      const repoNormalResult = runRepositoryOxlint([
+        '--format', 'unix', '--deny-warnings', 'scripts/run-oxlint.ts',
+      ])
+      const repoNormalOutput = normalizedOutput(repoNormalResult)
+      expect(repoNormalResult.error).toBeUndefined()
+      expect(repoNormalResult.status, repoNormalOutput).toBe(0)
+    } finally {
+      await rm(join(repositoryRoot, snapshotRoot), { recursive: true, force: true })
+      try {
+        expect(existsSync(sentinelPath)).toBe(true)
+      } finally {
+        await rm(sentinelPath, { force: true })
+      }
     }
   }, 90_000)
 })

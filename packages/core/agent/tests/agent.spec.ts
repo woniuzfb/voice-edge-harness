@@ -421,4 +421,78 @@ describe('AgentRegistry factory seam', () => {
     const raw = (traced as unknown as { [symbols.original]?: TracedFactory })[symbols.original]
     expect(states.get(raw!)).toEqual(['create', 'resume'])
   })
+
+  it('deduplicates in-flight dispose and splits handle cleanup by store presence on failure', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+
+    const retryId = SessionId('retryable-fail')
+    const detachedId = SessionId('detached-fail')
+    const bareId = SessionId('bare-registered')
+
+    let retryAttempts = 0
+    const retryGate = Promise.withResolvers<undefined>()
+    let detachRetry: (() => void) | undefined
+    let detachDetached: (() => void) | undefined
+
+    const factory: AgentFactory = {
+      async createAgent(_ownerCtx, options) {
+        const agent = stubAgent(options.sessionId)
+        const detach = ctx.agents.enter(agent)
+        if (options.sessionId === retryId) {
+          detachRetry = detach
+          return {
+            agent,
+            dispose: async () => {
+              retryAttempts += 1
+              if (retryAttempts === 1) {
+                await retryGate.promise
+                // Still live in store -> handle must be retained for retry.
+                throw new Error('transient dispose error')
+              }
+              detachRetry?.()
+            },
+          }
+        }
+        detachDetached = detach
+        return {
+          agent,
+          dispose: async () => {
+            // Detached from store before throwing (like AgentLoop.teardown) -> stale handle must be dropped.
+            detachDetached?.()
+            throw new Error('post-detach close error')
+          },
+        }
+      },
+      async resume(_ownerCtx, options) {
+        return { agent: stubAgent(options.resumeSessionId), dispose: () => Promise.resolve() }
+      },
+    }
+
+    ctx.agents.setFactory(factory)
+    const retryHandle = await ctx.agents.create({ sessionId: retryId })
+    const detachedHandle = await ctx.agents.create({ sessionId: detachedId })
+    await ctx.agents.register(stubAgent(bareId))
+
+    // Bare registration stays unreachable by structural dispose().
+    await expect(ctx.agents.dispose(bareId)).resolves.toBe(false)
+
+    // Concurrent structural + owner dispose deduplicate into one in-flight call.
+    const first = ctx.agents.dispose(retryId)
+    const second = retryHandle.dispose()
+    retryGate.resolve(undefined)
+    await expect(first).rejects.toThrow(/transient dispose error/)
+    await expect(second).rejects.toThrow(/transient dispose error/)
+    expect(retryAttempts).toBe(1)
+
+    // Agent is still in store, so the handle was retained and retry succeeds.
+    await expect(ctx.agents.dispose(retryId)).resolves.toBe(true)
+    expect(retryAttempts).toBe(2)
+    await expect(ctx.agents.dispose(retryId)).resolves.toBe(false)
+
+    // Post-detach failure drops the stale handle so later dispose() does not stay wedged.
+    await expect(detachedHandle.dispose()).rejects.toThrow(/post-detach close error/)
+    await expect(ctx.agents.dispose(detachedId)).resolves.toBe(false)
+  })
 })

@@ -27,15 +27,18 @@ import {
 import type {
   SessionListState, SessionSearchResultItem,
 } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionSearchIndexingProgress } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import type { WorkspaceBrowserProps } from '../contract/slots.ts'
-import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
+import type {
+  ArchivedFilter, GroupNode, SearchResultNode, SessionNode, SessionOrderBy, SessionRowState,
+} from '../tree.ts'
 import {
-  deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, owningGroupKey, owningParentFolder,
-  pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
+  archivedFilterToSearchScope, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, owningGroupKey,
+  owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
 import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
@@ -48,7 +51,9 @@ import css from './WorkspaceBrowser.module.css'
  */
 const EXPAND_SLIDE_MS = 300
 /** Pause between the latest keystroke and a Host content-search request. */
-const SEARCH_DEBOUNCE_MS = 250
+const SEARCH_DEBOUNCE_MS = 150
+/** Controlled backoff before re-querying page 1 while the Host builds the cold index. */
+const SEARCH_INDEXING_RETRY_MS = 1000
 /** `session.search` wire bound, measured in JavaScript UTF-16 code units. */
 const SEARCH_QUERY_MAX_CODE_UNITS = 500
 /** Non-blank Session rows visible per Workspace while no Session raises its watermark. */
@@ -252,7 +257,7 @@ function workspaceGroupHalf(e: { clientY: number; currentTarget: HTMLElement }):
 
 type SessionTreeProps = Pick<
   WorkspaceBrowserProps,
-  'useSessionStatus' | 'startSession' | 'open' | 'renderFactorySlot' | 'useContextMenuTarget' | 'useContextMenu'
+  'useSessionStatus' | 'startSession' | 'renderFactorySlot' | 'useContextMenuTarget' | 'useContextMenu'
   | 'insertWorkspaceBefore' | 't' | 'usePanelInfo'
   | 'useSessionAccess' | 'useWorkspaceAccess'
 > & PropsRenderSlots<
@@ -261,6 +266,8 @@ type SessionTreeProps = Pick<
   | 'sidebar.session.row.leading'
   | 'sidebar.session.row.hover'
 > & {
+  open: (sessionId: SessionId) => void
+  onPreview?: (sessionId: SessionId) => void
   shortcuts: readonly import('@deepseek-ai/dsh-client-shortcuts/client').ShortcutCatalogEntry[]
   /** Always-mounted Session list snapshot. */
   list: SessionListState
@@ -312,7 +319,7 @@ function EmptySessions({ rowState, onLeaveArchivedOnly, t }: Pick<SessionTreePro
 
 /** The scrolling session tree; unmounting drops the sessions subscription and the session watermarks. */
 function SessionTree({
-  list, useSessionStatus, startSession, open, workspaces, ungroupedSessionIds,
+  list, useSessionStatus, startSession, open, onPreview, workspaces, ungroupedSessionIds,
   rowState, onLeaveArchivedOnly,
   workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
   onSessionRenameRequest,
@@ -612,6 +619,7 @@ function SessionTree({
               currentId={current}
               now={now}
               onOpen={open}
+              {...(onPreview === undefined ? {} : { onPreview })}
               onRenameRequest={onSessionRenameRequest}
               renderSlot={renderSlot}
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
@@ -676,7 +684,7 @@ function SessionTree({
 
 /** The flat "In one list" body: every session is one draggable top-level row. */
 function FlatList({
-  list, sessionIds, rowState, onLeaveArchivedOnly, useSessionStatus, useSessionAccess, open, onSessionRenameRequest,
+  list, sessionIds, rowState, onLeaveArchivedOnly, useSessionStatus, useSessionAccess, open, onPreview, onSessionRenameRequest,
   usePanelInfo, setSessionOrder, workspaceReady, animationResetKey,
   revealSessionId, onSessionRevealed, renderSlot, renderFactorySlot, useContextMenuTarget, useContextMenu, home, t,
 }: Pick<
@@ -684,6 +692,7 @@ function FlatList({
   | 'useSessionStatus'
   | 'useSessionAccess'
   | 'open'
+  | 'onPreview'
   | 'onSessionRenameRequest'
   | 'renderSlot'
   | 'renderFactorySlot' | 'useContextMenuTarget' | 'useContextMenu'
@@ -745,6 +754,7 @@ function FlatList({
               currentId={currentId}
               now={now}
               onOpen={open}
+              {...(onPreview === undefined ? {} : { onPreview })}
               onRenameRequest={onSessionRenameRequest}
               renderSlot={renderSlot}
               renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
@@ -784,35 +794,85 @@ function FlatList({
   )
 }
 
+type SearchSourceFilter = 'all' | 'standard' | 'voice-edge'
+
 interface RemoteSearchState {
   query: string
-  status: 'idle' | 'loading' | 'ready' | 'error'
+  filterKey: string
+  status: 'idle' | 'loading' | 'loadingMore' | 'ready' | 'error'
   items: readonly SessionSearchResultItem[]
   hasMore: boolean
+  nextCursor?: string | undefined
+  indexing?: SessionSearchIndexingProgress | undefined
 }
 
-/** Flat search body: local metadata matches plus the current Host result page. */
+/** Detect stale search cursor failures thrown by the session-search bridge. */
+function isSearchCursorStaleError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const record = error as Readonly<Record<string, unknown>>
+  if (record.code === 'session/search-cursor-stale') return true
+  const rpcError = record.rpcError
+  if (rpcError !== null && typeof rpcError === 'object' && (rpcError as Readonly<Record<string, unknown>>).code === 'session/search-cursor-stale') {
+    return true
+  }
+  return error instanceof Error && error.message.includes('session/search-cursor-stale')
+}
+
+/** Merge paginated remote hits in order, keeping the first occurrence of each sessionId. */
+function mergeRemoteItems(
+  existing: readonly SessionSearchResultItem[],
+  incoming: readonly SessionSearchResultItem[],
+): SessionSearchResultItem[] {
+  const seen = new Set(existing.map(item => item.sessionId))
+  const merged = [...existing]
+  for (const item of incoming) {
+    if (seen.has(item.sessionId)) continue
+    seen.add(item.sessionId)
+    merged.push(item)
+  }
+  return merged
+}
+
+/** Flat search body: ephemeral scope filters, local metadata matches, plus the current Host result page. */
 function SearchResults({
   useSessions,
   useSessionStatus,
   open,
+  onPreview,
   onUnarchive,
+  onLoadMore,
   workspaces,
   archivedSessionIds,
   archivedFilter,
+  sourceKind,
+  onSourceKindChange,
+  workspaceId,
+  onWorkspaceIdChange,
+  filterKey,
   query,
   remote,
   resultLimit,
   usePanelInfo,
   useSessionAccess,
   t,
-}: Pick<WorkspaceBrowserProps, 'useSessions' | 'useSessionStatus' | 'open' | 't' | 'usePanelInfo' | 'useSessionAccess'> & {
+}: Pick<WorkspaceBrowserProps, 'useSessions' | 'useSessionStatus' | 't' | 'usePanelInfo' | 'useSessionAccess'> & {
+  open: (id: SearchResultNode['id']) => void
+  onPreview?: (id: SearchResultNode['id'], result: SearchResultNode) => void
   workspaces: readonly WorkspaceView[]
   archivedSessionIds: readonly SessionNode['id'][]
   /** Search matches follow the archived filter selected for the list. */
   archivedFilter: ArchivedFilter
+  /** Ephemeral source-kind filter (`all` | `standard` | `voice-edge`). */
+  sourceKind: SearchSourceFilter
+  onSourceKindChange: (value: SearchSourceFilter) => void
+  /** Ephemeral Workspace filter; empty string means all Workspaces. */
+  workspaceId: WorkspaceId | ''
+  onWorkspaceIdChange: (value: WorkspaceId | '') => void
+  filterKey: string
   /** Unarchive an archived result row in place. */
   onUnarchive: (id: SessionNode['id']) => void
+  /** Fetch the next page of Host content-search results. */
+  onLoadMore: () => void
   query: string
   remote: RemoteSearchState
   resultLimit: number
@@ -820,9 +880,10 @@ function SearchResults({
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const list = useSessions(s => s)
   const statuses = useSessionStatus(s => s)
-  const currentRemote = remote.query === query
+  const currentRemote: RemoteSearchState = remote.query === query && remote.filterKey === filterKey
     ? remote
-    : { query, status: 'loading' as const, items: [], hasMore: false }
+    : { query, filterKey, status: 'loading', items: [], hasMore: false }
+  const effectiveLimit = Math.max(resultLimit, currentRemote.items.length)
   const results = useMemo(
     () => deriveSearchResults(
       list,
@@ -832,17 +893,55 @@ function SearchResults({
       archivedFilter,
       statuses,
       currentRemote,
-      resultLimit,
+      effectiveLimit,
+      {
+        workspaceId: workspaceId === '' ? undefined : workspaceId,
+        sourceKind,
+      },
     ),
-    [list, workspaces, query, archivedSessionIds, archivedFilter, statuses, currentRemote, resultLimit],
+    [list, workspaces, query, archivedSessionIds, archivedFilter, statuses, currentRemote, effectiveLimit, workspaceId, sourceKind],
   )
   const pending = currentRemote.status === 'loading'
+  const loadingMore = currentRemote.status === 'loadingMore'
+  const indexing = currentRemote.indexing
   const currentId = panelActive
     ? undefined
     : Object.values(list.byId).find(session => (session.retainedBy.mainView ?? 0) > 0)?.id
 
   return (
     <div className={clsx(css.treeBody, css.wide)}>
+      <div className={css.searchFilters}>
+        <select
+          className={css.searchFilterSelect}
+          aria-label={t('search.filter.source.aria')}
+          value={sourceKind}
+          onChange={(e) => {
+            const value = e.target.value
+            if (value === 'all' || value === 'standard' || value === 'voice-edge') {
+              onSourceKindChange(value)
+            }
+          }}
+        >
+          <option value="all">{t('search.filter.source.all')}</option>
+          <option value="standard">{t('search.filter.source.standard')}</option>
+          <option value="voice-edge">{t('search.filter.source.voiceEdge')}</option>
+        </select>
+        {workspaces.length > 0 && (
+          <select
+            className={css.searchFilterSelect}
+            aria-label={t('search.filter.workspace.aria')}
+            value={workspaceId}
+            onChange={(e) => { onWorkspaceIdChange(e.target.value as WorkspaceId | '') }}
+          >
+            <option value="">{t('search.filter.workspace.all')}</option>
+            {workspaces.map(workspace => (
+              <option key={workspace.workspaceId} value={workspace.workspaceId}>
+                {workspace.title}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
       <div className={css.list}>
         <div className={css.searchTree} role="tree" aria-label={t('search.results.aria')}>
           {results.items.map(result => (
@@ -851,6 +950,7 @@ function SearchResults({
               result={result}
               currentId={currentId}
               onOpen={open}
+              {...(onPreview === undefined ? {} : { onPreview })}
               onUnarchive={onUnarchive}
               useSessionAccess={useSessionAccess}
               t={t}
@@ -872,10 +972,28 @@ function SearchResults({
             ))}
           </div>
         )}
-        {!pending && results.items.length === 0 && (
+        {indexing !== undefined && (
+          <div className={css.searchStatus} role="status">
+            {t('search.indexing', {
+              indexed: indexing.indexedSessions,
+              total: indexing.totalSessions,
+            })}
+          </div>
+        )}
+        {!pending && indexing === undefined && results.items.length === 0 && (
           <div className={css.empty}>{t('search.noMatches')}</div>
         )}
-        {results.hasMore && (
+        {indexing === undefined && currentRemote.nextCursor !== undefined && (
+          <button
+            type="button"
+            className={css.searchLoadMore}
+            disabled={loadingMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? t('search.loadingMore') : t('search.loadMore')}
+          </button>
+        )}
+        {indexing === undefined && currentRemote.nextCursor === undefined && results.hasMore && (
           <div className={css.searchStatus}>
             {t('search.hasMore', { n: resultLimit })}
           </div>
@@ -904,6 +1022,7 @@ export function WorkspaceBrowser({
   actions,
   startSession,
   open,
+  openPreview,
   requestSessionRename,
   notifyArchivedNotOpenable,
   renameWorkspace, useWorkspaceActionRequest, settleWorkspaceAction,
@@ -956,8 +1075,11 @@ export function WorkspaceBrowser({
   const archivedFilter = useStore(s => s.archivedFilter ?? 'default')
   const groupExpansion = useStore(s => s.groupExpansion)
   const sessionOrderByAccount = useStore(s => s.sessionOrderByAccount)
-  // Archived sessions are not openable: the row stays visible under the
-  // filter but a click explains instead of navigating.
+  // Archived rows open the unified read-only preview overlay when permitted
+  // (handled via `onPreview`); without permission, clicks raise the notice.
+  const previewSidebarSession = openPreview === undefined
+    ? undefined
+    : (sessionId: SessionId): void => { openPreview({ sessionId }) }
   const guardedOpen = (sessionId: SessionId): void => {
     if (archivedSessionIds.includes(sessionId)) {
       notifyArchivedNotOpenable()
@@ -1091,13 +1213,21 @@ export function WorkspaceBrowser({
     setSearchExpanded(expanded)
   }
   const [revealSessionId, setRevealSessionId] = useState<SessionId | undefined>(undefined)
+  const [searchSourceKind, setSearchSourceKind] = useState<SearchSourceFilter>('all')
+  const [searchWorkspaceId, setSearchWorkspaceId] = useState<WorkspaceId | ''>('')
+  const [searchReloadNonce, setSearchReloadNonce] = useState(0)
   const normalizedQuery = sanitizeSearchQuery(query).trim()
+  const searchScope = archivedFilterToSearchScope(archivedFilter)
+  const searchFilterKey = `${searchScope}|${searchWorkspaceId}|${searchSourceKind}`
   const [remoteSearch, setRemoteSearch] = useState<RemoteSearchState>({
     query: '',
+    filterKey: '',
     status: 'idle',
     items: [],
     hasMore: false,
   })
+  const lastSearchConditionRef = useRef<string>('')
+  const loadMoreAbortRef = useRef<AbortController | null>(null)
   const searchRoot = useRef<HTMLDivElement | null>(null)
   const searchInput = useRef<HTMLInputElement | null>(null)
   // The list area is this section's own vertical scroller; the sidebar hands wheel
@@ -1112,6 +1242,16 @@ export function WorkspaceBrowser({
   const wsPlusRef = useRef<HTMLButtonElement>(null)
   const workspaceActionRequest = useWorkspaceActionRequest(value => value)
 
+  const previewSearchResult = openPreview === undefined
+    ? undefined
+    : (sessionId: SessionId, result: SearchResultNode): void => {
+      // Unified read-only preview: never clear `query` and never touch `mainReference`.
+      openPreview({
+        sessionId,
+        ...(result.bestMatch?.seq !== undefined ? { focusSeq: result.bestMatch.seq } : {}),
+        ...(normalizedQuery !== '' ? { highlightQuery: normalizedQuery } : {}),
+      })
+    }
   const openSearchResult = (sessionId: SessionId): void => {
     if (archivedSessionIds.includes(sessionId)) {
       notifyArchivedNotOpenable()
@@ -1172,41 +1312,116 @@ export function WorkspaceBrowser({
   }, [normalizedQuery, wide, searchExpanded, searchOnExpand])
 
   useEffect(() => {
+    loadMoreAbortRef.current?.abort()
+    loadMoreAbortRef.current = null
     if (normalizedQuery === '') {
-      setRemoteSearch({ query: '', status: 'idle', items: [], hasMore: false })
+      lastSearchConditionRef.current = ''
+      setRemoteSearch({ query: '', filterKey: searchFilterKey, status: 'idle', items: [], hasMore: false })
       return
     }
+    const conditionKey = `${normalizedQuery}\0${searchFilterKey}`
+    const isSameConditionReload = lastSearchConditionRef.current === conditionKey && searchReloadNonce > 0
+    lastSearchConditionRef.current = conditionKey
     const controller = new AbortController()
-    setRemoteSearch({
-      query: normalizedQuery,
-      status: 'loading',
-      items: [],
-      hasMore: false,
-    })
-    const timer = window.setTimeout(() => {
-      searchSessions(normalizedQuery, controller.signal).then((result) => {
+    let retryTimer: number | undefined
+    let debounceTimer: number | undefined
+    if (!isSameConditionReload) {
+      setRemoteSearch({
+        query: normalizedQuery,
+        filterKey: searchFilterKey,
+        status: 'loading',
+        items: [],
+        hasMore: false,
+      })
+    }
+    const runSearch = (): void => {
+      searchSessions(normalizedQuery, controller.signal, {
+        queryMode: 'terms',
+        scope: searchScope,
+        ...(searchWorkspaceId === '' ? {} : { workspaceId: searchWorkspaceId }),
+        ...(searchSourceKind === 'all' ? {} : { sourceKind: searchSourceKind }),
+      }).then((result) => {
         if (controller.signal.aborted) return
         setRemoteSearch({
           query: normalizedQuery,
+          filterKey: searchFilterKey,
           status: 'ready',
           items: result.items,
           hasMore: result.hasMore,
+          nextCursor: result.indexing === undefined ? result.nextCursor : undefined,
+          indexing: result.indexing,
         })
+        if (result.indexing !== undefined) {
+          retryTimer = window.setTimeout(() => {
+            setSearchReloadNonce(n => n + 1)
+          }, SEARCH_INDEXING_RETRY_MS)
+        }
       }).catch(() => {
         if (controller.signal.aborted) return
-        setRemoteSearch({
+        setRemoteSearch(prev => ({
           query: normalizedQuery,
+          filterKey: searchFilterKey,
           status: 'error',
-          items: [],
+          items: isSameConditionReload ? prev.items : [],
           hasMore: false,
-        })
+        }))
       })
-    }, SEARCH_DEBOUNCE_MS)
+    }
+    if (isSameConditionReload) {
+      runSearch()
+    } else {
+      debounceTimer = window.setTimeout(runSearch, SEARCH_DEBOUNCE_MS)
+    }
     return () => {
-      window.clearTimeout(timer)
+      if (debounceTimer !== undefined) window.clearTimeout(debounceTimer)
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer)
       controller.abort()
     }
-  }, [normalizedQuery, searchSessions])
+  }, [normalizedQuery, searchSessions, searchScope, searchWorkspaceId, searchSourceKind, searchFilterKey, searchReloadNonce])
+
+  const loadMoreSearch = useCallback((): void => {
+    if (
+      normalizedQuery === ''
+      || remoteSearch.query !== normalizedQuery
+      || remoteSearch.filterKey !== searchFilterKey
+      || remoteSearch.status === 'loading'
+      || remoteSearch.status === 'loadingMore'
+      || remoteSearch.indexing !== undefined
+      || remoteSearch.nextCursor === undefined
+    ) {
+      return
+    }
+    loadMoreAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadMoreAbortRef.current = controller
+    const cursor = remoteSearch.nextCursor
+    setRemoteSearch(prev => ({ ...prev, status: 'loadingMore' }))
+    searchSessions(normalizedQuery, controller.signal, {
+      queryMode: 'terms',
+      scope: searchScope,
+      ...(searchWorkspaceId === '' ? {} : { workspaceId: searchWorkspaceId }),
+      ...(searchSourceKind === 'all' ? {} : { sourceKind: searchSourceKind }),
+      cursor,
+    }).then((result) => {
+      if (controller.signal.aborted) return
+      setRemoteSearch(prev => ({
+        query: normalizedQuery,
+        filterKey: searchFilterKey,
+        status: 'ready',
+        items: mergeRemoteItems(prev.items, result.items),
+        hasMore: result.hasMore,
+        nextCursor: result.indexing === undefined ? result.nextCursor : undefined,
+        indexing: result.indexing,
+      }))
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted) return
+      if (isSearchCursorStaleError(error)) {
+        setSearchReloadNonce(n => n + 1)
+        return
+      }
+      setRemoteSearch(prev => ({ ...prev, status: 'ready' }))
+    })
+  }, [normalizedQuery, remoteSearch, searchFilterKey, searchSessions, searchScope, searchWorkspaceId, searchSourceKind])
 
   // The search results' restore button; the row actions own the rest of the
   // Session verbs as slot entries.
@@ -1360,10 +1575,17 @@ export function WorkspaceBrowser({
               useSessions={useSessions}
               useSessionStatus={useSessionStatus}
               open={openSearchResult}
+              {...(previewSearchResult === undefined ? {} : { onPreview: previewSearchResult })}
               onUnarchive={onSessionUnarchive}
+              onLoadMore={loadMoreSearch}
               workspaces={workspaces}
               archivedSessionIds={archivedSessionIds}
               archivedFilter={archivedFilter}
+              sourceKind={searchSourceKind}
+              onSourceKindChange={setSearchSourceKind}
+              workspaceId={searchWorkspaceId}
+              onWorkspaceIdChange={setSearchWorkspaceId}
+              filterKey={searchFilterKey}
               query={normalizedQuery}
               remote={remoteSearch}
               resultLimit={searchResultLimit}
@@ -1383,6 +1605,7 @@ export function WorkspaceBrowser({
                 animationResetKey={`${groupBy}/${orderBy}/${archivedFilter}`}
                 useSessionStatus={useSessionStatus}
                 open={guardedOpen}
+                {...(previewSidebarSession === undefined ? {} : { onPreview: previewSidebarSession })}
                 onSessionRenameRequest={requestSessionRename}
                 renderSlot={renderSlot}
                 renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
@@ -1418,6 +1641,7 @@ export function WorkspaceBrowser({
                 onLeaveArchivedOnly={leaveArchivedOnly}
                 startSession={startSession}
                 open={guardedOpen}
+                {...(previewSidebarSession === undefined ? {} : { onPreview: previewSidebarSession })}
                 insertWorkspaceBefore={insertWorkspaceBefore}
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}

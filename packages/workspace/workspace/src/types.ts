@@ -59,6 +59,64 @@ export interface SessionActivity {
   readonly items?: readonly SessionActivityItem[]
 }
 
+/** Transient or committed archive state for one session. */
+export type SessionArchiveState = 'archiving' | 'archived'
+
+/** Commit-boundary delete tombstone state for one session. */
+export type SessionDeleteState = 'deleting' | 'delete-failed' | 'cleanup-pending' | 'recovering'
+
+/** Request payload for the `workspace/session-delete-drain` parallel event. */
+export interface SessionDeleteDrainRequest {
+  readonly sessionId: SessionId
+  readonly signal: AbortSignal
+}
+
+/** Request payload for the `workspace/session-purge-derived` parallel event. */
+export interface SessionPurgeDerivedRequest {
+  readonly sessionId: SessionId
+}
+
+/** Opaque authorization token minted only by `WorkspaceRegistry.recoverFailedDelete`. */
+export interface SessionDeleteRecoveryToken {
+  readonly sessionId: SessionId
+}
+
+/** Caller options for `WorkspaceRegistry.deleteSession`. */
+export interface DeleteSessionOptions {
+  /** Optional check for whether a live agent is currently tracked for `id`. */
+  readonly hasLiveAgent?: (id: SessionId) => boolean
+  /** Optional structural teardown callback for a live agent; returns `false` if undisposable. */
+  readonly disposeAgent?: (id: SessionId) => Promise<boolean>
+  /** Maximum time in milliseconds to wait for `workspace/session-delete-drain` listeners. */
+  readonly drainTimeoutMs?: number
+  /** Optional external abort signal for delete draining. */
+  readonly signal?: AbortSignal
+}
+
+/** Structured failure metadata returned when a cascade delete partially fails. */
+export interface DeleteSessionFailure {
+  readonly sessionId: SessionId
+  readonly code: string
+  readonly message: string
+}
+
+/** Result of `WorkspaceRegistry.deleteSession`. */
+export type DeleteSessionResult =
+  | {
+    readonly deleted: true
+    readonly deletedIds: readonly SessionId[]
+    readonly partial?: false
+    readonly failed?: undefined
+    readonly remainingIds?: readonly SessionId[]
+  }
+  | {
+    readonly deleted: false
+    readonly deletedIds: readonly SessionId[]
+    readonly partial: true
+    readonly failed: DeleteSessionFailure
+    readonly remainingIds: readonly SessionId[]
+  }
+
 /**
  * One workspace: a stable id over an existing directory, a display title, and
  * an ordered candidate account of sessions. Membership validates header cwd

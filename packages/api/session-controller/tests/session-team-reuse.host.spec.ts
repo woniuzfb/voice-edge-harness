@@ -30,9 +30,16 @@ import SubagentService from '@deepseek-ai/dsh-subagent'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import WorkingDirectoryService from '@deepseek-ai/dsh-working-directory'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
+import { z } from 'zod'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ApiSessionAgentController } from '../src/agent.ts'
 import { createSessionTestRemote, type TestSessionRemote } from './test-remote.ts'
+
+declare module '@deepseek-ai/dsh-session-projection/types' {
+  interface SessionProjectionMap {
+    'test/custom-activity': { readonly blank: boolean; readonly lastPromptAt: number | null }
+  }
+}
 
 const ownedContexts = new Set<Context>()
 const ownedRoots = new Set<string>()
@@ -297,43 +304,88 @@ describe('session.create blank-Session reuse with Agent Teams defaultEnabled', (
       ] satisfies readonly SessionEvent[],
     },
     {
-      label: 'voice-edge/sync',
+      label: 'custom-contributor-activity',
+      registerContributor: true,
       events: [
         {
-          type: 'voice-edge/sync',
+          type: 'custom/activity',
           seq: SessionSeq(0),
           time: 1,
-          data: { requestId: 'req-1', model: 'model-a', messageCount: 1, messages: [] },
-        },
+          data: { requestId: 'req-1' },
+          ignorable: true,
+        } as never,
       ] satisfies readonly SessionEvent[],
     },
-  ])('does not mutate team/mode on historical $label Sessions via resolveAgent or session.create', async ({ label, events }) => {
+  ])('does not mutate team/mode on historical $label Sessions via resolveAgent or session.create', async ({ label, events, registerContributor }) => {
     const stack = await createHarness({ defaultEnabled: true })
-    const id = SessionId(`history-${label.replace('/', '-')}`)
-    await storeSession(stack.ctx, id, stack.cwd, events)
+    const customActivitySchema = z.object({
+      blank: z.boolean(),
+      lastPromptAt: z.number().nullable(),
+    })
+    const projectionHandle = registerContributor === true
+      ? await stack.ctx.sessionProjections.register<'test/custom-activity', { readonly blank: boolean; readonly lastPromptAt: number | null }>({
+        key: 'test/custom-activity',
+        stateSchema: customActivitySchema,
+        init: () => ({ blank: true, lastPromptAt: null }),
+        apply: (state, event) => (event.type as string) === 'custom/activity'
+          ? { blank: false, lastPromptAt: event.time }
+          : state,
+        wire: { viewSchema: customActivitySchema, view: state => state },
+        stateVersion: 1,
+      })
+      : undefined
+    const disposeContributor = registerContributor === true
+      ? stack.ctx.sessionController.registerListActivityContributor({
+        projectionKey: 'test/custom-activity',
+        readActivity: (values) => {
+          const raw = values?.['test/custom-activity']
+          if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined
+          const record = raw as Record<string, unknown>
+          const blank = typeof record['blank'] === 'boolean' ? record['blank'] : undefined
+          const lastPromptAt = typeof record['lastPromptAt'] === 'number'
+            ? record['lastPromptAt']
+            : record['lastPromptAt'] === null
+              ? null
+              : undefined
+          if (blank === undefined && lastPromptAt === undefined) return undefined
+          return {
+            ...(blank === undefined ? {} : { blank }),
+            ...(lastPromptAt === undefined ? {} : { lastPromptAt }),
+          }
+        },
+        isConversationStartEvent: event => (event.type as string) === 'custom/activity',
+      })
+      : undefined
+    try {
+      const id = SessionId(`history-${label.replace('/', '-')}`)
+      await storeSession(stack.ctx, id, stack.cwd, events)
 
-    // Cold session.create must mint a new Session and leave the historical Session untouched.
-    const coldCreate = await stack.remote.create({ sessionId: id, cwd: stack.cwd })
-    expect(coldCreate.ok).toBe(true)
-    if (!coldCreate.ok) return
-    expect(coldCreate.value.sessionId).not.toBe(id)
-    expect(await persistedTeamModeEvents(stack.ctx, id)).toEqual([])
+      // Cold session.create must mint a new Session and leave the historical Session untouched.
+      const coldCreate = await stack.remote.create({ sessionId: id, cwd: stack.cwd })
+      expect(coldCreate.ok).toBe(true)
+      if (!coldCreate.ok) return
+      expect(coldCreate.value.sessionId).not.toBe(id)
+      expect(await persistedTeamModeEvents(stack.ctx, id)).toEqual([])
 
-    // Resolving the historical Session directly must also preserve its absence of team/mode.
-    const agentController = new ApiSessionAgentController(stack.ctx)
-    const resolved = await agentController.resolveAgent(id)
-    expect('agent' in resolved).toBe(true)
-    if (!('agent' in resolved)) return
-    expect(stack.ctx.agentTeams.isEnabled(resolved.agent)).toBe(false)
-    expect(teamModeEvents(resolved.agent.session)).toEqual([])
+      // Resolving the historical Session directly must also preserve its absence of team/mode.
+      const agentController = new ApiSessionAgentController(stack.ctx)
+      const resolved = await agentController.resolveAgent(id)
+      expect('agent' in resolved).toBe(true)
+      if (!('agent' in resolved)) return
+      expect(stack.ctx.agentTeams.isEnabled(resolved.agent)).toBe(false)
+      expect(teamModeEvents(resolved.agent.session)).toEqual([])
 
-    // Live session.create against the now-live historical Session must also mint a new Session.
-    const liveCreate = await stack.remote.create({ sessionId: id, cwd: stack.cwd })
-    expect(liveCreate.ok).toBe(true)
-    if (!liveCreate.ok) return
-    expect(liveCreate.value.sessionId).not.toBe(id)
-    expect(stack.ctx.agentTeams.isEnabled(resolved.agent)).toBe(false)
-    expect(teamModeEvents(resolved.agent.session)).toEqual([])
+      // Live session.create against the now-live historical Session must also mint a new Session.
+      const liveCreate = await stack.remote.create({ sessionId: id, cwd: stack.cwd })
+      expect(liveCreate.ok).toBe(true)
+      if (!liveCreate.ok) return
+      expect(liveCreate.value.sessionId).not.toBe(id)
+      expect(stack.ctx.agentTeams.isEnabled(resolved.agent)).toBe(false)
+      expect(teamModeEvents(resolved.agent.session)).toEqual([])
+    } finally {
+      disposeContributor?.()
+      await projectionHandle?.dispose()
+    }
   })
 
   it('keeps team/mode unchanged when selectModel runs after cold/live reuse or explicit disable', async () => {

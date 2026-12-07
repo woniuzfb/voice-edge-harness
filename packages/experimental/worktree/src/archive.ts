@@ -91,6 +91,31 @@ export class WorktreeReclamation {
       await attempt.done
       this.attempts.delete(sessionId)
     })
+    ctx.on('workspace/session-delete-drain', async ({ sessionId, signal }) => {
+      signal.throwIfAborted()
+      const attempt = this.attempts.get(sessionId)
+      if (attempt === undefined) return
+      attempt.cancelled = true
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        attempt.done.then(
+          () => {
+            signal.removeEventListener('abort', onAbort)
+            resolve()
+          },
+          (error: unknown) => {
+            signal.removeEventListener('abort', onAbort)
+            reject(error instanceof Error ? error : new Error(String(error)))
+          },
+        )
+      })
+      if (this.attempts.get(sessionId) === attempt) {
+        this.attempts.delete(sessionId)
+      }
+    })
     ctx.effect(() => async () => {
       this.lifetime.abort(new Error('worktree reclamation stopped'))
       for (const attempt of this.attempts.values()) attempt.cancelled = true

@@ -25,7 +25,7 @@ import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-ses
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
-import type { Workspace } from '@deepseek-ai/dsh-workspace'
+import type { Workspace, WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
 import {
   ApiSessionAgentController,
   ApiSessionCwdConflict,
@@ -137,8 +137,13 @@ export class SessionCommandController {
         ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
         cwd,
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
-        reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
-          && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
+        reusable: (sessionId) => {
+          const registry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+          if (registry?.getSessionArchiveState?.(sessionId) !== undefined) return false
+          if (registry?.getSessionDeleteState?.(sessionId) !== undefined) return false
+          return !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
+            && (workspace === undefined || workspace.sessionIds.includes(sessionId))
+        },
       })
     } catch (error) {
       this.rejectCreation(error)
@@ -228,6 +233,15 @@ export class SessionCommandController {
    * @returns the new Session identity.
    */
   async fork(request: SessionForkRequest): Promise<SessionForkValue> {
+    const registry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+    const deleteState = registry?.getSessionDeleteState?.(request.sessionId)
+    if (deleteState !== undefined) {
+      throw new RemoteError(
+        'workspace/session-deleting',
+        `cannot fork session "${request.sessionId}": session delete state is "${deleteState}"`,
+        { sessionId: request.sessionId, state: deleteState },
+      )
+    }
     let atSeq: ReturnType<typeof SessionSeq> | undefined
     try {
       atSeq = request.atSeq === undefined ? undefined : SessionSeq(request.atSeq)

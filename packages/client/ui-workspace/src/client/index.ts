@@ -45,6 +45,7 @@ import {
   menuOpenStateFactory, type PinSessionInjected,
   type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
   type SessionDeleteDialogInjected, type SessionDeleteTarget,
+  type SessionPreviewOverlayInjected,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
   type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
 } from './contract/slots.ts'
@@ -54,6 +55,7 @@ import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
 import { SessionDeleteConfirmDialog } from './session-actions/DeleteSession.tsx'
+import { SessionPreviewOverlay } from './session-actions/SessionPreviewOverlay.tsx'
 import { derive } from './session-actions/derived.ts'
 import { registerSessionMenus } from './session-actions/context-menus.tsx'
 import { PinSessionRowButton } from './session-actions/PinSession.tsx'
@@ -63,12 +65,14 @@ import { registerToasts } from './toast/register.ts'
 import { WorkspacePicker, WorkspacePickerFactory } from './WorkspacePicker.tsx'
 import { en, ja, es, fr, de, ru, pt, zh, type WorkspaceKey } from './locales.ts'
 
-export type { StartSessionOptions, UiWorkspace } from './navigation.ts'
+export type {
+  PendingSessionFocus, SessionOpenOptions, SessionPreviewTarget, StartSessionOptions, UiWorkspace,
+} from './navigation.ts'
 export type {
   DeleteSessionInjected, DirectoryFlowOwnerProps, DirectoryFlowSlotName,
   DirectoryPickingHooks, DirectoryPickingInjected, MenuOpenState, RowToast,
-  SessionDeleteDialogInjected, SessionDeleteTarget, SessionRenameTarget,
-  SessionRowOwnerProps, SessionRowScheduleOwnerProps, UseMenuOpenState,
+  SessionDeleteDialogInjected, SessionDeleteTarget, SessionPreviewOverlayInjected, SessionPreviewOverlayProps,
+  SessionRenameTarget, SessionRowOwnerProps, SessionRowScheduleOwnerProps, UseMenuOpenState,
   WorkspaceBrowserInjected, WorkspaceBrowserProps,
   WorkspacePickerInjected, WorkspacePickerInput, WorkspacePickerProps,
 } from './contract/slots.ts'
@@ -172,9 +176,13 @@ export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-workspace: dictionaries')
   const shortcutControls = createWorkspaceShortcutControls()
 
-  const searchSessions: WorkspaceBrowserInjected['searchSessions'] = async (query, signal) => {
-    const result = await sessions.search(query, signal)
-    if (!result.ok) throw new Error(result.error.message)
+  const searchSessions: WorkspaceBrowserInjected['searchSessions'] = async (query, signal, options) => {
+    const result = options === undefined
+      ? await sessions.search(query, signal)
+      : await sessions.search(query, signal, options)
+    if (!result.ok) {
+      throw Object.assign(new Error(result.error.message), { code: result.error.code, rpcError: result.error })
+    }
     return result.value
   }
 
@@ -191,8 +199,8 @@ export function apply(ctx: Context): void {
   }
   const pickerFlowSource = flowSource('conversation.hero.workspace.directoryFlow')
   const factoryFlowSource = flowSource('workspace.picker.directoryFlow')
-  const openSession: WorkspaceBrowserInjected['open'] = (sessionId) => {
-    uiWorkspace.openSession(sessionId)
+  const openSession: WorkspaceBrowserInjected['open'] = (sessionId, options) => {
+    uiWorkspace.openSession(sessionId, options)
   }
   // Registry-global sets as Sets, rebuilt only when the Workspace snapshot changes.
   const pinnedSet = derive(workspaces.list, snapshot => new Set<SessionId>(snapshot.pinnedSessionIds))
@@ -304,9 +312,35 @@ export function apply(ctx: Context): void {
   const deleteDialogInjected = (): SessionDeleteDialogInjected => ({
     hooks: { deleteRequest },
     settleSessionDelete: () => { deleteRequest.set(null) },
-    deleteSession: async (sessionId) => {
-      await uiWorkspace.deleteSession(sessionId)
+    deleteSession: sessionId => uiWorkspace.deleteSession(sessionId),
+  })
+  const previewOverlayInjected = (): SessionPreviewOverlayInjected => ({
+    hooks: {
+      previewTarget: uiWorkspace.previewTarget,
+      archived: archivedSet,
     },
+    closePreview: () => { uiWorkspace.closePreview() },
+    previewSession: async (request, signal) => {
+      if (sessions.preview === undefined) throw new Error('session/preview unavailable')
+      const result = await sessions.preview(request, signal)
+      if (!result.ok) {
+        throw Object.assign(new Error(result.error.message), { code: result.error.code, rpcError: result.error })
+      }
+      return result.value
+    },
+    ...(sessions.searchEvents === undefined ? {} : {
+      searchSessionEvents: async (request, signal) => {
+        if (sessions.searchEvents === undefined) throw new Error('session/searchEvents unavailable')
+        const result = await sessions.searchEvents(request, signal)
+        if (!result.ok) {
+          throw Object.assign(new Error(result.error.message), { code: result.error.code, rpcError: result.error })
+        }
+        return result.value
+      },
+    }),
+    unarchiveSession: sessionId => uiWorkspace.unarchiveSession(sessionId),
+    isSessionArchived: sessionId => workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId),
+    openSession,
   })
   const toastActions = {
     undoArchive: unarchiveSession,
@@ -355,6 +389,7 @@ export function apply(ctx: Context): void {
     // the current Session Workspace before the recent-Workspace fallback.
     startSession: (workspaceId, options) => { uiWorkspace.startSession(workspaceId, options) },
     open: openSession,
+    openPreview: (target) => { uiWorkspace.openPreview(target) },
     searchSessions,
     searchResultLimit: sessions.searchResultLimit,
     requestSessionRename,
@@ -420,6 +455,9 @@ export function apply(ctx: Context): void {
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.session-delete', locale: NS, inject: deleteDialogInjected,
     }, SessionDeleteConfirmDialog)
+    yield ctx.slots.register({
+      name: 'shell.overlay', id: 'workspace.session-preview', locale: NS, inject: previewOverlayInjected,
+    }, SessionPreviewOverlay)
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.row-toast', inject: rowToastInjected,
       children: { 'workspace.toast': { kind: 'keyed', scope: 'root' } },

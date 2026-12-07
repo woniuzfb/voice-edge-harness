@@ -334,7 +334,27 @@ export class ScheduleService extends TypertRemoteService {
       const stop = ctx.on('workspace/session-stop', async ({ sessionId }) => {
         await this.stopSessionTasks(sessionId)
       })
+      const drain = ctx.on('workspace/session-delete-drain', async ({ sessionId, signal }) => {
+        signal.throwIfAborted()
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = (): void => {
+            reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+          this.stopSessionTasks(sessionId).then(
+            () => {
+              signal.removeEventListener('abort', onAbort)
+              resolve()
+            },
+            (error: unknown) => {
+              signal.removeEventListener('abort', onAbort)
+              reject(error instanceof Error ? error : new Error(String(error)))
+            },
+          )
+        })
+      })
       return () => {
+        drain()
         stop()
         activity()
       }
@@ -650,7 +670,12 @@ export class ScheduleService extends TypertRemoteService {
       this.requireSessionCreation()
       return
     }
-    if (this.ctx.get('workspaceRegistry')?.archivedSessionIds.includes(target.sessionId)) {
+    const registry = this.ctx.get('workspaceRegistry')
+    if (registry !== undefined && hasDeleteState(registry, target.sessionId)) {
+      throw new ScheduleInputError('invalid_rule', `target Session "${target.sessionId}" is being deleted.`)
+    }
+    if (registry !== undefined && (hasArchiveState(registry, target.sessionId)
+      || registry.archivedSessionIds.includes(target.sessionId))) {
       throw new ScheduleInputError('invalid_rule', `target Session "${target.sessionId}" is archived.`)
     }
     const agent = this.ctx.agents.get(target.sessionId)
@@ -798,6 +823,22 @@ export class ScheduleService extends TypertRemoteService {
     this.chain = pending.catch(() => undefined) // Preserve FIFO progress after the caller receives the failure.
     return pending
   }
+}
+
+/** Check delete tombstone state while remaining tolerant of partial test registry stubs. */
+function hasDeleteState(
+  registry: { getSessionDeleteState?(id: SessionId): string | undefined },
+  id: SessionId,
+): boolean {
+  return registry.getSessionDeleteState?.(id) !== undefined
+}
+
+/** Check transient archive state while remaining tolerant of partial test registry stubs. */
+function hasArchiveState(
+  registry: { getSessionArchiveState?(id: SessionId): string | undefined },
+  id: SessionId,
+): boolean {
+  return registry.getSessionArchiveState?.(id) !== undefined
 }
 
 export default ScheduleService

@@ -8,11 +8,13 @@ import type {
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { LlmAttemptId, MessageId } from '@deepseek-ai/dsh-llm/brand'
 import type { LlmModelBadge, TextBlock } from '@deepseek-ai/dsh-llm'
-import type { SessionId, SessionSeq, SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
+import type {
+  SessionEvent, SessionHeader, SessionId, SessionSeq, SessionSeqCursor,
+} from '@deepseek-ai/dsh-session/types'
 import type { SessionProjectionMap, SessionProjectionSummaryExcluded, SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
-import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
+import type { SessionDeleteState, WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
 declare module '@deepseek-ai/dsh-session-projection/types' {
   interface SessionProjectionMap {
@@ -166,10 +168,83 @@ export interface SessionSummary {
   readonly projections?: SessionProjectionHints
 }
 
+/** Query compilation mode for Session full-text search requests. */
+export type SessionSearchQueryMode = 'phrase' | 'terms'
+
+/** Archive-visibility scope for cross-session search. */
+export type SessionSearchScope = 'active' | 'archived' | 'all'
+
+/** Half-open UTF-16 code-unit highlight span relative to a snippet or event text. */
+export interface SessionSearchMatchRange {
+  readonly start: number
+  readonly end: number
+}
+
+/** Strongest matching event summary attached to a cross-session search hit. */
+export interface SessionSearchMatch {
+  readonly seq: number
+  readonly eventType: string
+  readonly time: number
+  readonly snippet: string
+  readonly matchRanges?: readonly SessionSearchMatchRange[]
+}
+
+/** Progress metadata reported while an incremental cold index build is running. */
+export interface SessionSearchIndexingProgress {
+  readonly indexedSessions: number
+  readonly totalSessions: number
+}
+
 /** One session-content search result. */
 export interface SessionSearchItem {
   readonly sessionId: SessionId
   readonly snippet: string
+  readonly bestMatch?: SessionSearchMatch
+  readonly matchCount?: number
+  readonly matchRanges?: readonly SessionSearchMatchRange[]
+  readonly sourceKind?: string
+}
+
+/**
+ * Host-side extension point allowing domain plugins to contribute additional
+ * searchable event types, surfaces, and open-string `sourceKind` classification.
+ */
+export interface SearchScopeContributor {
+  /** Additional event types admitted by `session/search` and `session/searchEvents`. */
+  readonly eventTypes?: readonly string[]
+  /** Additional event surfaces admitted by `session/search` and `session/searchEvents`. */
+  readonly surfaces?: readonly ('current' | 'shadowed' | 'log-only')[]
+  /** Open-string source-kind label assigned when {@link matchesSession} returns true. */
+  readonly sourceKind?: string
+  /** Classify whether the given Session belongs to this contributor's {@link sourceKind}. */
+  readonly matchesSession?: (header: SessionHeader) => boolean
+  /** Optional visibility override for search admission beyond `header.cwd !== undefined`. */
+  readonly isVisibleInSearch?: (header: SessionHeader) => boolean
+}
+
+/**
+ * Host-side extension point allowing domain plugins to contribute non-blank
+ * and recency activity from their own independent projection unit and events.
+ */
+export interface ListActivityContributor {
+  /** Independent projection key registered on `ctx.sessionProjections`, if any. */
+  readonly projectionKey?: string
+  /**
+   * Derive blank/lastPromptAt hints from live or cached projection values.
+   * Returning `blank: false` marks the Session non-blank; returning a numeric
+   * `lastPromptAt` participates in `Math.max(...)` recency merging.
+   */
+  readonly readActivity?: (
+    values: Readonly<Record<string, unknown>> | undefined,
+    header: SessionHeader,
+  ) => { readonly blank?: boolean; readonly lastPromptAt?: number | null } | undefined
+  /** Test whether a raw Session event marks the start of a conversation (non-blank). */
+  readonly isConversationStartEvent?: (event: SessionEvent) => boolean
+  /**
+   * Return the activity timestamp when a committed `session/event` should
+   * emit `api-session/activity`; return `undefined` to ignore the event.
+   */
+  readonly activityTimeOf?: (event: SessionEvent) => number | undefined
 }
 
 /** Maximum number of Sessions returned by one search. */
@@ -207,6 +282,13 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'session/title-invalid': { readonly sessionId: SessionId }
     'session/fork-unavailable': { readonly sessionId: SessionId }
     'session/migration-required': { readonly sessionId: SessionId }
+    /** A continuation cursor's visible Session set or underlying index generation drifted. */
+    'session/search-cursor-stale': Record<string, never>
+    /** The Session is currently under a delete tombstone and cannot be accessed. */
+    'workspace/session-deleting': {
+      readonly sessionId: SessionId
+      readonly state?: SessionDeleteState
+    }
     'subagent/not-found': {
       readonly parentSessionId: SessionId
       readonly childSessionId: SessionId
@@ -256,12 +338,60 @@ export interface SessionListValue {
 /** Session search request. */
 export interface SessionSearchRequest {
   readonly query: string
+  readonly queryMode?: SessionSearchQueryMode
+  readonly workspaceId?: WorkspaceId
+  readonly scope?: SessionSearchScope
+  readonly sourceKind?: string
+  readonly limit?: number
+  readonly cursor?: string
 }
 
 /** Session search response value. */
 export interface SessionSearchValue {
   readonly items: readonly SessionSearchItem[]
   readonly hasMore: boolean
+  readonly nextCursor?: string
+  readonly indexing?: SessionSearchIndexingProgress
+}
+
+/** Within-session full-text search request. */
+export interface SessionSearchEventsRequest {
+  readonly sessionId: SessionId
+  readonly query: string
+  readonly queryMode?: SessionSearchQueryMode
+  readonly limit?: number
+  readonly cursor?: string
+}
+
+/** One matching event returned by `session/searchEvents`. */
+export interface SessionSearchEventItem {
+  readonly seq: number
+  readonly eventType: string
+  readonly time: number
+  readonly snippet: string
+  readonly matchRanges: readonly SessionSearchMatchRange[]
+}
+
+/** Within-session full-text search response value. */
+export interface SessionSearchEventsValue {
+  readonly items: readonly SessionSearchEventItem[]
+  readonly hasMore: boolean
+  readonly nextCursor?: string
+}
+
+/** Read-only Session preview request aligned with native history pagination. */
+export interface SessionPreviewRequest extends Omit<SessionPageRequest, 'address'> {
+  readonly sessionId: SessionId
+  /** Optional search query used to compute per-event highlight ranges on the returned page. */
+  readonly query?: string
+}
+
+/** Read-only Session preview page aligned with `SessionEventsPage` plus thin metadata. */
+export interface SessionPreviewValue extends SessionEventsPage {
+  readonly sessionId: SessionId
+  readonly isArchived: boolean
+  readonly sourceKind: string
+  readonly matchRanges?: Readonly<Record<number, readonly SessionSearchMatchRange[]>>
 }
 
 /** Request for a Session for a new conversation. */

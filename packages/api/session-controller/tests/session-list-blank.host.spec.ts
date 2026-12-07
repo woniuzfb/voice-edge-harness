@@ -199,4 +199,33 @@ describe('resumed Session summaries', () => {
     expect(listed?.updatedAt).toBe(promptAt)
     expect(listed?.blank).toBe(false)
   })
+
+  it('merges registered ListActivityContributor recency and non-blank state and emits api-session/activity', async () => {
+    const { ctx, remote, cwd } = await resumeHarness()
+    const activityAt = Date.now() + 90_000
+    const dispose = ctx.sessionController.registerListActivityContributor({
+      readActivity: (_values, header) => header.id === 'session-contributed'
+        ? { blank: false, lastPromptAt: activityAt }
+        : undefined,
+      activityTimeOf: event => event.type === 'session/title' ? event.time : undefined,
+    })
+    try {
+      const id = 'session-contributed' as SessionId
+      await storeSession(ctx, id, cwd, configurationEvents)
+      const { listed } = await resumeAndObserve(ctx, remote, id)
+      expect(listed?.blank).toBe(false)
+      expect(listed?.updatedAt).toBe(activityAt)
+
+      const activities: Array<{ sessionId: SessionId; updatedAt: number }> = []
+      ctx.on('api-session/activity', (sessionId, updatedAt) => {
+        activities.push({ sessionId, updatedAt })
+      })
+      const live = ctx.sessions.get(id)
+      expect(live).toBeDefined()
+      const appended = live!.append('session/title', { title: 'activity-ping', messageSeqs: [], source: { kind: 'user' } })
+      expect(activities).toContainEqual({ sessionId: id, updatedAt: appended.time })
+    } finally {
+      dispose()
+    }
+  })
 })

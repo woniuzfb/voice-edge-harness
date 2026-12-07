@@ -771,3 +771,190 @@ describe('Chat scroll collapse timing', () => {
     expect(h.scrollTo).toHaveBeenCalledTimes(2)
   })
 })
+
+describe('Chat scroll: navigateToSeq state machine, preemption, fallback, and highlight timer cleanup', () => {
+  function mountSeqHarness(initial: Partial<ChatScrollInput> = {}) {
+    let latest: ReturnType<typeof useChatScroll> | null = null
+    function SeqHarness({ input }: { readonly input: ChatScrollInput }) {
+      const state = useChatScroll(input)
+      latest = state
+      return (
+        <div ref={state.listRef} data-testid="scrollport">
+          <div ref={state.columnRef} data-testid="column" data-chat-flow="" />
+          <div data-chat-turn-spacer="" />
+        </div>
+      )
+    }
+    let currentInput: ChatScrollInput = {
+      isOpen: true,
+      order: ['n20'],
+      firstSeq: 20,
+      lastKey: 'n20',
+      lastIsUser: false,
+      steeringId: null,
+      submissionId: null,
+      submissionSteers: false,
+      running: false,
+      deferCompletedTurns: false,
+      transcriptView: 'standard',
+      loadedTurns: [{ turn: 2, anchorKey: 'n20', prompt: 'p2', response: 'r2' }],
+      hasMore: true,
+      loadingOlder: false,
+      historyLoadStatus: 'idle',
+      consumeOlder: vi.fn(() => false),
+      loadOlder: vi.fn(),
+      loadThrough: vi.fn(async () => {}),
+      chatScroll: { read: () => null, save: vi.fn() },
+      ...initial,
+    }
+    const view = render(<SeqHarness input={currentInput} />)
+    const scroller = within(view.container).getByTestId('scrollport')
+    const column = within(view.container).getByTestId('column')
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, value: 300 },
+      scrollHeight: { configurable: true, value: 2_000 },
+    })
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 500, 300))
+
+    const addRow = (nodeKey: string, seq: number, top: number, turn: number, hidden = false): HTMLDivElement => {
+      const el = document.createElement('div')
+      el.textContent = nodeKey
+      el.dataset.chatNodeKey = nodeKey
+      el.dataset.chatAnchorKey = nodeKey
+      el.dataset.chatAnchorSeq = String(seq)
+      el.dataset.chatFlowKey = nodeKey
+      el.dataset.chatTurn = String(turn)
+      el.hidden = hidden
+      column.append(el)
+      vi.spyOn(el, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, top - scroller.scrollTop, 500, 60))
+      return el
+    }
+
+    return {
+      view,
+      scroller,
+      column,
+      addRow,
+      state: () => {
+        if (latest === null) throw new Error('SeqHarness not mounted')
+        return latest
+      },
+      update: (patch: Partial<ChatScrollInput>) => {
+        currentInput = { ...currentInput, ...patch }
+        view.rerender(<SeqHarness input={currentInput} />)
+      },
+    }
+  }
+
+  it('pages history via loadThrough, lands on the target node, highlights it, and clears timer on unmount', async () => {
+    let resolveLoad: (() => void) | undefined
+    const loadThrough = vi.fn(() => new Promise<void>((resolve) => { resolveLoad = resolve }))
+    const h = mountSeqHarness({
+      firstSeq: 50,
+      hasMore: true,
+      loadThrough,
+      resolveSeqTarget: seq => seq <= 10 ? { nodeKey: 'n10' } : { nodeKey: 'n50' },
+    })
+    h.addRow('n50', 50, 800, 5)
+
+    act(() => { h.state().navigateToSeq(10) })
+    expect(loadThrough).toHaveBeenCalledWith(10)
+    expect(h.state().followingTail).toBe(false)
+
+    // Prepend loaded older node and resolve loadThrough.
+    h.addRow('n10', 10, 200, 1)
+    h.update({ order: ['n10', 'n50'], firstSeq: 10, hasMore: false })
+    await act(async () => {
+      resolveLoad?.()
+      await Promise.resolve()
+      vi.advanceTimersByTime(20)
+    })
+
+    expect(h.scroller.scrollTop).toBe(176)
+    expect(h.state().highlightNodeKey).toBe('n10')
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+    // Unmounting must clearTimeout so afterEach asserts 0 timers.
+    h.view.unmount()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('preempts an in-flight SeqJump when a TurnJump starts and drops the late loadThrough response', async () => {
+    let resolveSeqLoad: (() => void) | undefined
+    let resolveTurnLoad: (() => void) | undefined
+    const loadThrough = vi.fn((seq: number) => new Promise<void>((resolve) => {
+      if (seq === 10) resolveSeqLoad = resolve
+      else resolveTurnLoad = resolve
+    }))
+    const h = mountSeqHarness({
+      firstSeq: 50,
+      hasMore: true,
+      loadThrough,
+      resolveSeqTarget: () => ({ nodeKey: 'n10' }),
+    })
+    h.addRow('n50', 50, 800, 5)
+    h.addRow('n20', 20, 400, 2)
+
+    act(() => { h.state().navigateToSeq(10) })
+    expect(loadThrough).toHaveBeenCalledWith(10)
+
+    // Preempt with an unloaded TurnJump before seq=10 resolves.
+    act(() => {
+      h.state().navigateToTurn({
+        turn: 2,
+        prompt: 'p2',
+        response: 'r2',
+        anchor: { kind: 'unloaded', seq: 20 as never },
+      })
+    })
+    expect(loadThrough).toHaveBeenCalledWith(20)
+
+    // Late seq=10 response arrives and must be ignored.
+    h.addRow('n10', 10, 100, 1)
+    await act(async () => {
+      resolveSeqLoad?.()
+      await Promise.resolve()
+      vi.advanceTimersByTime(20)
+    })
+    expect(h.state().highlightNodeKey).toBeNull()
+
+    // Now the newer TurnJump settles and lands on turn 2.
+    h.update({
+      firstSeq: 20,
+      loadedTurns: [
+        { turn: 2, anchorKey: 'n20', prompt: 'p2', response: 'r2' },
+        { turn: 5, anchorKey: 'n50', prompt: 'p5', response: 'r5' },
+      ],
+    })
+    await act(async () => {
+      resolveTurnLoad?.()
+      await Promise.resolve()
+      vi.advanceTimersByTime(20)
+    })
+    expect(h.scroller.scrollTop).toBe(376)
+    expect(h.state().highlightNodeKey).toBeNull()
+  })
+
+  it('falls back to scrollToSeqAtOrAfter when history is exhausted or errors without covering seq', async () => {
+    const loadThrough = vi.fn(async () => {})
+    const h = mountSeqHarness({
+      firstSeq: 50,
+      hasMore: true,
+      loadThrough,
+      resolveSeqTarget: () => undefined,
+    })
+    h.addRow('n50', 50, 500, 5)
+
+    act(() => { h.state().navigateToSeq(10) })
+    h.update({ historyLoadStatus: 'error', hasMore: true })
+    await act(async () => {
+      await Promise.resolve()
+      vi.advanceTimersByTime(20)
+    })
+
+    // Fell back to first visible row with anchorSeq >= 10 (n50 at top=500 -> scrollTop=476).
+    expect(h.scroller.scrollTop).toBe(476)
+    expect(h.state().highlightNodeKey).toBe('n50')
+    expect(loadThrough).toHaveBeenCalledTimes(1)
+  })
+})

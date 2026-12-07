@@ -734,6 +734,25 @@ describe('deriveSearchResults', () => {
           completed: false,
           archived: false,
           snippet: 'title session body excerpt',
+          match: {
+            kind: 'both',
+            titleRanges: [{ start: 0, end: 6 }],
+            bestMatch: {
+              seq: 0,
+              eventType: 'message',
+              time: 30,
+              snippet: 'title session body excerpt',
+            },
+            matchCount: 1,
+          },
+          matchCount: 1,
+          bestMatch: {
+            seq: 0,
+            eventType: 'message',
+            time: 30,
+            snippet: 'title session body excerpt',
+          },
+          sourceKind: 'standard',
         },
         {
           id: workspaceHit.id,
@@ -743,6 +762,13 @@ describe('deriveSearchResults', () => {
           runningSubagentCount: 0,
           completed: false,
           archived: false,
+          match: {
+            kind: 'title',
+            titleRanges: [],
+            matchCount: 0,
+          },
+          matchCount: 0,
+          sourceKind: 'standard',
         },
         {
           id: contentHit.id,
@@ -753,10 +779,102 @@ describe('deriveSearchResults', () => {
           completed: false,
           archived: false,
           snippet: 'body needle excerpt',
+          match: {
+            kind: 'body',
+            bestMatch: {
+              seq: 0,
+              eventType: 'message',
+              time: 10,
+              snippet: 'body needle excerpt',
+            },
+            matchCount: 1,
+          },
+          matchCount: 1,
+          bestMatch: {
+            seq: 0,
+            eventType: 'message',
+            time: 10,
+            snippet: 'body needle excerpt',
+          },
+          sourceKind: 'standard',
         },
       ],
       hasMore: false,
     })
+  })
+
+  it('supports matchesSearchScope filtering and in-place promotion from title to both', () => {
+    const standardHit = summary('std-1', 30, '/projects/a')
+    standardHit.title = standardHit.displayTitle = 'Needle Alpha'
+    const mirrorHit = summary('voice-edge-abc', 20, '/projects/a')
+    mirrorHit.title = mirrorHit.displayTitle = 'Voice log'
+    const subagent = { ...summary('sub-1', 40, '/projects/a'), origin: 'subagent' as const }
+    const blank = { ...summary('blank-1', 50, '/projects/a'), blank: true }
+    const sessions = list(standardHit, mirrorHit, subagent, blank)
+    const ws = [workspace('a', ['std-1', 'voice-edge-abc', 'sub-1', 'blank-1'], 'Alpha')]
+
+    const page1 = deriveSearchResults(
+      sessions, ws, 'needle', noArchive, 'default', noAttention,
+      { items: [], hasMore: true }, 10, { workspaceId: wid('a'), sourceKind: 'all' },
+    )
+    expect(page1.items).toHaveLength(1)
+    expect(page1.items[0]!.match.kind).toBe('title')
+
+    const page2 = deriveSearchResults(
+      sessions, ws, 'needle', noArchive, 'default', noAttention,
+      {
+        items: [
+          {
+            sessionId: standardHit.id,
+            snippet: 'found needle in body',
+            matchCount: 3,
+            matchRanges: [{ start: 6, end: 12 }],
+            bestMatch: {
+              seq: 42,
+              eventType: 'assistant/message',
+              time: 31,
+              snippet: 'found needle in body',
+              matchRanges: [{ start: 6, end: 12 }],
+            },
+            sourceKind: 'standard',
+          },
+          {
+            sessionId: mirrorHit.id,
+            snippet: 'voice needle hit',
+            matchCount: 2,
+            bestMatch: {
+              seq: 7,
+              eventType: 'voice-edge/sync',
+              time: 21,
+              snippet: 'voice needle hit',
+            },
+            sourceKind: 'voice-edge',
+          },
+        ],
+        hasMore: false,
+      },
+      10,
+      { workspaceId: wid('a'), sourceKind: 'all' },
+    )
+    expect(page2.items.map(item => [item.id, item.match.kind, item.matchCount, item.sourceKind])).toEqual([
+      [standardHit.id, 'both', 3, 'standard'],
+      [mirrorHit.id, 'body', 2, 'voice-edge'],
+    ])
+    expect(page2.items[0]!.bestMatch?.seq).toBe(42)
+
+    const mirrorOnly = deriveSearchResults(
+      sessions, ws, 'needle', noArchive, 'default', noAttention,
+      {
+        items: [
+          { sessionId: standardHit.id, snippet: 'std needle', sourceKind: 'standard' },
+          { sessionId: mirrorHit.id, snippet: 'mirror needle', sourceKind: 'voice-edge' },
+        ],
+        hasMore: false,
+      },
+      10,
+      { workspaceId: wid('a'), sourceKind: 'voice-edge' },
+    )
+    expect(mirrorOnly.items.map(item => item.id)).toEqual([mirrorHit.id])
   })
 
   it('matches Session id substrings case-insensitively', () => {
@@ -828,6 +946,46 @@ describe('deriveSearchResults', () => {
     expect(backendMore.hasMore).toBe(true)
     expect(deriveSearchResults(list(), [], '  ', noArchive, 'default', noAttention, { items: [], hasMore: true }, 3))
       .toEqual({ items: [], hasMore: false })
+  })
+
+  it('orders newer body matches ahead of older title matches and sorts all results by updatedAt DESC', () => {
+    const olderTitle = summary('older-title', 20)
+    olderTitle.title = olderTitle.displayTitle = 'Needle old title'
+    const newerBody = summary('newer-body', 50)
+    newerBody.title = newerBody.displayTitle = 'Ordinary newest'
+    const tieB = summary('tie-b', 30)
+    tieB.title = tieB.displayTitle = 'Ordinary tie b'
+    const tieA = summary('tie-a', 30)
+    tieA.title = tieA.displayTitle = 'Needle tie a'
+    const oldestBody = summary('oldest-body', 10)
+    oldestBody.title = oldestBody.displayTitle = 'Ordinary oldest'
+
+    const result = deriveSearchResults(
+      list(olderTitle, newerBody, tieB, tieA, oldestBody),
+      [],
+      'needle',
+      noArchive,
+      'default',
+      noAttention,
+      {
+        items: [
+          { sessionId: oldestBody.id, snippet: 'needle oldest' },
+          { sessionId: tieB.id, snippet: 'needle tie b' },
+          { sessionId: tieA.id, snippet: 'needle tie a' },
+          { sessionId: newerBody.id, snippet: 'needle newest' },
+        ],
+        hasMore: false,
+      },
+      10,
+    )
+
+    expect(result.items.map(item => [item.id, item.match.kind])).toEqual([
+      [newerBody.id, 'body'],
+      [tieA.id, 'both'],
+      [tieB.id, 'body'],
+      [olderTitle.id, 'title'],
+      [oldestBody.id, 'body'],
+    ])
   })
 })
 

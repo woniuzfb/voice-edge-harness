@@ -23,7 +23,7 @@ import pLimit, { type LimitFunction } from 'p-limit'
 import {
   SessionPersistence, SessionPersistenceRevision, SessionFormatUnsupportedError,
   SessionPersistenceCorruptionError,
-  SessionAlreadyExistsError, SessionPersistenceNotFoundError,
+  SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionPersistenceNotFoundError,
   assertStoredId, materializeCreateHeader, sessionFormatVersionRefusal, validateStoredEvents,
   type SessionAccess, type SessionHandle,
   type SessionHandleReadResult,
@@ -33,7 +33,7 @@ import {
   type SessionPersistenceRevision as PersistenceRevision,
 } from '@deepseek-ai/dsh-session-persistence'
 import { JsonlBackendTracker, JsonlSessionHandle, type StorageHandleState } from './storage.ts'
-import { SessionWriteLease } from './lease.ts'
+import { LOCKS_DIRNAME, SessionWriteLease } from './lease.ts'
 import { SESSION_FORMAT_VERSION, SessionId as makeSessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionId, SessionHeader, SessionLogOffset as SessionLogOffsetType } from '@deepseek-ai/dsh-session'
 import {
@@ -88,7 +88,7 @@ export const JsonlCompressionSchema: z<JsonlCompression> = z.union([
 ]).default(DEFAULT_COMPRESSION)
 
 /** Default maximum listing filesystem operations in flight per backend. */
-const DEFAULT_LIST_CONCURRENCY = 3
+const DEFAULT_LIST_CONCURRENCY = 16
 
 /** Plugin config for the JSONL backend's root, physical encoding, and listing concurrency. */
 export interface Config {
@@ -105,7 +105,7 @@ export interface Config {
   /**
    * Maximum directory, header, and stat reads in flight across all concurrent
    * listings of this backend (`list()`, the root encoding check, and historical
-   * fingerprints). Defaults to 3.
+   * fingerprints). Defaults to 16.
    */
   listConcurrency?: number
 }
@@ -338,9 +338,45 @@ class JsonlSessionPersistence extends SessionPersistence {
   }
 
   override async delete(id: SessionId): Promise<void> {
-    this.coldLogMemo.delete(id)
-    this.migrationPreparations.delete(id)
-    await this.deleteStored(id)
+    const writer = this.tracker.getWriter(id)
+    if (writer !== undefined) {
+      if (writer !== null && writer.isClosing) {
+        await writer.close()
+      } else {
+        throw new SessionAlreadyOwnedError(id)
+      }
+    }
+    if (this.tracker.hasWriter(id)) {
+      throw new SessionAlreadyOwnedError(id)
+    }
+    await this.ensureRootEncoding()
+    const existing = await this.findLog(id)
+    if (this.tracker.hasWriter(id)) {
+      throw new SessionAlreadyOwnedError(id)
+    }
+    if (existing === undefined) {
+      const prep = this.migrationPreparations.get(id)
+      if (prep !== undefined) {
+        this.migrationPreparations.delete(id)
+        prep.controller.abort()
+      }
+      this.coldLogMemo.delete(id)
+      this.tracker.clearPending(id)
+      return
+    }
+    const lease = await this.acquireLease(id)
+    try {
+      const prep = this.migrationPreparations.get(id)
+      if (prep !== undefined) {
+        this.migrationPreparations.delete(id)
+        prep.controller.abort()
+      }
+      this.coldLogMemo.delete(id)
+      this.tracker.clearPending(id)
+      await this.deleteStored(id)
+    } finally {
+      await lease.release()
+    }
   }
 
   /**
@@ -388,24 +424,30 @@ class JsonlSessionPersistence extends SessionPersistence {
    * Open an existing stored session for `read` or single-writer `write`.
    * @param id - the stored session to open.
    * @param access - `read` (no ownership) or `write` (atomic in-process claim).
-   * @param options - optional cancellation.
+   * @param options - optional cancellation and memoization control.
    * @returns the open handle.
    */
   async open(id: SessionId, access: SessionAccess, options?: SessionPersistenceOpenOptions): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
     await this.ensureRootEncoding()
     options?.signal?.throwIfAborted()
+    const memoize = options?.memoize ?? true
     const pending = this.tracker.pendingOf(id)
     if (access === 'read') {
       if (pending !== undefined) {
-        return this.tracker.adopt(new JsonlSessionHandle(this, id, pending.header, 'read', { cursor: 0, materialized: false, inheritedEventCount: pending.inheritedEventCount }))
+        return this.tracker.adopt(new JsonlSessionHandle(this, id, pending.header, 'read', {
+          cursor: 0,
+          materialized: false,
+          inheritedEventCount: pending.inheritedEventCount,
+          memoize,
+        }))
       }
       let stored: StoredLog
       try {
-        stored = await this.requireStoredLog(id, options?.signal)
+        stored = await this.requireStoredLog(id, options?.signal, memoize)
       } catch (error: unknown) {
         if (!(error instanceof JsonlGenerationSourceChangedError)) throw error
-        stored = await this.requireStoredLog(id, options?.signal)
+        stored = await this.requireStoredLog(id, options?.signal, memoize)
       }
       let state: StorageHandleState
       if (stored.status === 'prepared') {
@@ -414,12 +456,16 @@ class JsonlSessionPersistence extends SessionPersistence {
           materialized: true,
           inheritedEventCount: stored.inheritedEventCount,
           primed: stored,
+          primedSource: 'prepared',
+          memoize,
         }
       } else {
         state = {
           cursor: 0,
           materialized: true,
           inheritedEventCount: stored.inheritedEventCount,
+          ...(memoize ? {} : { primed: stored, primedSource: 'current' as const }),
+          memoize,
         }
       }
       return this.tracker.adopt(new JsonlSessionHandle(this, id, stored.meta, 'read', state))
@@ -431,7 +477,7 @@ class JsonlSessionPersistence extends SessionPersistence {
     try {
       const resolved = await this.findLog(id, options?.signal)
       if (resolved === undefined) throw new SessionPersistenceNotFoundError(id)
-      lease = await this.acquireLease(id, undefined, dirname(resolved.currentPath))
+      lease = await this.acquireLease(id)
       const prepared = await this.requireStoredLog(id, options?.signal)
       options?.signal?.throwIfAborted()
       let stored: CurrentStoredLog
@@ -572,7 +618,7 @@ class JsonlSessionPersistence extends SessionPersistence {
   // --- handle-facing storage internals (package-private via the handle class below) ---
 
   /** Resolve and read one stored log, refusing loudly when the artifact is absent. */
-  private async requireStoredLog(id: SessionId, signal?: AbortSignal): Promise<StoredLog> {
+  private async requireStoredLog(id: SessionId, signal?: AbortSignal, memoize = true): Promise<StoredLog> {
     const selected = await this.findLog(id, signal)
     if (selected === undefined) throw new SessionPersistenceNotFoundError(id)
     if (selected.sourceVersion < SESSION_FORMAT_VERSION) {
@@ -583,7 +629,7 @@ class JsonlSessionPersistence extends SessionPersistence {
         || preparation.sourcePath !== selected.sourcePath
         || preparation.sourceRevision !== sourceRevision) {
         const controller = new AbortController()
-        const promise = this.loadStoredMigration(id, selected, sourceRevision, controller.signal)
+        const promise = this.loadStoredMigration(id, selected, sourceRevision, controller.signal, memoize)
         preparation = {
           sourcePath: selected.sourcePath,
           sourceRevision,
@@ -621,11 +667,13 @@ class JsonlSessionPersistence extends SessionPersistence {
       )
     }
     const probe = fileRevision(await stat(selected.sourcePath, { bigint: true }))
-    const memoized = this.coldLogMemo.get(id)
-    if (memoized?.status === 'current' && memoized.revision === probe) {
-      this.coldLogMemo.delete(id)
-      this.coldLogMemo.set(id, memoized)
-      return memoized
+    if (memoize) {
+      const memoized = this.coldLogMemo.get(id)
+      if (memoized?.status === 'current' && memoized.revision === probe) {
+        this.coldLogMemo.delete(id)
+        this.coldLogMemo.set(id, memoized)
+        return memoized
+      }
     }
     const current = await readStableJsonlFile(selected.sourcePath, signal)
     return this.decodeStoredLog(
@@ -634,6 +682,7 @@ class JsonlSessionPersistence extends SessionPersistence {
       current.bytes,
       fileRevision(current.identity),
       signal,
+      memoize,
     )
   }
 
@@ -643,21 +692,24 @@ class JsonlSessionPersistence extends SessionPersistence {
     selected: ResolvedJsonlGeneration,
     sourceRevision: PersistenceRevision,
     signal: AbortSignal,
+    memoize = true,
   ): Promise<PreparedStoredLog> {
     signal.throwIfAborted()
-    const memoized = this.coldLogMemo.get(id)
-    if (memoized?.status === 'prepared' && memoized.revision === sourceRevision) {
-      try {
-        await memoized.validateRelatedSources()
-      } catch (error: unknown) {
+    if (memoize) {
+      const memoized = this.coldLogMemo.get(id)
+      if (memoized?.status === 'prepared' && memoized.revision === sourceRevision) {
+        try {
+          await memoized.validateRelatedSources()
+        } catch (error: unknown) {
+          this.coldLogMemo.delete(id)
+          throw this.generationFailure(id, selected, error)
+        }
         this.coldLogMemo.delete(id)
-        throw this.generationFailure(id, selected, error)
+        this.coldLogMemo.set(id, memoized)
+        return memoized
       }
-      this.coldLogMemo.delete(id)
-      this.coldLogMemo.set(id, memoized)
-      return memoized
     }
-    return this.prepareStoredMigration(id, selected, signal)
+    return this.prepareStoredMigration(id, selected, signal, memoize)
   }
 
   /** Await shared preparation for one caller and abort it only after its last waiter leaves. */
@@ -686,6 +738,7 @@ class JsonlSessionPersistence extends SessionPersistence {
     id: SessionId,
     selected: ResolvedJsonlGeneration,
     signal: AbortSignal,
+    memoize = true,
   ): Promise<PreparedStoredLog> {
     let prepared: Awaited<ReturnType<typeof prepareJsonlMigration>>
     let validateRelatedSources: () => Promise<void>
@@ -745,7 +798,7 @@ class JsonlSessionPersistence extends SessionPersistence {
       revision: fileRevision(prepared.sourceIdentity),
       publication: { source: selected, value: prepared },
     }
-    this.memoizeStoredLog(id, stored)
+    if (memoize) this.memoizeStoredLog(id, stored)
     return stored
   }
 
@@ -802,28 +855,32 @@ class JsonlSessionPersistence extends SessionPersistence {
    * @param path - the artifact file to read.
    * @param expectedId - the session identity the artifact must carry.
    * @param signal - optional cancellation for the stat/read/decode work.
+   * @param memoize - whether to read from or populate the cold-log memo (defaults to `true`).
    * @returns the validated stored log with any torn-tail truncation point.
    */
-  async readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal): Promise<CurrentStoredLog> {
+  async readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal, memoize = true): Promise<CurrentStoredLog> {
     signal?.throwIfAborted()
     const probe = fileRevision(await stat(path, { bigint: true }))
-    const memoized = this.coldLogMemo.get(expectedId)
-    if (memoized?.status === 'current' && memoized.revision === probe) {
-      this.coldLogMemo.delete(expectedId)
-      this.coldLogMemo.set(expectedId, memoized)
-      return memoized
+    if (memoize) {
+      const memoized = this.coldLogMemo.get(expectedId)
+      if (memoized?.status === 'current' && memoized.revision === probe) {
+        this.coldLogMemo.delete(expectedId)
+        this.coldLogMemo.set(expectedId, memoized)
+        return memoized
+      }
     }
     const { bytes, identity } = await readStableJsonlFile(path, signal)
-    return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal)
+    return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal, memoize)
   }
 
-  /** Decode and memoize one already-stable current physical snapshot. */
+  /** Decode and optionally memoize one already-stable current physical snapshot. */
   private async decodeStoredLog(
     path: string,
     expectedId: SessionId,
     buffer: Buffer,
     revision: PersistenceRevision,
     signal?: AbortSignal,
+    memoize = true,
   ): Promise<CurrentStoredLog> {
     let parsed: {
       meta: SessionHeader
@@ -873,7 +930,7 @@ class JsonlSessionPersistence extends SessionPersistence {
       ...freezeStoredEvents(events),
       revision,
     }
-    this.memoizeStoredLog(expectedId, stored)
+    if (memoize) this.memoizeStoredLog(expectedId, stored)
     return stored
   }
 
@@ -972,28 +1029,27 @@ class JsonlSessionPersistence extends SessionPersistence {
   }
 
   /**
-   * Acquire the session directory's kernel write lock; the kernel holds it
-   * until the handle's close releases the descriptor, including on process death.
+   * Acquire the session's kernel write lock inside the dedicated `.locks`
+   * directory under the persistence root; the kernel holds it until the
+   * handle's close releases the descriptor, including on process death.
    * @param id - the session the lock guards.
-   * @param cwd - header cwd used to derive the directory for a fresh session.
-   * @param dir - the resolved directory of an existing artifact, when known.
    * @returns the held lock.
    */
-  private acquireLease(id: SessionId, cwd: string | undefined, dir = sessionDir(this.root, cwd, id)): Promise<SessionWriteLease> {
-    return SessionWriteLease.acquire(dir, id)
+  private acquireLease(id: SessionId): Promise<SessionWriteLease> {
+    return SessionWriteLease.acquire(join(this.root, LOCKS_DIRNAME), id)
   }
 
   /**
    * Acquire the cross-process write lock for a materializing created session,
    * called by its handle immediately before the first log bytes publish.
-   * @param header - the session's stored header (its cwd derives the directory).
+   * @param header - the session's stored header.
    * @returns the held lock.
    */
   async acquireWriteLease(header: SessionHeader): Promise<SessionWriteLease> {
     // Refuse an opposite-encoding artifact before the lock's mkdir publishes
-    // the session directory — the last moment the directory can be absent.
+    // the lock directory or session directory — the last moment the directory can be absent.
     await this.rejectOppositeArtifact(header.cwd, header.id)
-    return this.acquireLease(header.id, header.cwd)
+    return this.acquireLease(header.id)
   }
 
   /** Decode complete frames and retain complete JSONL records from a torn final frame. */
@@ -1693,7 +1749,7 @@ class JsonlSessionPersistence extends SessionPersistence {
       signal?.throwIfAborted()
       const entries = await readdir(this.root, { withFileTypes: true })
       signal?.throwIfAborted()
-      return entries.filter(e => e.isDirectory()).map(e => join(this.root, e.name))
+      return entries.filter(e => e.isDirectory() && e.name !== LOCKS_DIRNAME).map(e => join(this.root, e.name))
     } catch (error) {
       // Only an absent root means no sessions; rethrow every other I/O failure.
       if (isENOENT(error)) return []

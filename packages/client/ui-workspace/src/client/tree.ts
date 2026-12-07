@@ -6,6 +6,9 @@
 import {
   type SessionListState, type SessionSearchResultItem, type SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/client'
+import type {
+  SessionSearchMatch, SessionSearchMatchRange, SessionSearchScope,
+} from '@deepseek-ai/dsh-api-session-controller/types'
 import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type {
   SessionStatusSnapshot,
@@ -85,7 +88,26 @@ export interface GroupNode {
   sessions: readonly SessionNode[]
 }
 
-/** One flat search row combining list metadata with an optional content match. */
+/** Discriminated match detail for one deduplicated search result row. */
+export type SearchResultMatch =
+  | {
+    readonly kind: 'title'
+    readonly titleRanges: readonly SessionSearchMatchRange[]
+    readonly matchCount: 0
+  }
+  | {
+    readonly kind: 'body'
+    readonly bestMatch: SessionSearchMatch
+    readonly matchCount: number
+  }
+  | {
+    readonly kind: 'both'
+    readonly titleRanges: readonly SessionSearchMatchRange[]
+    readonly bestMatch: SessionSearchMatch
+    readonly matchCount: number
+  }
+
+/** One flat search row combining list metadata with title/body match details. */
 export interface SearchResultNode {
   id: SessionId
   title: string
@@ -97,9 +119,35 @@ export interface SearchResultNode {
   runningSubagentCount: number
   /** Finished running while not selected and not yet opened (the green "done" reminder dot). */
   completed: boolean
-  /** In the registry-global archive set: shown grayed and not openable. */
+  /** In the registry-global archive set: shown grayed and previewable when permitted. */
   archived: boolean
+  /** Content excerpt when the Host returned a body hit. */
   snippet?: string
+  /** Discriminated title/body/both match classification. */
+  match: SearchResultMatch
+  /** Total matched body events reported by the Host (0 for title-only hits). */
+  matchCount: number
+  /** UTF-16 highlight ranges relative to `snippet` when available. */
+  matchRanges?: readonly SessionSearchMatchRange[]
+  /** Best matched body event for preview focus handoff when available. */
+  bestMatch?: SessionSearchMatch
+  /** Open-string Session source kind (defaults to `'standard'`). */
+  sourceKind: string
+}
+
+/** Optional ephemeral scope filters applied to unified local + remote search. */
+export interface SearchScopeFilter {
+  readonly scope: SessionSearchScope
+  readonly workspaceId?: WorkspaceId | undefined
+  readonly sourceKind?: string | undefined
+}
+
+/** Context required by {@link matchesSearchScope}. */
+export interface MatchesSearchScopeContext {
+  readonly archivedSet: ReadonlySet<SessionId>
+  readonly workspaceSessionIds?: ReadonlySet<SessionId> | undefined
+  readonly filter: SearchScopeFilter
+  readonly sourceKindOf?: ((summary: SessionSummary) => string) | undefined
 }
 
 /** Bounded merged search projection plus the refine-query hint bit. */
@@ -518,9 +566,118 @@ export function deriveFlat(
 }
 
 /**
+ * Map the persisted sidebar archived-row filter 1:1 to the RPC search scope.
+ * @param filter - sidebar archived visibility choice.
+ * @returns equivalent `session/search` scope.
+ */
+export function archivedFilterToSearchScope(filter: ArchivedFilter): SessionSearchScope {
+  switch (filter) {
+    case 'default':
+      return 'active'
+    case 'show':
+      return 'all'
+    case 'only':
+      return 'archived'
+    /* v8 ignore next 2 -- closed-union backstop */
+    default:
+      return assertNever(filter)
+  }
+}
+
+/** Infer a Session's open-string sourceKind when no remote search hit supplied one. */
+function inferSessionSourceKind(summary: SessionSummary): string {
+  return summary.id.startsWith('voice-edge-') ? 'voice-edge' : 'standard'
+}
+
+/**
+ * Shared search-scope predicate applied to both local metadata scanning and remote
+ * content hits: excludes `subagent` and `blank` rows, then enforces archive scope,
+ * optional Workspace membership, and optional `sourceKind`.
+ * @param summary - candidate Session summary.
+ * @param context - archive set, optional Workspace session set, and active filter.
+ * @returns true when the Session is eligible for the active search scope.
+ */
+export function matchesSearchScope(
+  summary: SessionSummary,
+  context: MatchesSearchScopeContext,
+): boolean {
+  if (summary.origin === 'subagent' || summary.blank) return false
+  const isArchived = context.archivedSet.has(summary.id)
+  switch (context.filter.scope) {
+    case 'active':
+      if (isArchived) return false
+      break
+    case 'archived':
+      if (!isArchived) return false
+      break
+    case 'all':
+      break
+    /* v8 ignore next 2 -- closed-union backstop */
+    default:
+      return assertNever(context.filter.scope)
+  }
+  if (context.filter.workspaceId !== undefined) {
+    if (context.workspaceSessionIds === undefined || !context.workspaceSessionIds.has(summary.id)) return false
+  }
+  const wantedSource = context.filter.sourceKind
+  if (wantedSource !== undefined && wantedSource !== 'all') {
+    const actualSource = context.sourceKindOf?.(summary) ?? inferSessionSourceKind(summary)
+    if (actualSource !== wantedSource) return false
+  }
+  return true
+}
+
+/** Locate case-insensitive UTF-16 highlight ranges of query terms within a title. */
+function findTitleMatchRanges(title: string, rawQuery: string): SessionSearchMatchRange[] {
+  if (title === '') return []
+  const normalizedTitle = title.toLowerCase()
+  const trimmed = rawQuery.trim().toLowerCase()
+  if (trimmed === '') return []
+  const terms = trimmed.split(/\s+/).filter(term => term.length > 0)
+  const rawRanges: SessionSearchMatchRange[] = []
+  for (const term of terms) {
+    let from = 0
+    while (from < normalizedTitle.length) {
+      const index = normalizedTitle.indexOf(term, from)
+      if (index === -1) break
+      rawRanges.push({ start: index, end: index + term.length })
+      from = index + term.length
+    }
+  }
+  if (rawRanges.length <= 1) return rawRanges
+  rawRanges.sort((a, b) => a.start - b.start || a.end - b.end)
+  const first = rawRanges[0]
+  if (first === undefined) return []
+  const merged: SessionSearchMatchRange[] = [first]
+  for (let i = 1; i < rawRanges.length; i += 1) {
+    const next = rawRanges[i]
+    const prev = merged[merged.length - 1]
+    if (next === undefined || prev === undefined) continue
+    if (next.start <= prev.end) {
+      merged[merged.length - 1] = { start: prev.start, end: Math.max(prev.end, next.end) }
+    } else {
+      merged.push(next)
+    }
+  }
+  return merged
+}
+
+/** Normalize a remote search item into a complete `SessionSearchMatch` record. */
+function resolveBestMatch(item: SessionSearchResultItem, fallbackTime: number): SessionSearchMatch {
+  if (item.bestMatch !== undefined) return item.bestMatch
+  return {
+    seq: 0,
+    eventType: 'message',
+    time: fallbackTime,
+    snippet: item.snippet,
+    ...(item.matchRanges === undefined ? {} : { matchRanges: item.matchRanges }),
+  }
+}
+
+/**
  * Merge immediate title/Workspace/Session id substring matches with ranked Host content
- * matches. Local rows lead newest-first, content-only rows retain backend
- * order, and duplicate sessions receive the backend snippet in place.
+ * matches. All deduplicated matches are ordered newest-first by `updatedAt` (with Session
+ * identity tie-break), and duplicate sessions are promoted in place from `title` to `both`.
  * @param list - session metadata authority.
  * @param workspaces - Workspace membership and display labels.
  * @param query - caller text; surrounding whitespace is ignored.
@@ -529,6 +686,7 @@ export function deriveFlat(
  * @param statuses - unified UI status by Session.
  * @param content - ranked Host content-search page.
  * @param limit - protocol-owned maximum merged row count.
+ * @param filter - optional ephemeral Workspace and `sourceKind` filters.
  * @returns bounded deduplicated flat rows and a refine-query hint bit.
  */
 export function deriveSearchResults(
@@ -540,14 +698,19 @@ export function deriveSearchResults(
   statuses: SessionStatuses,
   content: { items: readonly SessionSearchResultItem[]; hasMore: boolean },
   limit: number,
+  filter?: { readonly workspaceId?: WorkspaceId | undefined; readonly sourceKind?: string | undefined },
 ): SearchResultSet {
   const q = query.trim().toLowerCase()
   if (q === '') return { items: [], hasMore: false }
-  const archived = new Set(archivedSessionIds)
-  const current = mainSessionId(list)
+  const archivedSet = new Set(archivedSessionIds)
+  const scope = archivedFilterToSearchScope(archivedFilter)
 
   const workspaceBySession = new Map<SessionId, string>()
+  let workspaceSessionIds: Set<SessionId> | undefined
   for (const workspace of workspaces) {
+    if (filter?.workspaceId !== undefined && workspace.workspaceId === filter.workspaceId) {
+      workspaceSessionIds = new Set(workspace.sessionIds)
+    }
     for (const sessionId of workspace.sessionIds) {
       if (!workspaceBySession.has(sessionId)) workspaceBySession.set(sessionId, workspace.title)
     }
@@ -558,46 +721,62 @@ export function deriveSearchResults(
   for (const item of content.items) {
     if (!contentBySession.has(item.sessionId)) contentBySession.set(item.sessionId, item)
   }
+  const scopeContext: MatchesSearchScopeContext = {
+    archivedSet,
+    workspaceSessionIds,
+    filter: {
+      scope,
+      workspaceId: filter?.workspaceId,
+      sourceKind: filter?.sourceKind,
+    },
+    sourceKindOf: summary => contentBySession.get(summary.id)?.sourceKind ?? inferSessionSourceKind(summary),
+  }
 
-  const local: SessionSummary[] = []
+  const localIds = new Set<SessionId>()
+  const matchedIds = new Set<SessionId>()
   for (const id of list.ids) {
     const summary = list.byId[id]
-    // Blank placeholders never match a query (their canonical title displays
-    // localized, so matching it would tie search to one language).
-    if (summary === undefined || summary.blank || !sessionVisible(summary, current, archived, archivedFilter)) continue
+    if (summary === undefined || !matchesSearchScope(summary, scopeContext)) continue
     if (
       sessionTitle(summary).toLowerCase().includes(q)
       || labelOf(summary).toLowerCase().includes(q)
       || summary.id.toLowerCase().includes(q)
     ) {
-      local.push(summary)
+      localIds.add(summary.id)
+      matchedIds.add(summary.id)
     }
   }
-  const localById = new Map(local.map(summary => [summary.id, summary]))
-  const orderedLocal = orderByRecency(local.map(summary => summary.id), list.byId)
-    .map(id => localById.get(id) as SessionSummary)
-
-  const ordered: SessionSummary[] = []
-  const included = new Set<SessionId>()
-  const include = (summary: SessionSummary): void => {
-    if (included.has(summary.id)) return
-    included.add(summary.id)
-    ordered.push(summary)
-  }
-  for (const summary of orderedLocal) include(summary)
   for (const item of content.items) {
     const summary = list.byId[item.sessionId]
-    if (summary !== undefined && !summary.blank && sessionVisible(summary, current, archived, archivedFilter)) include(summary)
+    if (summary !== undefined && matchesSearchScope(summary, scopeContext)) {
+      matchedIds.add(summary.id)
+    }
   }
+  const ordered = orderByRecency([...matchedIds], list.byId).flatMap((id) => {
+    const summary = list.byId[id]
+    return summary === undefined ? [] : [summary]
+  })
 
   return {
     items: ordered.slice(0, limit).map((summary) => {
-      const match = contentBySession.get(summary.id)
+      const remoteItem = contentBySession.get(summary.id)
       const status = statuses.get(summary.id)
       const pendingInteraction = visiblePendingKind(status?.pendingInteraction?.kind)
+      const title = sessionTitle(summary)
+      const isLocal = localIds.has(summary.id)
+      const titleRanges = isLocal ? findTitleMatchRanges(title, query) : []
+      const sourceKind = remoteItem?.sourceKind ?? inferSessionSourceKind(summary)
+      const bestMatch = remoteItem === undefined ? undefined : resolveBestMatch(remoteItem, summary.updatedAt)
+      const matchCount = remoteItem === undefined ? 0 : Math.max(1, remoteItem.matchCount ?? 1)
+      const matchRanges = bestMatch?.matchRanges ?? remoteItem?.matchRanges
+      const match: SearchResultMatch = bestMatch === undefined
+        ? { kind: 'title', titleRanges, matchCount: 0 }
+        : isLocal
+          ? { kind: 'both', titleRanges, bestMatch, matchCount }
+          : { kind: 'body', bestMatch, matchCount }
       return {
         id: summary.id,
-        title: sessionTitle(summary),
+        title,
         workspace: labelOf(summary),
         running: status?.running ?? summary.running,
         runningSubagentCount: runningChildCount(list, summary.id, statuses),
@@ -605,8 +784,13 @@ export function deriveSearchResults(
           ? {}
           : { pendingInteraction }),
         completed: status?.completionUnread === true,
-        archived: archived.has(summary.id),
-        ...match === undefined ? {} : { snippet: match.snippet },
+        archived: archivedSet.has(summary.id),
+        ...(remoteItem === undefined ? {} : { snippet: bestMatch?.snippet ?? remoteItem.snippet }),
+        match,
+        matchCount,
+        ...(matchRanges === undefined ? {} : { matchRanges }),
+        ...(bestMatch === undefined ? {} : { bestMatch }),
+        sourceKind,
       }
     }),
     hasMore: content.hasMore || ordered.length > limit,

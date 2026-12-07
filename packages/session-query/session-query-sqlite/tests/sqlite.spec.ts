@@ -1,9 +1,9 @@
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context, type Fiber } from '@deepseek-ai/cordis'
 import { DatabaseSync } from 'node:sqlite'
-import { chmod, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import SessionStore, { SessionLogOffset, SessionSeq, SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session'
@@ -24,6 +24,7 @@ import type {
 } from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SqliteSessionQueryEngine, {
+  SESSION_QUERY_SQLITE_PATH_KEY,
   SESSION_QUERY_SQLITE_SCHEMA_VERSION,
 } from '@deepseek-ai/dsh-session-query-sqlite'
 import {
@@ -419,10 +420,16 @@ describe('SQLite session search', () => {
         },
       },
       { type: 'user/message', seq: SessionSeq(2), time: 12, data: createUserMessage({
-        content: [{ type: 'text', text: 'needle summary' }], source: { kind: 'test' },
+        content: [{ type: 'text', text: 'needle summary' }], source: { kind: 'user' },
       }), surfaceOp: { op: 'replace', startSeq: SessionSeq(0), endSeq: SessionSeq(0) }, sourceEventSeqs: [SessionSeq(0)] },
       { type: 'turn/end', seq: SessionSeq(3), time: 13, data: { turn: 1, reason: { kind: 'error', error: { message: 'needle failure', code: 'UNKNOWN' } } } },
     ]
+    ctx.sessionQuery.registerEventExtractor('turn/end', {
+      version: '1',
+      extract: event => event.type === 'turn/end' && event.data.reason.kind === 'error'
+        ? event.data.reason.error.message
+        : '',
+    })
     ctx.sessions.create(SessionId('a'), { seed: events, meta: { cwd: '/a', parentSession: parent, createdAt: 20 } })
     ctx.sessions.create(SessionId('b'), { seed: messageEvents('needle peer', 12), meta: { createdAt: 20 } })
 
@@ -737,16 +744,16 @@ describe('SQLite session search', () => {
     // Each clause is below the ceiling; combined with its sibling and fixed
     // query bindings, the complete statement is not portable.
     const halfPortableLimit = 16_383
-    const ids = Array.from(
+    const cwds = Array.from(
       { length: halfPortableLimit },
-      (_, index) => SessionId(`binding-${index}`),
+      (_, index) => `/binding-${index}`,
     )
     const types = Array.from({ length: halfPortableLimit }, () => 'user/message' as const)
     const surfaces = Array.from({ length: halfPortableLimit }, () => 'current' as const)
 
     await expect(ctx.sessionQuery.searchSessions({
       query: 'needle',
-      sessionFilters: [{ kind: 'id', values: ids }],
+      sessionFilters: [{ kind: 'cwd', values: cwds }],
       eventFilters: [{ kind: 'type', values: types }],
     })).rejects.toThrow(expectCode('SESSION_QUERY_INVALID_FILTER'))
     await expect(ctx.sessionQuery.searchEvents({
@@ -759,16 +766,28 @@ describe('SQLite session search', () => {
     })).rejects.toThrow(expectCode('SESSION_QUERY_INVALID_FILTER'))
   })
 
-  it('rejects one 125,000-value filter list with a typed error', async () => {
+  it('pushes down oversized id filters via temp.allowed_sessions without truncation while rejecting oversized non-id lists', async () => {
     const ctx = await liveContext()
+    const target = ctx.sessions.create(SessionId('oversized-target'), { seed: messageEvents('needle') })
     const ids = Array.from(
-      { length: 125_000 },
+      { length: 40_000 },
       (_, index) => SessionId(`oversized-binding-${index}`),
     )
+    ids.push(target.id)
 
-    await expect(ctx.sessionQuery.searchSessions({
+    const result = await ctx.sessionQuery.searchSessions({
       query: 'needle',
       sessionFilters: [{ kind: 'id', values: ids }],
+    })
+    expect(result.items.map(item => item.header.id)).toEqual([target.id])
+
+    const cwds = Array.from(
+      { length: 125_000 },
+      (_, index) => `/oversized-cwd-${index}`,
+    )
+    await expect(ctx.sessionQuery.searchSessions({
+      query: 'needle',
+      sessionFilters: [{ kind: 'cwd', values: cwds }],
     })).rejects.toThrow(expectCode('SESSION_QUERY_INVALID_FILTER'))
   })
 })
@@ -1881,5 +1900,617 @@ describe('SQLite schema, cancellation, and real persistence integration', () => 
     expect(openB).toHaveBeenCalledTimes(1)
     await searchB.dispose()
     await persistenceB.dispose()
+  })
+})
+
+describe('SQLite Schema v10, CJK terms, locking, tombstones, and incremental cold build', () => {
+  it('resolves path with launcherSessionQueryPath ?? config.path ?? ":memory:" priority', async () => {
+    expect(SESSION_QUERY_SQLITE_PATH_KEY).toBe('launcherSessionQueryPath')
+    const launcherPath = await temporaryPath('launcher.sqlite')
+    const configPath = await temporaryPath('config.sqlite')
+
+    const ctxLauncher = new Context()
+    await ctxLauncher.plugin(SessionStore)
+    ctxLauncher.provide(SESSION_QUERY_SQLITE_PATH_KEY, launcherPath)
+    const engineLauncher = new SqliteSessionQueryEngine(ctxLauncher, { path: configPath, openAt: 'never' })
+    expect(engineLauncher.config.path).toBe(launcherPath)
+
+    const ctxFallback = new Context()
+    await ctxFallback.plugin(SessionStore)
+    const engineFallback = new SqliteSessionQueryEngine(ctxFallback, { openAt: 'never' })
+    expect(engineFallback.config.path).toBe(':memory:')
+  })
+
+  it('falls back to :memory: with a warn log and no orphan sqlite files on lock contention', async () => {
+    const dbPath = await temporaryPath('contended.sqlite')
+    const dir = dirname(dbPath)
+    const ctx1 = new Context()
+    await ctx1.plugin(SessionStore)
+    const fiber1 = await ctx1.plugin(SqliteSessionQueryEngine, { path: dbPath, openAt: 'startup' })
+    try {
+      const ctx2 = new Context()
+      await ctx2.plugin(SessionStore)
+      const warnSpy = vi.spyOn(ctx2.logger, 'warn').mockImplementation(() => {})
+      const fiber2 = await ctx2.plugin(SqliteSessionQueryEngine, { path: dbPath, openAt: 'startup' })
+      try {
+        expect(warnSpy).toHaveBeenCalled()
+        ctx2.sessions.create(SessionId('mem-fallback'), { seed: messageEvents('contended needle') })
+        await expect(ctx2.sessionQuery.searchSessions({ query: 'contended needle' }))
+          .resolves.toMatchObject({ items: [{ header: { id: SessionId('mem-fallback') } }] })
+
+        // Verify no orphan temporary sqlite files were created in the directory
+        const files = await readdir(dir)
+        const extraSqlite = files.filter(name => name.endsWith('.sqlite') && name !== 'contended.sqlite')
+        expect(extraSqlite).toEqual([])
+      } finally {
+        warnSpy.mockRestore()
+        await fiber2.dispose()
+      }
+    } finally {
+      await fiber1.dispose()
+    }
+  })
+
+  it('supports CJK single-char recall, mixed terms, pre-pagination dsh_phrase_match, UTF-16 matchRanges, and queryMode cursor isolation', async () => {
+    const ctx = await liveContext({ path: ':memory:', defaultLimit: 2, maxLimit: 10 })
+    // Decoy sessions containing the words out of order for quoted phrase verification
+    for (let i = 0; i < 5; i += 1) {
+      ctx.sessions.create(SessionId(`decoy-${i}`), {
+        seed: messageEvents('会话 干扰词 delete 干扰词 记录', 100 + i),
+        meta: { createdAt: 100 + i },
+      })
+    }
+    // Target session containing the exact quoted mixed phrase + single CJK char
+    const exact = ctx.sessions.create(SessionId('exact-phrase'), {
+      seed: [
+        ...messageEvents('前置 会话delete记录 后置', 50),
+        {
+          type: 'user/message',
+          seq: SessionSeq(1),
+          time: 51,
+          data: createUserMessage({
+            content: [{ type: 'text', text: '另一条 会话delete记录 命中' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+      ],
+      meta: { createdAt: 50, origin: 'subagent' },
+    })
+    // Single-char CJK target
+    const singleCjk = ctx.sessions.create(SessionId('single-cjk'), {
+      seed: messageEvents('请先删掉缓存', 10),
+      meta: { createdAt: 10 },
+    })
+
+    // Single-char CJK recall via cjk_chars (zero truncation)
+    const singleRes = await ctx.sessionQuery.searchSessions({ query: '删', queryMode: 'terms' })
+    expect(singleRes.items.map(item => item.header.id)).toEqual([singleCjk.id])
+    expect(singleRes.items[0]?.bestMatch.matchRanges?.map(
+      r => singleRes.items[0]!.bestMatch.snippet.slice(r.start, r.end),
+    )).toEqual(['删'])
+
+    // Quoted mixed phrase must filter out decoys BEFORE ranked/LIMIT in both searchSessions & searchEvents
+    const phraseSessions = await ctx.sessionQuery.searchSessions({
+      query: '"会话delete记录"',
+      queryMode: 'terms',
+      limit: 2,
+    })
+    expect(phraseSessions.items.map(item => item.header.id)).toEqual([exact.id])
+    expect(phraseSessions.items[0]?.matchCount).toBe(2)
+    expect(phraseSessions.items[0]?.header.origin).toBe('subagent')
+    expect(phraseSessions.nextCursor).toBeUndefined()
+
+    const phraseEvents = await ctx.sessionQuery.searchEvents({
+      sessionId: exact.id,
+      query: '"会话delete记录"',
+      queryMode: 'terms',
+      limit: 1,
+    })
+    expect(phraseEvents.items).toHaveLength(1)
+    expect(phraseEvents.nextCursor).toBeDefined()
+    if (phraseEvents.nextCursor === undefined) throw new Error('expected nextCursor')
+    expect(phraseEvents.session.origin).toBe('subagent')
+
+    // Switching queryMode with an existing cursor must reject with SESSION_QUERY_INVALID_CURSOR
+    await expect(ctx.sessionQuery.searchEvents({
+      sessionId: exact.id,
+      query: '"会话delete记录"',
+      queryMode: 'phrase',
+      limit: 1,
+      cursor: phraseEvents.nextCursor,
+    })).rejects.toThrow(expectCode('SESSION_QUERY_INVALID_CURSOR'))
+  })
+
+  it('rebuilds persisted and live indexes when registerEventExtractor registers, updates version, or unregisters', async () => {
+    const dbPath = await temporaryPath('extractor-rebuild.sqlite')
+    const meta = header('ext-session', 10)
+    const events: SessionEvent[] = [
+      { type: 'turn/end', seq: SessionSeq(0), time: 10, data: { turn: 1, reason: { kind: 'error', error: { message: 'alpha-custom', code: 'E' } } } },
+    ]
+    TestPersistence.reset([{ meta, events }])
+    const ctx = await liveContext({ path: dbPath })
+    await ctx.plugin(TestPersistence)
+
+    // By default turn/end is NOT indexed
+    await expect(ctx.sessionQuery.searchSessions({ query: 'alpha-custom' })).resolves.toEqual({ items: [] })
+
+    // Register v1 extractor -> automatically triggers rebuild and indexes it
+    const disposeV1 = ctx.sessionQuery.registerEventExtractor('turn/end', {
+      version: '1',
+      extract: event => event.type === 'turn/end' && event.data.reason.kind === 'error'
+        ? event.data.reason.error.message
+        : '',
+    })
+    await expect(ctx.sessionQuery.searchSessions({ query: 'alpha-custom' }))
+      .resolves.toMatchObject({ items: [{ header: { id: meta.id } }] })
+
+    // Upgrade to v2 with different extracted text -> triggers rebuild
+    const disposeV2 = ctx.sessionQuery.registerEventExtractor('turn/end', {
+      version: '2',
+      extract: () => 'beta-v2-extracted',
+    })
+    await expect(ctx.sessionQuery.searchSessions({ query: 'beta-v2-extracted' }))
+      .resolves.toMatchObject({ items: [{ header: { id: meta.id } }] })
+    await expect(ctx.sessionQuery.searchSessions({ query: 'alpha-custom' })).resolves.toEqual({ items: [] })
+
+    // Unregister v2 -> triggers rebuild and removes custom indexed docs
+    disposeV1()
+    disposeV2()
+    await expect(ctx.sessionQuery.searchSessions({ query: 'beta-v2-extracted' })).resolves.toEqual({ items: [] })
+  })
+
+  it('honors workspace/session-purge-derived and workspaceRegistry.getSessionDeleteState tombstones', async () => {
+    const tombstoned = new Set<SessionIdType>()
+    const ctx = await liveContext()
+    ctx.provide('workspaceRegistry', {
+      getSessionDeleteState: (id: SessionIdType) => tombstoned.has(id) ? 'deleting' : undefined,
+    } as never)
+    const s1 = ctx.sessions.create(SessionId('live-purge'), { seed: messageEvents('purge-target') })
+    await expect(ctx.sessionQuery.searchSessions({ query: 'purge-target' }))
+      .resolves.toMatchObject({ items: [{ header: { id: s1.id } }] })
+
+    // Mark tombstoned and emit workspace/session-purge-derived
+    tombstoned.add(s1.id)
+    await ctx.parallel('workspace/session-purge-derived', { sessionId: s1.id })
+    await expect(ctx.sessionQuery.searchSessions({ query: 'purge-target' })).resolves.toEqual({ items: [] })
+    await expect(ctx.sessionQuery.searchEvents({ sessionId: s1.id, query: 'purge-target' }))
+      .rejects.toThrow(expectCode('SESSION_QUERY_SESSION_NOT_FOUND'))
+  })
+
+  it('pauses cold build after 1.5s budget, omits nextCursor, skips persistentDeletes until full pass completes', async () => {
+    // Seed 60 persisted sessions (> COLD_BUILD_BATCH_SIZE = 50) plus one stale indexed session
+    const entries = Array.from({ length: 60 }, (_, i) => ({
+      meta: header(`cold-${String(i).padStart(3, '0')}`, 1_000 + i),
+      events: messageEvents(`cold-needle item-${i}`, 1_000 + i),
+    }))
+    const stale = header('stale-to-delete', 500)
+    TestPersistence.reset([
+      { meta: stale, events: messageEvents('stale-only-marker', 500) },
+      ...entries,
+    ])
+    const ctx = await liveContext({ path: ':memory:', defaultLimit: 10, maxLimit: 100 })
+    await ctx.plugin(TestPersistence)
+
+    // First index only `stale` so it exists in persisted_sessions
+    TestPersistence.reset([{ meta: stale, events: messageEvents('stale-only-marker', 500) }])
+    await expect(ctx.sessionQuery.searchSessions({ query: 'stale-only-marker' }))
+      .resolves.toMatchObject({ items: [{ header: { id: stale.id } }] })
+
+    // Now replace persistence with the 60 new cold sessions (stale is deleted from persistence)
+    TestPersistence.reset(entries)
+
+    // Simulate Date.now() jumping past 1500ms mid-batch after 10 sessions (< COLD_BUILD_BATCH_SIZE = 50)
+    let nowCalls = 0
+    const baseNow = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
+      nowCalls += 1
+      return nowCalls <= 10 ? baseNow : baseNow + 2_000
+    })
+    try {
+      const partial = await ctx.sessionQuery.searchSessions({ query: 'cold-needle', limit: 5 })
+      expect(partial.indexing).toEqual({ indexedSessions: 10, totalSessions: 60 })
+      expect(partial.nextCursor).toBeUndefined()
+      expect(partial.items).toHaveLength(5)
+      // Newest-first order (createdAt DESC): cold-059 must be indexed first
+      expect(partial.items[0]?.header.createdAt).toBeGreaterThanOrEqual(1_050)
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    // While paused, stale-only-marker must NOT have been deleted yet; now finish the remaining 10 sessions
+    const complete = await ctx.sessionQuery.searchSessions({ query: 'cold-needle', limit: 5 })
+    expect(complete.indexing).toBeUndefined()
+    expect(complete.nextCursor).toBeDefined()
+    expect(complete.items).toHaveLength(5)
+
+    // After full pass completes, persistentDeletes has removed `stale`
+    await expect(ctx.sessionQuery.searchSessions({ query: 'stale-only-marker' }))
+      .resolves.toEqual({ items: [] })
+  })
+
+  it('prioritizes searchEvents target session ahead of newer cold entries so 1.5s budget pause does not misreport NOT_FOUND', async () => {
+    // 60 cold sessions (> COLD_BUILD_BATCH_SIZE = 50): cold-000 is the oldest (createdAt = 1000)
+    // and would normally fall outside the first 50-session batch.
+    const entries = Array.from({ length: 60 }, (_, i) => ({
+      meta: header(`prio-${String(i).padStart(3, '0')}`, 1_000 + i),
+      events: messageEvents(i === 0 ? 'oldest-priority-needle' : `filler-body-${i}`, 1_000 + i),
+    }))
+    TestPersistence.reset(entries)
+    const ctx = await liveContext({ path: ':memory:', defaultLimit: 10, maxLimit: 100 })
+    await ctx.plugin(TestPersistence)
+
+    let nowCalls = 0
+    const baseNow = Date.now()
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
+      nowCalls += 1
+      return nowCalls === 1 ? baseNow : baseNow + 2_000
+    })
+    try {
+      const result = await ctx.sessionQuery.searchEvents({
+        sessionId: SessionId('prio-000'),
+        query: 'oldest-priority-needle',
+      })
+      expect(result.session.id).toBe(SessionId('prio-000'))
+      expect(result.items).toHaveLength(1)
+      expect(result.items[0]?.sessionId).toBe(SessionId('prio-000'))
+      expect(result.items[0]?.snippet).toContain('oldest-priority-needle')
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it('excludes system-injected user/message sources from indexing and matchCount while keeping user messages and rebuilding stale on-disk indexes', async () => {
+    const dbPath = await temporaryPath('user-source-filter.sqlite')
+    const meta = header('user-source-filter', 100)
+    const events: SessionEvent[] = [
+      {
+        type: 'user/message',
+        seq: SessionSeq(0),
+        time: 100,
+        data: createUserMessage({
+          content: [{ type: 'text', text: 'SharedToken time-context-only' }],
+          source: { kind: 'time-context' },
+        }),
+        surfaceOp: 'append',
+      },
+      {
+        type: 'user/message',
+        seq: SessionSeq(1),
+        time: 101,
+        data: createUserMessage({
+          content: [{ type: 'text', text: 'SharedToken agent-instructions-only' }],
+          source: { kind: 'agent-instructions', form: 'instructions', changes: [] },
+        }),
+        surfaceOp: 'append',
+      },
+      {
+        type: 'user/message',
+        seq: SessionSeq(2),
+        time: 102,
+        data: createUserMessage({
+          content: [{ type: 'text', text: 'SharedToken real-user-message' }],
+          source: { kind: 'user' },
+        }),
+        surfaceOp: 'append',
+      },
+    ]
+    TestPersistence.reset([{ meta, events }])
+
+    const ctx1 = await liveContext({ path: dbPath })
+    await ctx1.plugin(TestPersistence)
+
+    await expect(ctx1.sessionQuery.searchSessions({ query: 'time-context-only' })).resolves.toEqual({ items: [] })
+    await expect(ctx1.sessionQuery.searchSessions({ query: 'agent-instructions-only' })).resolves.toEqual({ items: [] })
+
+    const sharedHits = await ctx1.sessionQuery.searchSessions({ query: 'SharedToken' })
+    expect(sharedHits.items).toHaveLength(1)
+    expect(sharedHits.items[0]?.header.id).toBe(meta.id)
+    expect(sharedHits.items[0]?.matchCount).toBe(1)
+    expect(sharedHits.items[0]?.bestMatch.seq).toBe(SessionSeq(2))
+    expect(sharedHits.items[0]?.bestMatch.snippet).toContain('real-user-message')
+
+    const eventHits = await ctx1.sessionQuery.searchEvents({ sessionId: meta.id, query: 'SharedToken' })
+    expect(eventHits.items).toHaveLength(1)
+    expect(eventHits.items[0]?.seq).toBe(SessionSeq(2))
+
+    // Simulate a pre-fix on-disk SQLite database with the old extractor_registry_epoch
+    // (without the |user-source-v1 suffix) and a polluted time-context row in persisted_docs.
+    const { DatabaseSync } = await import('node:sqlite')
+    await (ctx1.sessionQuery as SqliteSessionQueryEngine).close()
+    const rawDb = new DatabaseSync(dbPath)
+    try {
+      rawDb.prepare('UPDATE search_state SET extractor_registry_epoch = ? WHERE singleton = 1')
+        .run(ctx1.sessionQuery.extractorRegistryEpoch)
+      rawDb.prepare(`
+        INSERT INTO persisted_docs (text, cjk_grams, cjk_chars, session_id, seq, type, time, surface, codepoint_length)
+        VALUES (?, '', '', ?, 0, 'user/message', 100, 'current', 29)
+      `).run('SharedToken time-context-only', meta.id)
+    } finally {
+      rawDb.close()
+    }
+
+    // Reopening on the same path must detect the epoch mismatch, rebuild, and purge polluted rows.
+    const ctx2 = await liveContext({ path: dbPath })
+    await ctx2.plugin(TestPersistence)
+    await expect(ctx2.sessionQuery.searchSessions({ query: 'time-context-only' })).resolves.toEqual({ items: [] })
+    const rebuiltHits = await ctx2.sessionQuery.searchSessions({ query: 'SharedToken' })
+    expect(rebuiltHits.items).toHaveLength(1)
+    expect(rebuiltHits.items[0]?.matchCount).toBe(1)
+    expect(rebuiltHits.items[0]?.bestMatch.seq).toBe(SessionSeq(2))
+  })
+
+  it('excludes tool-call-only assistant/message blocks from indexing and matchCount while keeping text blocks', async () => {
+    const ctx = await liveContext({ path: ':memory:' })
+    const session = ctx.sessions.create(SessionId('assistant-text-only'), {
+      seed: [
+        {
+          type: 'assistant/message',
+          seq: SessionSeq(0),
+          time: 100,
+          data: {
+            turn: 1,
+            step: 1,
+            stream: [],
+            message: createAssistantMessage({
+              content: [
+                {
+                  type: 'tool-call',
+                  id: ToolCallId('tc-1'),
+                  name: 'read_file',
+                  arguments: '{"path":"ToolCallOnlyToken"}',
+                },
+              ],
+              source: { provider: 'test', model: 'test' },
+            }),
+          },
+          surfaceOp: 'append',
+        },
+        {
+          type: 'assistant/message',
+          seq: SessionSeq(1),
+          time: 101,
+          data: {
+            turn: 1,
+            step: 2,
+            stream: [],
+            message: createAssistantMessage({
+              content: [
+                {
+                  type: 'tool-call',
+                  id: ToolCallId('tc-2'),
+                  name: 'grep',
+                  arguments: '{"pattern":"MixedSharedToken"}',
+                },
+                {
+                  type: 'text',
+                  text: 'Assistant reply with MixedSharedToken',
+                },
+              ],
+              source: { provider: 'test', model: 'test' },
+            }),
+          },
+          surfaceOp: 'append',
+        },
+      ],
+      meta: { createdAt: 100 },
+    })
+
+    // Tool-call-only assistant/message must NOT be indexed
+    await expect(ctx.sessionQuery.searchSessions({ query: 'ToolCallOnlyToken' }))
+      .resolves.toEqual({ items: [] })
+    await expect(ctx.sessionQuery.searchSessions({ query: 'read_file' }))
+      .resolves.toEqual({ items: [] })
+
+    // Assistant/message with text block IS indexed, and tool-call-only does not inflate matchCount
+    const hits = await ctx.sessionQuery.searchSessions({ query: 'MixedSharedToken' })
+    expect(hits.items).toHaveLength(1)
+    expect(hits.items[0]?.header.id).toBe(session.id)
+    expect(hits.items[0]?.matchCount).toBe(1)
+    expect(hits.items[0]?.bestMatch.seq).toBe(SessionSeq(1))
+    expect(hits.items[0]?.bestMatch.snippet).toBe('Assistant reply with MixedSharedToken')
+
+    // Tool-call name on the mixed assistant/message is also not indexed
+    await expect(ctx.sessionQuery.searchSessions({ query: 'grep' }))
+      .resolves.toEqual({ items: [] })
+  })
+
+  it('reuses existing on-disk index without rebuilding when openAt=first-search registers the same extractor before first search', async () => {
+    const dbPath = await temporaryPath('first-search-extractor-reuse.sqlite')
+    const meta = header('first-search-reuse', 100)
+    const events: SessionEvent[] = [
+      {
+        type: 'user/message',
+        seq: SessionSeq(0),
+        time: 100,
+        data: createUserMessage({
+          content: [{ type: 'text', text: 'ColdStartReuseNeedle' }],
+          source: { kind: 'user' },
+        }),
+        surfaceOp: 'append',
+      },
+    ]
+    TestPersistence.reset([{ meta, events }])
+
+    // First boot: register extractor, index persisted session, and close.
+    const ctx1 = await liveContext({ path: dbPath, openAt: 'first-search' })
+    await ctx1.plugin(TestPersistence)
+    ctx1.sessionQuery.registerEventExtractor('custom/cold-reuse', { version: '1', extract: () => '' })
+    const firstHits = await ctx1.sessionQuery.searchSessions({ query: 'ColdStartReuseNeedle' })
+    expect(firstHits.items).toHaveLength(1)
+    expect(TestPersistence.reads.get(meta.id)).toBe(1)
+    await ctx1.fiber.dispose()
+
+    // Second cold boot: register the exact same extractor BEFORE _open() runs on first search.
+    const ctx2 = await liveContext({ path: dbPath, openAt: 'first-search' })
+    await ctx2.plugin(TestPersistence)
+    ctx2.sessionQuery.registerEventExtractor('custom/cold-reuse', { version: '1', extract: () => '' })
+
+    const secondHits = await ctx2.sessionQuery.searchSessions({ query: 'ColdStartReuseNeedle' })
+    expect(secondHits.items).toHaveLength(1)
+    expect(secondHits.items[0]?.header.id).toBe(meta.id)
+    // Must reuse the existing persisted index with 0 additional cold reads and 0 rebuilds.
+    expect(TestPersistence.reads.get(meta.id)).toBe(1)
+  })
+
+  it('orders searchSessions newest-first by latest matching event time before BM25/matchCount for terms and phrase modes', async () => {
+    const ctx = await liveContext({ path: ':memory:' })
+
+    const older = ctx.sessions.create(SessionId('older-more-matches'), {
+      seed: [
+        {
+          type: 'user/message',
+          seq: SessionSeq(0),
+          time: 100,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'NewestSortNeedle NewestSortNeedle' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+        {
+          type: 'user/message',
+          seq: SessionSeq(1),
+          time: 100,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'NewestSortNeedle' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+        {
+          type: 'user/message',
+          seq: SessionSeq(2),
+          time: 100,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'NewestSortNeedle' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+      ],
+      meta: { createdAt: 100 },
+    })
+
+    const newer = ctx.sessions.create(SessionId('newer-single-match'), {
+      seed: [
+        {
+          type: 'user/message',
+          seq: SessionSeq(0),
+          time: 500,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'A much longer message mentioning NewestSortNeedle once at the end' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+      ],
+      meta: { createdAt: 500 },
+    })
+
+    const termsResult = await ctx.sessionQuery.searchSessions({
+      query: 'NewestSortNeedle',
+      queryMode: 'terms',
+    })
+    expect(termsResult.items.map(item => item.header.id)).toEqual([newer.id, older.id])
+    expect(termsResult.items[0]?.matchCount).toBe(1)
+    expect(termsResult.items[1]?.matchCount).toBe(3)
+    expect(termsResult.items[1]?.bestMatch.seq).toBe(SessionSeq(0))
+
+    const phraseResult = await ctx.sessionQuery.searchSessions({
+      query: 'NewestSortNeedle',
+      queryMode: 'phrase',
+    })
+    expect(phraseResult.items.map(item => item.header.id)).toEqual([newer.id, older.id])
+    expect(phraseResult.items[0]?.matchCount).toBe(1)
+    expect(phraseResult.items[1]?.matchCount).toBe(3)
+    expect(phraseResult.items[1]?.bestMatch.seq).toBe(SessionSeq(0))
+  })
+
+  it('orders paginated searchSessions by session updatedAt across live and persisted sessions even when newer activity does not match query', async () => {
+    const assertPagedOrder = async (
+      queryMode: 'terms' | 'phrase',
+      mode: 'live' | 'persisted',
+    ): Promise<void> => {
+      const ctx = await liveContext({ path: ':memory:' })
+      const sessionAId = SessionId(`session-a-${mode}-${queryMode}`)
+      const sessionBId = SessionId(`session-b-${mode}-${queryMode}`)
+
+      const sessionAEvents: SessionEvent[] = [
+        {
+          type: 'user/message',
+          seq: SessionSeq(0),
+          time: 100,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'CrossPageSortNeedle appears early' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+        {
+          type: 'user/message',
+          seq: SessionSeq(1),
+          time: 1000,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'Later unrelated activity without target token' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+      ]
+      const sessionBEvents: SessionEvent[] = [
+        {
+          type: 'user/message',
+          seq: SessionSeq(0),
+          time: 500,
+          data: createUserMessage({
+            content: [{ type: 'text', text: 'CrossPageSortNeedle appears at midpoint' }],
+            source: { kind: 'user' },
+          }),
+          surfaceOp: 'append',
+        },
+      ]
+
+      if (mode === 'live') {
+        const nowSpy = vi.spyOn(Date, 'now')
+        try {
+          nowSpy.mockReturnValue(100)
+          ctx.sessions.create(sessionAId, { seed: sessionAEvents, meta: { createdAt: 100 } })
+          nowSpy.mockReturnValue(500)
+          ctx.sessions.create(sessionBId, { seed: sessionBEvents, meta: { createdAt: 500 } })
+        } finally {
+          nowSpy.mockRestore()
+        }
+      } else {
+        TestPersistence.reset([
+          { meta: header(sessionAId, 100), events: sessionAEvents },
+          { meta: header(sessionBId, 500), events: sessionBEvents },
+        ])
+        await ctx.plugin(TestPersistence)
+      }
+
+      const page1 = await ctx.sessionQuery.searchSessions({
+        query: 'CrossPageSortNeedle',
+        queryMode,
+        limit: 1,
+      })
+      expect(page1.items.map(item => item.header.id)).toEqual([sessionAId])
+      expect(page1.nextCursor).toBeDefined()
+      if (page1.nextCursor === undefined) throw new Error('expected nextCursor')
+
+      const page2 = await ctx.sessionQuery.searchSessions({
+        query: 'CrossPageSortNeedle',
+        queryMode,
+        limit: 1,
+        cursor: page1.nextCursor,
+      })
+      expect(page2.items.map(item => item.header.id)).toEqual([sessionBId])
+      expect(page2.nextCursor).toBeUndefined()
+    }
+
+    await assertPagedOrder('terms', 'live')
+    await assertPagedOrder('phrase', 'live')
+    await assertPagedOrder('terms', 'persisted')
+    await assertPagedOrder('phrase', 'persisted')
   })
 })

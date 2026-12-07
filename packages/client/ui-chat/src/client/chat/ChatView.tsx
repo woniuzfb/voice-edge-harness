@@ -7,17 +7,25 @@ import type {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionSearchEventItem } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import {
-  Button, FenceCodeBlock, IconChevronDownOutlineRegular, MarkdownDelegateProvider, Modal,
+  Button, FenceCodeBlock, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular,
+  IconCloseOutlineRegular, MarkdownDelegateProvider, Modal,
   type MarkdownDelegateFenceInfo, type MarkdownMenuTarget,
 } from '@deepseek-ai/dsh-client-ui-primitives'
+import { hasAssistantReplyContent } from '../contract/assistant-content.ts'
+import type { ChatNode } from '../contract/chat-nodes.ts'
 import { isAtOrOutside } from '../contract/group-tree.ts'
 import type { ChatFlowHookContext, ChatViewSlotProps, OpenFileOptions } from '../contract/slots.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
+import { turnProcessAlwaysOpen } from '../contract/turn-process.ts'
 import { markdownLabels } from '../markdown-labels.ts'
+import { turnProcessOpen } from '../stores.ts'
 import { TurnNavigator } from './TurnNavigator.tsx'
 import { mergeTurnRailItems } from './turn-rail-items.ts'
 import { useTextInteraction } from './text-interaction.ts'
+import type { SeqJumpTarget } from './use-chat-navigation.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
 import { fileMediaUrl, resolveWorkspacePath, sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path'
 import css from './ChatView.module.css'
@@ -61,10 +69,11 @@ const MOTION_TAIL_MS = 800
  * ordered business Node crosses the keyed renderer seat.
  */
 export function ChatView({
-  useSession, useChat, useConversation, useSessions, renderSlot,
+  useSession, useChat, useConversation, useSessions, useStore, actions, renderSlot,
   sessionId, openFile, openExternalLink, resolveFilePath, useContextMenu,
   loadOlder, consumeOlder, loadThrough, loadImage, inspectCall, chatScroll, forkAt,
-  usePresentation, useProjection, useInteractionIds, dispatchInteraction, t, fileDrag,
+  usePresentation, useProjection, useInteractionIds, usePendingFocus, consumeFocus, searchEvents,
+  dispatchInteraction, t, fileDrag,
 }: ChatViewSlotProps) {
   const { getTriggerProps } = useContextMenu()
   const getMarkdownTriggerProps = useCallback((target: MarkdownMenuTarget) => getTriggerProps(() => {
@@ -84,7 +93,10 @@ export function ChatView({
     ?? order.map(key => ({ kind: 'node', key: key as NodeKey })), [groupedEntries, order])
   const nodeStore = useChat(s => s.nodes)
   const deferCompletedTurns = usePresentation(policy => policy.collapseTiming === 'next-input')
+  const foldCompletedTurns = usePresentation(policy => policy.foldCompletedTurns)
+  const foldedReplies = usePresentation(policy => policy.foldedReplies)
   const transcriptView = usePresentation(policy => policy.mode)
+  const turnProcesses = useStore(state => state.turnProcesses)
   // The rail's items are accumulated in the Chat snapshot, so this selector is
   // both the data and its change signal: the array identity moves only when a
   // Turn enters, leaves, or changes its preview.
@@ -206,6 +218,60 @@ export function ChatView({
   const deferCollapse = deferCompletedTurns
     && !pendingInputs.some(item => 'requestId' in item && item.placement === 'transcript')
 
+  const resolveSeqTarget = useCallback((seq: SessionSeq): SeqJumpTarget | undefined => {
+    let bestSeq = -Infinity
+    let selected: ChatNode | undefined
+    let selectedIsControl = true
+    for (const key of order) {
+      const node = nodeStore.get(key) as ChatNode | undefined
+      if (node === undefined || node.visibility !== 'visible') continue
+      if (node.anchorSeq > seq) continue
+      const isControl = node.kind === 'turn-process' || node.kind === 'turn-tail'
+      if (node.anchorSeq > bestSeq) {
+        bestSeq = node.anchorSeq
+        selected = node
+        selectedIsControl = isControl
+      } else if (node.anchorSeq === bestSeq && selectedIsControl && !isControl) {
+        selected = node
+        selectedIsControl = false
+      }
+    }
+    if (selected === undefined) return undefined
+    const processPresentation = nodeStore.processSource(selected.key).getSnapshot()
+    const processSpec = processPresentation?.spec
+    const liveProcess = processPresentation !== undefined && !processPresentation.turnClosed
+    const interleavedInput = processPresentation?.hasInterleavedInput === true
+    const alwaysOpen = liveProcess || interleavedInput || turnProcessAlwaysOpen(selected)
+    const bottom = nodeStore.bottomSource(selected.key).getSnapshot()
+    const storedOpen = processSpec !== undefined
+      && turnProcessOpen({ turnProcesses }, processSpec, bottom && deferCollapse)
+    const processOpen = alwaysOpen || storedOpen
+    const processWindowReady = processSpec !== undefined
+      && processPresentation !== undefined
+      && foldCompletedTurns
+      && processPresentation.turn === processSpec.turn
+      && (processPresentation.turnStarted || processPresentation.turnClosed)
+    const replyRow = foldedReplies === 'all'
+      && selected.kind === 'assistant-step'
+      && hasAssistantReplyContent(selected.data.blocks)
+    const processMember = processWindowReady
+      && !replyRow
+      && !isAtOrOutside(selected, 'turn')
+      && selected.anchorSeq >= processSpec.processStartSeq
+      && (liveProcess || processSpec.answerAnchorSeq === null || selected.anchorSeq < processSpec.answerAnchorSeq)
+    if (processMember && !processOpen) {
+      return {
+        nodeKey: selected.key,
+        expandTurnProcess: { turn: processSpec.turn, answerStep: processSpec.answerStep ?? 0 },
+      }
+    }
+    return { nodeKey: selected.key }
+  }, [order, nodeStore, turnProcesses, deferCollapse, foldCompletedTurns, foldedReplies])
+
+  const openTurnProcess = useCallback((turn: number, answerStep: number) => {
+    actions.setTurnProcessOpen(turn, answerStep, true)
+  }, [actions])
+
   const firstKey = order[0]
   const firstSeq = firstKey === undefined ? null : nodeStore.get(firstKey)?.anchorSeq ?? null
   const lastKey = order.at(-1) ?? null
@@ -215,7 +281,7 @@ export function ChatView({
   const scroll = useChatScroll({
     isOpen: openState === 'open',
     order, firstSeq, lastKey, running, loadingOlder, historyLoadStatus, hasMore, chatScroll,
-    loadOlder, consumeOlder, loadThrough, deferCompletedTurns,
+    loadOlder, consumeOlder, loadThrough, resolveSeqTarget, openTurnProcess, deferCompletedTurns,
     lastIsUser: lastKey !== null && nodeStore.get(lastKey)?.kind === 'user',
     steeringId,
     submissionId: visibleSubmissions.at(-1)?.requestId ?? null,
@@ -223,6 +289,77 @@ export function ChatView({
     loadedTurns: turnNavigationItems,
     transcriptView,
   })
+  const pendingFocus = usePendingFocus(focus => focus?.sessionId === sessionId ? focus : null)
+  const [matchJump, setMatchJump] = useState<{
+    readonly query: string
+    readonly hits: readonly SessionSearchEventItem[]
+    readonly activeIndex: number
+    readonly loading: boolean
+  } | null>(null)
+  const matchJumpFocusSeqRef = useRef<number | null>(null)
+  const navigateToSeq = scroll.navigateToSeq
+
+  useEffect(() => {
+    setMatchJump(null)
+    matchJumpFocusSeqRef.current = null
+  }, [sessionId])
+
+  useEffect(() => {
+    if (openState !== 'open' || pendingFocus === null) return
+    const consumed = consumeFocus()
+    if (consumed === null || consumed.sessionId !== sessionId) return
+    navigateToSeq(consumed.focusSeq)
+    const query = consumed.highlightQuery?.trim() ?? ''
+    if (query.length > 0 && searchEvents !== undefined) {
+      matchJumpFocusSeqRef.current = consumed.focusSeq
+      setMatchJump({ query, hits: [], activeIndex: 0, loading: true })
+    }
+  }, [openState, pendingFocus, consumeFocus, sessionId, navigateToSeq, searchEvents])
+
+  const matchJumpQuery = matchJump?.query ?? null
+  useEffect(() => {
+    if (matchJumpQuery === null || searchEvents === undefined) return
+    const controller = new AbortController()
+    void searchEvents({
+      sessionId,
+      query: matchJumpQuery,
+      queryMode: 'terms',
+      limit: 50,
+    }, controller.signal).then((result) => {
+      if (controller.signal.aborted) return
+      if (!result.ok) {
+        setMatchJump(current => current === null || current.query !== matchJumpQuery
+          ? current : { ...current, hits: [], activeIndex: 0, loading: false })
+        return
+      }
+      const sorted = [...result.value.items].sort((left, right) => left.seq - right.seq)
+      const targetSeq = matchJumpFocusSeqRef.current
+      const matchedIndex = targetSeq === null ? 0 : Math.max(0, sorted.findIndex(item => item.seq === targetSeq))
+      setMatchJump(current => current === null || current.query !== matchJumpQuery
+        ? current : { ...current, hits: sorted, activeIndex: matchedIndex, loading: false })
+    }).catch(() => {
+      if (controller.signal.aborted) return
+      setMatchJump(current => current === null || current.query !== matchJumpQuery
+        ? current : { ...current, hits: [], activeIndex: 0, loading: false })
+    })
+    return () => { controller.abort() }
+  }, [sessionId, matchJumpQuery, searchEvents])
+
+  const stepMatchJump = useCallback((delta: -1 | 1) => {
+    setMatchJump((current) => {
+      if (current === null || current.hits.length === 0) return current
+      const nextIndex = (current.activeIndex + delta + current.hits.length) % current.hits.length
+      const hit = current.hits[nextIndex]
+      if (hit !== undefined) navigateToSeq(hit.seq)
+      return { ...current, activeIndex: nextIndex }
+    })
+  }, [navigateToSeq])
+
+  const closeMatchJump = useCallback(() => {
+    matchJumpFocusSeqRef.current = null
+    setMatchJump(null)
+  }, [])
+
   const interactionSurfaceRef = useRef<HTMLDivElement>(null)
   const interactionIds = useInteractionIds(ids => ids)
   const textInteraction = useTextInteraction(scroll.columnRef, interactionSurfaceRef, dispatchInteraction, interactionIds)
@@ -230,6 +367,49 @@ export function ChatView({
 
   return (
     <div className={css.frame}>
+      {matchJump !== null && (
+        <div className={css.searchJumpBar} role="region" aria-label={t('chat.searchJump.label')}>
+          <span className={css.searchJumpQuery}>{matchJump.query}</span>
+          <div className={css.searchJumpActions}>
+            <span className={css.searchJumpCount}>
+              {matchJump.loading
+                ? t('chat.searchJump.searching')
+                : matchJump.hits.length > 0
+                  ? t('chat.searchJump.counter', {
+                    current: matchJump.activeIndex + 1,
+                    total: matchJump.hits.length,
+                  })
+                  : t('chat.searchJump.empty')}
+            </span>
+            <button
+              type="button"
+              className={css.searchJumpButton}
+              aria-label={t('chat.searchJump.previous')}
+              disabled={matchJump.loading || matchJump.hits.length <= 1}
+              onClick={() => { stepMatchJump(-1) }}
+            >
+              <IconChevronUpOutlineRegular />
+            </button>
+            <button
+              type="button"
+              className={css.searchJumpButton}
+              aria-label={t('chat.searchJump.next')}
+              disabled={matchJump.loading || matchJump.hits.length <= 1}
+              onClick={() => { stepMatchJump(1) }}
+            >
+              <IconChevronDownOutlineRegular />
+            </button>
+            <button
+              type="button"
+              className={css.searchJumpButton}
+              aria-label={t('chat.searchJump.close')}
+              onClick={closeMatchJump}
+            >
+              <IconCloseOutlineRegular />
+            </button>
+          </div>
+        </div>
+      )}
       {scroll.initialized && (
         <TurnNavigator
           items={railItems}
@@ -280,6 +460,7 @@ export function ChatView({
             >
               {renderSlot('conversation.chat.flow', {
                 entries, pendingInputs, lastInputTurn, deferCollapse,
+                highlightNodeKey: scroll.highlightNodeKey,
                 cwd, openFile: requestOpenFile, inspectCall, forkAt, loadImage,
               }, { hookContext: flowContext })}
             </MarkdownDelegateProvider>

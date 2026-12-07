@@ -1,33 +1,34 @@
 /**
- * Cross-process write-ownership lock for one session's artifact directory,
- * held for the whole life of a write handle. The arbiter is the kernel:
- * POSIX takes a non-blocking `flock(2)` via native system support on `session.lock`
- * beside the log, and Windows holds a named kernel semaphore derived from
- * that path — never a file lock or handle, so readers, searches, and
- * directory removal proceed freely while the lock is held. Contention maps
- * to `SessionAlreadyOwnedError`; the kernel releases the lock when the
- * holder's descriptor or last object handle closes, including on any process
- * death, so a crashed holder never blocks a successor. A live but wedged
- * holder keeps the lock until its process exits: there is deliberately no
- * expiry that could expropriate a stalled writer whose resumed appends would
- * tear the log.
+ * Cross-process write-ownership lock for one session, held for the whole life
+ * of a write handle or a durable delete. The arbiter is the kernel: POSIX
+ * takes a non-blocking `flock(2)` via native system support on a fixed-length
+ * SHA-256 lock file `<root>/.locks/<sha256(id)>.lock` (69 bytes, `0o700` lock
+ * directory), and Windows holds a named kernel semaphore derived from that
+ * path — never a file lock or handle, so readers, searches, and session
+ * directory removal proceed freely while the lock is held. Keeping lock files
+ * in `<root>/.locks/` decouples their inodes from per-session artifact
+ * directories so deleting a session directory never unlinks its lock file or
+ * forfeits exclusion. Contention maps to `SessionAlreadyOwnedError`; the
+ * kernel releases the lock when the holder's descriptor or last object handle
+ * closes, including on any process death, so a crashed holder never blocks a
+ * successor. A live but wedged holder keeps the lock until its process exits:
+ * there is deliberately no expiry that could expropriate a stalled writer
+ * whose resumed appends would tear the log.
  * A POSIX lock names an inode, not a path, so after locking the holder
  * verifies the locked inode is still the file at the lock path and retries
  * otherwise: an unlinked-and-recreated lock file carries a fresh inode, and
- * a lock on the orphaned one proves nothing. Removing a live session's lock
- * file therefore forfeits exclusion on POSIX (nothing in the harness does
- * so); Windows has no lock file at all. Readers never touch the lock.
- * The lock is acquired at write-open of an existing artifact and, for a
- * created session, only right before its first materializing write — an
- * unmaterialized session has no filesystem footprint. Release never removes
- * the POSIX lock file: every acquired lock belongs to a materialized or
- * materializing session, and the surviving file keeps the stable inode later
- * lockers verify against. The browser worker stubs the native flock entry to
- * immediate success: it is single-process, so the in-process write claim
- * already excludes every writer.
+ * a lock on the orphaned one proves nothing. Release and session deletion
+ * never unlink the POSIX lock file; Windows has no lock file at all. Readers
+ * never touch the lock.
+ * The lock is acquired at write-open of an existing artifact, during durable
+ * session deletion, and for a created session only right before its first
+ * materializing write — an unmaterialized session has no filesystem footprint.
+ * The browser worker stubs the native flock entry to immediate success: it is
+ * single-process, so the in-process write claim already excludes every writer.
  * @module @deepseek-ai/dsh-session-persistence-jsonl/lease
  */
 
+import { createHash } from 'node:crypto'
 import { mkdir, open, stat } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -36,8 +37,29 @@ import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { acquireLockHandleWin32, releaseLockHandleWin32 } from './win32.ts'
 
-/** Base name of the kernel lock file inside a session's directory. */
-export const LEASE_FILENAME = 'session.lock'
+/** Dedicated directory under the persistence root holding per-session lock files. */
+export const LOCKS_DIRNAME = '.locks'
+
+/**
+ * Derive the fixed-length 69-byte lock filename (`<sha256>.lock`) for a
+ * session id, avoiding `ENAMETOOLONG` on long ids and case-insensitive
+ * filesystem collisions.
+ * @param id - the session identity to hash.
+ * @returns the 69-byte filename `<hex-sha256>.lock`.
+ */
+export function leaseFilename(id: SessionId): string {
+  return `${createHash('sha256').update(id).digest('hex')}.lock`
+}
+
+/**
+ * Derive the full lock file path inside the dedicated lock directory.
+ * @param lockDir - the lock directory (typically `<root>/.locks`).
+ * @param id - the session identity.
+ * @returns the absolute or relative path to the session's lock file.
+ */
+export function leasePath(lockDir: string, id: SessionId): string {
+  return join(lockDir, leaseFilename(id))
+}
 
 /** The held kernel lock: a POSIX descriptor or a Win32 semaphore handle. */
 type HeldLock =
@@ -61,17 +83,18 @@ export class SessionWriteLease {
   private constructor(private readonly held: HeldLock) {}
 
   /**
-   * Acquire the session directory's kernel write lock.
-   * @param dir - the session's artifact directory (created if absent).
-   * @param id - the session the lock guards, for error identities.
+   * Acquire the session's kernel write lock inside `lockDir`.
+   * @param lockDir - the dedicated lock directory (created with mode `0o700` if absent).
+   * @param id - the session the lock guards, for hashing the lock filename and error identities.
    * @returns the held lock.
    * @throws {SessionAlreadyOwnedError} while another holder keeps the lock.
    */
-  static async acquire(dir: string, id: SessionId): Promise<SessionWriteLease> {
-    const path = join(dir, LEASE_FILENAME)
-    // Owner-only like materializePosix's directories: the lock may create the
-    // session directory first, and both creators must agree on the mode.
-    await mkdir(dir, { recursive: true, mode: 0o700 })
+  static async acquire(lockDir: string, id: SessionId): Promise<SessionWriteLease> {
+    const path = leasePath(lockDir, id)
+    // Owner-only like materializePosix's directories: the lock directory is
+    // kept outside per-session artifact directories so session deletion never
+    // unlinks the locked inode.
+    await mkdir(lockDir, { recursive: true, mode: 0o700 })
     /* v8 ignore start -- native Windows coverage exercises this platform branch; Linux covers the POSIX peer */
     if (process.platform === 'win32') {
       let handle: number

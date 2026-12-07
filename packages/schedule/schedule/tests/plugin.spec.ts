@@ -613,4 +613,66 @@ describe('Schedule activation and shutdown', () => {
     expect(test.resolve).not.toHaveBeenCalled()
     expect(warning).not.toHaveBeenCalled()
   })
+
+  it('drains target tasks on workspace/session-delete-drain and rejects tombstoned session scheduling and delivery', async () => {
+    const test = await setup()
+    const targetId = SessionId('delete-target')
+    const keepId = SessionId('keep-target')
+    const targetAgent = agentFor(test.ctx, targetId)
+    const keepAgent = agentFor(test.ctx, keepId)
+    await test.ctx.agents.register(targetAgent)
+    await test.ctx.agents.register(keepAgent)
+    test.resolve.mockImplementation(async id => ({ agent: id === keepId ? keepAgent : targetAgent }))
+
+    const tombstoned = new Set<SessionId>()
+    test.ctx.provide('workspaceRegistry', {
+      archivedSessionIds: [],
+      getSessionDeleteState: (id: SessionId) => (tombstoned.has(id) ? 'deleting' : undefined),
+    } as never)
+
+    const targetTask = await test.service.create({
+      title: 'Target reminder',
+      prompt: 'Ping target',
+      timing: { kind: 'after', after_seconds: 60 },
+      target: { kind: 'session', sessionId: targetId },
+    }, targetId)
+    const keepTask = await test.service.create({
+      title: 'Keep reminder',
+      prompt: 'Ping keep',
+      timing: { kind: 'after', after_seconds: 60 },
+      target: { kind: 'session', sessionId: keepId },
+    }, keepId)
+
+    // Tombstone blocks new schedule creation AND suppresses due delivery in runtime
+    tombstoned.add(targetId)
+    await expect(test.service.create({
+      title: 'Blocked reminder',
+      prompt: 'Should fail',
+      timing: { kind: 'after', after_seconds: 60 },
+      target: { kind: 'session', sessionId: targetId },
+    }, targetId)).rejects.toMatchObject({ code: 'invalid_rule', message: expect.stringContaining('is being deleted') as string })
+
+    await vi.advanceTimersByTimeAsync(65_000)
+    expect(targetAgent.followup).not.toHaveBeenCalled()
+    expect(keepAgent.followup).toHaveBeenCalledOnce()
+
+    // workspace/session-delete-drain removes tasks for targetId while preserving other sessions
+    await test.ctx.parallel('workspace/session-delete-drain', {
+      sessionId: targetId,
+      signal: new AbortController().signal,
+    })
+    const remainingIds = (await test.service.catalog()).map(item => item.id)
+    expect(remainingIds).not.toContain(targetTask.id)
+    expect(remainingIds).toContain(keepTask.id)
+
+    // Aborted drain signal rejects immediately
+    const aborted = new AbortController()
+    aborted.abort(new Error('schedule drain aborted'))
+    await expect(test.ctx.parallel('workspace/session-delete-drain', {
+      sessionId: targetId,
+      signal: aborted.signal,
+    })).rejects.toMatchObject({
+      errors: [expect.objectContaining({ message: 'schedule drain aborted' })],
+    })
+  })
 })

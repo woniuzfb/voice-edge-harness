@@ -1,28 +1,55 @@
 /** Cold-safe Session list and search projection. */
 
+import { createHash } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { ImageAttachmentLimits } from '@deepseek-ai/dsh-attachment'
-import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import type { ProjectionHandle, ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
+import type {
+  Session,
+  SessionEvent,
+  SessionEventType,
+  SessionHeader,
+  SessionId,
+} from '@deepseek-ai/dsh-session'
+import type { ProjectionHandle, ProjectionSnapshot, SessionProjectionMap } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-session-projection-cache'
-import { SessionQueryError, type SessionRecord, type SessionSearchCursor } from '@deepseek-ai/dsh-session-query'
+import {
+  SessionQueryError,
+  type SessionEventSurface,
+  type SessionRecord,
+  type SessionSearchCursor,
+} from '@deepseek-ai/dsh-session-query'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import type { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace'
 import { z } from 'zod'
 import {
   SESSION_SEARCH_RESULT_LIMIT,
   SESSION_SEARCH_SNIPPET_MAX_CODE_POINTS,
 } from './types.ts'
 import type {
-  SessionListMetadata, SessionProjectionHints, SessionSearchItem,
-  SessionSearchValue, SessionSummary,
+  ListActivityContributor,
+  SearchScopeContributor,
+  SessionListMetadata,
+  SessionProjectionHints,
+  SessionSearchEventsRequest,
+  SessionSearchEventsValue,
+  SessionSearchItem,
+  SessionSearchQueryMode,
+  SessionSearchRequest,
+  SessionSearchScope,
+  SessionSearchValue,
+  SessionSummary,
 } from './types.ts'
 
 const SEARCH_PROVIDER_CALL_LIMIT = 100
 const SESSION_SEARCH_QUERY_MAX_CHARS = 500
-const MESSAGE_TYPES = new Set(['user/message', 'assistant/message'])
+const SESSION_SEARCH_MAX_LIMIT = 100
+const SESSION_SEARCH_EVENTS_DEFAULT_LIMIT = 50
+const SESSION_SEARCH_EVENTS_MAX_LIMIT = 100
+const BASE_MESSAGE_TYPES: readonly SessionEventType[] = ['user/message', 'assistant/message']
+const BASE_SURFACES: readonly SessionEventSurface[] = ['current']
 
 const sessionListMetadataSchema: z.ZodType<SessionListMetadata> = z.object({
   blank: z.boolean(),
@@ -40,8 +67,14 @@ const imageLimitsSchema = z.object({
 
 const CONVERSATION_START_EVENTS: ReadonlySet<string> = new Set([
   'turn/start',
-  'voice-edge/sync',
 ])
+
+interface OuterSearchCursorEnvelope {
+  readonly v: 1
+  readonly q: string
+  readonly a: string
+  readonly c: string
+}
 
 /**
  * Test whether a committed Session event type marks the start of a conversation.
@@ -88,15 +121,132 @@ export function truncateUnicodeCodePoints(value: string, maximum: number): strin
   return value
 }
 
+/** Activity and blankness evaluator exposed to `ApiSessionAgentController`. */
+export interface ListActivityEvaluator {
+  isConversationStart(event: SessionEvent): boolean
+  isBlankByContributors(session: Session): boolean
+}
+
 /** Owns list projection registration, bounded cold summaries, and authorized search. */
-export class ApiSessionList {
+export class ApiSessionList implements ListActivityEvaluator {
   private listMetadata!: ProjectionHandle<SessionListMetadata>
+  private readonly searchScopeContributors = new Set<SearchScopeContributor>()
+  private readonly listActivityContributors = new Set<ListActivityContributor>()
 
   /**
    * @param ctx - Host context carrying Session, query, persistence, and projection services.
    * @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
    */
   constructor(private readonly ctx: Context, private readonly workSliceMs: number) {}
+
+  /**
+   * Register a domain search-scope contributor (extra event types, surfaces, sourceKind).
+   * @param contributor - contributor descriptor.
+   * @returns idempotent disposer removing the registration.
+   */
+  registerSearchScopeContributor(contributor: SearchScopeContributor): () => void {
+    this.searchScopeContributors.add(contributor)
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      this.searchScopeContributors.delete(contributor)
+    }
+  }
+
+  /**
+   * Register a domain list-activity contributor (independent projection & event activity).
+   * @param contributor - contributor descriptor.
+   * @returns idempotent disposer removing the registration.
+   */
+  registerListActivityContributor(contributor: ListActivityContributor): () => void {
+    this.listActivityContributors.add(contributor)
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      this.listActivityContributors.delete(contributor)
+    }
+  }
+
+  /**
+   * Test whether an event starts a conversation under core rules or any registered contributor.
+   * @param event - committed Session event.
+   * @returns true if the event marks the Session non-blank.
+   */
+  isConversationStart(event: SessionEvent): boolean {
+    if (isConversationStartEvent(event.type)) return true
+    for (const contributor of this.listActivityContributors) {
+      if (contributor.isConversationStartEvent?.(event) === true) return true
+    }
+    return false
+  }
+
+  /**
+   * Test whether all registered list-activity contributors consider a live Session blank.
+   * @param session - attached live Session.
+   * @returns false if any contributor marks the Session non-blank.
+   */
+  isBlankByContributors(session: Session): boolean {
+    if (!this.listMetadata.stateOf(session).blank) return false
+    for (const contributor of this.listActivityContributors) {
+      if (contributor.readActivity !== undefined) {
+        const values = contributor.projectionKey === undefined
+          ? undefined
+          : this.readSingleProjectionValues(session, contributor.projectionKey)
+        if (contributor.readActivity(values, session.header)?.blank === false) return false
+      }
+    }
+    return true
+  }
+
+  /**
+   * Resolve an activity timestamp from registered contributors for a live `session/event`.
+   * @param event - committed Session event.
+   * @returns activity timestamp in Unix ms, or undefined when no contributor claims it.
+   */
+  activityTimeForEvent(event: SessionEvent): number | undefined {
+    for (const contributor of this.listActivityContributors) {
+      const time = contributor.activityTimeOf?.(event)
+      if (time !== undefined) return time
+    }
+    return undefined
+  }
+
+  /**
+   * Classify a Session's open-string `sourceKind` via registered search-scope contributors.
+   * @param header - Session header to classify.
+   * @returns matched contributor `sourceKind`, or `'standard'` by default.
+   */
+  classifySourceKind(header: SessionHeader): string {
+    for (const contributor of this.searchScopeContributors) {
+      if (contributor.sourceKind !== undefined && contributor.matchesSession?.(header) === true) {
+        return contributor.sourceKind
+      }
+    }
+    return 'standard'
+  }
+
+  /**
+   * Test whether a Session header is visible to search and preview surfaces.
+   * @param header - Session header.
+   * @returns true when the header carries a cwd or a search-scope contributor admits it.
+   */
+  isSearchVisible(header: SessionHeader): boolean {
+    if (header.cwd !== undefined) return true
+    for (const contributor of this.searchScopeContributors) {
+      if (contributor.isVisibleInSearch?.(header) === true) return true
+    }
+    return false
+  }
+
+  /**
+   * Return the merged set of searchable event types from core defaults and registered contributors.
+   * @returns read-only set of searchable event type discriminants.
+   */
+  searchEventTypeSet(): ReadonlySet<string> {
+    return this.mergedSearchScope().eventTypeSet
+  }
 
   /**
    * Acquire projection readers before exposing dependent operations.
@@ -127,25 +277,23 @@ export class ApiSessionList {
 
   /**
    * Build one current attached-Session summary.
-   * Blankness and recency come from the `sessionListMetadata` handle; projection
-   * hints carry every summary key computed through `snapshot`. The first call
-   * for a Session computes these projections over its whole in-memory log, and
-   * later calls advance them incrementally. The handle read and the hint with
-   * the same key come from one cell; the handle read does not depend on any
-   * other unit's view.
+   * Blankness and recency come from the `sessionListMetadata` handle merged with
+   * any registered `ListActivityContributor`; projection hints carry every summary
+   * key computed through `snapshot`.
    * @param session - attached Session to summarize.
    * @returns current list metadata and available projections.
    */
   summaryFor(session: Session): SessionSummary {
     const metadata = this.listMetadata.stateOf(session)
     const projections = this.projectionsFor(session.header, session)
+    const merged = this.mergeListActivity(session.header, metadata, projections, session)
     return {
       sessionId: session.id,
-      updatedAt: updatedAt(session.header, metadata),
+      updatedAt: updatedAt(session.header, merged),
       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
       formatStatus: 'current',
       running: this.ctx.agents.get(session.id)?.status === 'running',
-      blank: metadata.blank,
+      blank: merged.blank,
       ...listFields(session.header),
       ...(projections === undefined ? {} : { projections }),
     }
@@ -194,28 +342,86 @@ export class ApiSessionList {
   private summarizeCold({ header, formatStatus }: SessionRecord): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
+    const merged = this.mergeListActivity(header, metadata, projections, undefined)
     return {
       sessionId: header.id,
-      updatedAt: updatedAt(header, metadata),
+      updatedAt: updatedAt(header, merged),
       agentAvailable: false,
       ...(formatStatus === undefined ? {} : { formatStatus }),
       running: false,
       // A large, metadata-less, or inaccessible cache miss remains unknown and visible.
-      blank: metadata?.blank ?? false,
+      blank: merged.blank,
       ...listFields(header),
       ...(projections === undefined ? {} : { projections }),
     }
   }
 
+  private mergeListActivity(
+    header: SessionHeader,
+    base: SessionListMetadata | undefined,
+    projections: SessionProjectionHints | undefined,
+    session: Session | undefined,
+  ): SessionListMetadata {
+    let blank = session !== undefined ? (base?.blank ?? true) : (base?.blank ?? false)
+    let lastPromptAt: number | null = base?.lastPromptAt ?? null
+    const baseValues = projections?.values as Readonly<Record<string, unknown>> | undefined
+    for (const contributor of this.listActivityContributors) {
+      if (contributor.readActivity !== undefined) {
+        let values = baseValues
+        if (
+          session !== undefined
+          && contributor.projectionKey !== undefined
+          && (values === undefined || !(contributor.projectionKey in values))
+        ) {
+          values = this.readSingleProjectionValues(session, contributor.projectionKey)
+        }
+        const contributed = contributor.readActivity(values, header)
+        if (contributed?.blank === false) blank = false
+        if (typeof contributed?.lastPromptAt === 'number') {
+          lastPromptAt = lastPromptAt === null
+            ? contributed.lastPromptAt
+            : Math.max(lastPromptAt, contributed.lastPromptAt)
+        }
+      }
+    }
+    return { blank, lastPromptAt }
+  }
+
+  private readSingleProjectionValues(
+    session: Session,
+    projectionKey: string,
+  ): Readonly<Record<string, unknown>> | undefined {
+    try {
+      const projections = this.ctx.get('sessionProjections')
+      if (projections === undefined) return undefined
+      return projections.snapshot(session, [projectionKey as keyof SessionProjectionMap]).values
+    } catch {
+      return undefined
+    }
+  }
+
   /**
-   * Search current visible message content without activating any matching Session.
-   * @param query - literal message-content query.
+   * Search visible message content without activating any matching Session.
+   * Validates the outer stateless dual-fingerprint cursor before invoking the
+   * query provider and pushes down the full authorized `allowedIds` set without truncation.
+   * @param request - search query, queryMode, scope, workspace, sourceKind, limit, and cursor.
    * @param signal - cancellation for list and search reads.
    * @returns authorized bounded Session search results.
    */
-  async search(query: string, signal: AbortSignal): Promise<SessionSearchValue> {
-    const normalizedQuery = normalizeSearchQuery(query)
+  async search(request: string | SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue> {
+    const req: SessionSearchRequest = typeof request === 'string' ? { query: request } : request
+    const normalizedQuery = normalizeSearchQuery(req.query)
+    const queryMode = normalizeQueryMode(req.queryMode)
+    const scope = normalizeSearchScope(req.scope)
+    const effectiveLimit = normalizeSearchLimit(
+      req.limit,
+      SESSION_SEARCH_RESULT_LIMIT,
+      SESSION_SEARCH_MAX_LIMIT,
+    )
+    const workspaceId = req.workspaceId
+    const sourceKind = req.sourceKind
     signal.throwIfAborted()
+
     const provider = this.ctx.get('sessionQuery')
     if (provider === undefined) {
       throw new RemoteError(
@@ -224,20 +430,82 @@ export class ApiSessionList {
         {},
       )
     }
+
+    const queryFingerprint = hashString(JSON.stringify({
+      query: normalizedQuery,
+      queryMode,
+      scope,
+      workspaceId: workspaceId ?? null,
+      sourceKind: sourceKind ?? 'all',
+    }))
+
+    let decodedCursor: OuterSearchCursorEnvelope | undefined
+    if (req.cursor !== undefined) {
+      decodedCursor = decodeSearchCursor(req.cursor)
+      if (decodedCursor === undefined || decodedCursor.q !== queryFingerprint) {
+        throw new RemoteError(
+          'gateway/bad-request',
+          'session search cursor does not match the normalized request',
+          {},
+        )
+      }
+    }
+
     try {
       const visible = await provider.listSessions(signal)
       signal.throwIfAborted()
-      const visibleIds = new Set(visible
-        .filter(record => record.header.cwd !== undefined)
-        .map(record => record.header.id))
-      if (visibleIds.size === 0) return { items: [], hasMore: false }
+
+      const workspaceRegistry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+      const remoteAccess = this.ctx.get('remoteAccess')
+      const archivedSet = new Set(workspaceRegistry?.archivedSessionIds ?? [])
+      const workspaceSessionSet = workspaceId === undefined
+        ? undefined
+        : new Set(workspaceRegistry?.get?.(workspaceId)?.sessionIds ?? [])
+
+      const allowedIds: SessionId[] = []
+      const sourceKinds = new Map<SessionId, string>()
+      for (const record of visible) {
+        const id = record.header.id
+        if (!this.isSearchVisible(record.header)) continue
+        if (workspaceRegistry?.getSessionDeleteState?.(id) !== undefined) continue
+        if (remoteAccess !== undefined && !remoteAccess.allows({ kind: 'session', id })) continue
+        const archiveState = workspaceRegistry?.getSessionArchiveState?.(id)
+        const isArchived = archiveState === 'archived' || archivedSet.has(id)
+        if (scope === 'active' && isArchived) continue
+        if (scope === 'archived' && !isArchived) continue
+        if (workspaceSessionSet !== undefined && !workspaceSessionSet.has(id)) continue
+        const kind = this.classifySourceKind(record.header)
+        if (sourceKind !== undefined && sourceKind !== 'all' && kind !== sourceKind) continue
+        allowedIds.push(id)
+        sourceKinds.set(id, kind)
+      }
+      allowedIds.sort()
+      const allowedSet = new Set(allowedIds)
+      const allowedIdsFingerprint = hashString(allowedIds.join('\n'))
+
+      if (decodedCursor !== undefined && decodedCursor.a !== allowedIdsFingerprint) {
+        throw new RemoteError(
+          'session/search-cursor-stale',
+          'session search scope changed since cursor was issued',
+          {},
+        )
+      }
+
+      if (allowedIds.length === 0) return { items: [], hasMore: false }
+
+      const { eventTypes, eventTypeSet, surfaces, surfaceSet } = this.mergedSearchScope()
+      const trustsExactPageNextCursor = 'exactPageHasMore' in provider && provider.exactPageHasMore === true
+      const hasCallerCursor = decodedCursor !== undefined
       const authorized: SessionSearchItem[] = []
       const acceptedIds = new Set<SessionId>()
       const seenCursors = new Set<SessionSearchCursor>()
-      let cursor: SessionSearchCursor | undefined
+      let cursor: SessionSearchCursor | undefined = decodedCursor?.c as SessionSearchCursor | undefined
+      let cursorAtBoundary: SessionSearchCursor | undefined
+      let exactHasMore = false
       let providerCalls = 0
-      let pageLimit = SESSION_SEARCH_RESULT_LIMIT
-      while (authorized.length <= SESSION_SEARCH_RESULT_LIMIT) {
+      let pageLimit = effectiveLimit
+
+      while (authorized.length <= effectiveLimit) {
         signal.throwIfAborted()
         if (providerCalls >= SEARCH_PROVIDER_CALL_LIMIT) {
           throw new Error(`session search provider exceeded the ${SEARCH_PROVIDER_CALL_LIMIT}-call work budget`)
@@ -249,9 +517,11 @@ export class ApiSessionList {
         try {
           page = await provider.searchSessions({
             query: normalizedQuery,
+            queryMode,
+            sessionFilters: [{ kind: 'id', values: allowedIds }],
             eventFilters: [
-              { kind: 'type', values: ['user/message', 'assistant/message'] },
-              { kind: 'surface', values: ['current'] },
+              { kind: 'type', values: eventTypes },
+              { kind: 'surface', values: surfaces },
             ],
             limit: requestedLimit,
             ...(requestedCursor === undefined ? {} : { cursor: requestedCursor }),
@@ -269,29 +539,26 @@ export class ApiSessionList {
           if (requestedCursor !== undefined
             && error instanceof SessionQueryError
             && error.code === 'SESSION_QUERY_STALE_CURSOR') {
+            if (hasCallerCursor) {
+              throw new RemoteError(
+                'session/search-cursor-stale',
+                'session search index generation changed since cursor was issued',
+                {},
+              )
+            }
             authorized.length = 0
             acceptedIds.clear()
             seenCursors.clear()
             cursor = undefined
+            cursorAtBoundary = undefined
+            exactHasMore = false
             continue
           }
           throw error
         }
+
         if (page.items.length > requestedLimit) {
           throw new Error(`session search provider returned ${String(page.items.length)} items; maximum is ${String(requestedLimit)}`)
-        }
-        for (const hit of page.items) {
-          if (authorized.length > SESSION_SEARCH_RESULT_LIMIT) continue
-          if (!visibleIds.has(hit.header.id)
-            || hit.bestMatch.sessionId !== hit.header.id
-            || hit.bestMatch.surface !== 'current'
-            || !MESSAGE_TYPES.has(hit.bestMatch.type)
-            || acceptedIds.has(hit.header.id)) continue
-          acceptedIds.add(hit.header.id)
-          authorized.push({
-            sessionId: hit.header.id,
-            snippet: truncateUnicodeCodePoints(hit.bestMatch.snippet, SESSION_SEARCH_SNIPPET_MAX_CODE_POINTS),
-          })
         }
         if (page.nextCursor !== undefined) {
           if (seenCursors.has(page.nextCursor)) {
@@ -299,19 +566,207 @@ export class ApiSessionList {
           }
           seenCursors.add(page.nextCursor)
         }
-        if (authorized.length > SESSION_SEARCH_RESULT_LIMIT || page.nextCursor === undefined) break
+
+        const beforeCount = authorized.length
+        for (const hit of page.items) {
+          if (authorized.length > effectiveLimit) continue
+          if (!allowedSet.has(hit.header.id)
+            || hit.bestMatch.sessionId !== hit.header.id
+            || !surfaceSet.has(hit.bestMatch.surface)
+            || !eventTypeSet.has(hit.bestMatch.type)
+            || acceptedIds.has(hit.header.id)) continue
+          acceptedIds.add(hit.header.id)
+          const snippet = truncateUnicodeCodePoints(
+            hit.bestMatch.snippet,
+            SESSION_SEARCH_SNIPPET_MAX_CODE_POINTS,
+          )
+          const matchRanges = hit.bestMatch.matchRanges?.filter(
+            range => range.start >= 0 && range.start < range.end && range.end <= snippet.length,
+          )
+          authorized.push({
+            sessionId: hit.header.id,
+            snippet,
+            bestMatch: {
+              seq: hit.bestMatch.seq,
+              eventType: hit.bestMatch.type,
+              time: hit.bestMatch.time,
+              snippet,
+              ...(matchRanges === undefined ? {} : { matchRanges: [...matchRanges] }),
+            },
+            ...(hit.matchCount === undefined ? {} : { matchCount: hit.matchCount }),
+            ...(matchRanges === undefined ? {} : { matchRanges: [...matchRanges] }),
+            sourceKind: sourceKinds.get(hit.header.id) ?? 'standard',
+          })
+        }
+
+        if (page.indexing !== undefined) {
+          return {
+            items: authorized.slice(0, effectiveLimit),
+            hasMore: false,
+            indexing: page.indexing,
+          }
+        }
+
+        const acceptedInPage = authorized.length - beforeCount
+        if (
+          trustsExactPageNextCursor
+          && authorized.length === effectiveLimit
+          && page.nextCursor !== undefined
+          && acceptedInPage === page.items.length
+        ) {
+          cursorAtBoundary = page.nextCursor
+          exactHasMore = true
+          break
+        }
+
+        if (authorized.length === effectiveLimit && page.nextCursor !== undefined) {
+          if (beforeCount < effectiveLimit || authorized.length === beforeCount) {
+            cursorAtBoundary = page.nextCursor
+          }
+        }
+        if (authorized.length > effectiveLimit || page.nextCursor === undefined) break
         cursor = page.nextCursor
       }
+
+      const hasMore = exactHasMore || authorized.length > effectiveLimit
+      const nextCursor = hasMore && cursorAtBoundary !== undefined
+        ? encodeSearchCursor({
+          v: 1,
+          q: queryFingerprint,
+          a: allowedIdsFingerprint,
+          c: cursorAtBoundary,
+        })
+        : undefined
       return {
-        items: authorized.slice(0, SESSION_SEARCH_RESULT_LIMIT),
-        hasMore: authorized.length > SESSION_SEARCH_RESULT_LIMIT,
+        items: authorized.slice(0, effectiveLimit),
+        hasMore,
+        ...(nextCursor === undefined ? {} : { nextCursor }),
       }
     } catch (error: unknown) {
       signal.throwIfAborted()
+      if (error instanceof RemoteError) throw error
       if (error instanceof SessionQueryError && error.code === 'SESSION_QUERY_ABORTED') {
         throw new RemoteError('gateway/cancelled', 'session search was aborted', {})
       }
       throw new RemoteError('gateway/internal', `session search failed: ${String(error)}`, {})
+    }
+  }
+
+  /**
+   * Search matching body events within one Session without activating an Agent.
+   * @param request - target session, query, queryMode, limit, and cursor.
+   * @param signal - cancellation for search reads.
+   * @returns bounded matching event page.
+   */
+  async searchEvents(
+    request: SessionSearchEventsRequest,
+    signal: AbortSignal,
+  ): Promise<SessionSearchEventsValue> {
+    const normalizedQuery = normalizeSearchQuery(request.query)
+    const queryMode = normalizeQueryMode(request.queryMode)
+    const limit = normalizeSearchLimit(
+      request.limit,
+      SESSION_SEARCH_EVENTS_DEFAULT_LIMIT,
+      SESSION_SEARCH_EVENTS_MAX_LIMIT,
+    )
+    signal.throwIfAborted()
+
+    const workspaceRegistry: Partial<WorkspaceRegistry> | undefined = this.ctx.get('workspaceRegistry')
+    const deleteState = workspaceRegistry?.getSessionDeleteState?.(request.sessionId)
+    if (deleteState !== undefined) {
+      throw new RemoteError(
+        'workspace/session-deleting',
+        `session "${request.sessionId}" is currently under delete state "${deleteState}"`,
+        { sessionId: request.sessionId, state: deleteState },
+      )
+    }
+
+    const provider = this.ctx.get('sessionQuery')
+    if (provider === undefined) {
+      throw new RemoteError(
+        'gateway/internal',
+        'session event search is unavailable: this deployment does not mount @deepseek-ai/dsh-session-query',
+        {},
+      )
+    }
+
+    const { eventTypes, surfaces } = this.mergedSearchScope()
+    try {
+      const page = await provider.searchEvents({
+        sessionId: request.sessionId,
+        query: normalizedQuery,
+        queryMode,
+        filters: [
+          { kind: 'type', values: eventTypes },
+          { kind: 'surface', values: surfaces },
+        ],
+        limit,
+        ...(request.cursor === undefined ? {} : { cursor: request.cursor as SessionSearchCursor }),
+      }, { signal })
+      signal.throwIfAborted()
+      return {
+        items: page.items.map((hit) => {
+          const snippet = truncateUnicodeCodePoints(hit.snippet, SESSION_SEARCH_SNIPPET_MAX_CODE_POINTS)
+          const matchRanges = (hit.matchRanges ?? []).filter(
+            range => range.start >= 0 && range.start < range.end && range.end <= snippet.length,
+          )
+          return {
+            seq: hit.seq,
+            eventType: hit.type,
+            time: hit.time,
+            snippet,
+            matchRanges: [...matchRanges],
+          }
+        }),
+        hasMore: page.nextCursor !== undefined,
+        ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
+      }
+    } catch (error: unknown) {
+      signal.throwIfAborted()
+      if (error instanceof RemoteError) throw error
+      if (error instanceof SessionQueryError) {
+        if (error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
+          throw new RemoteError('session/not-found', error.message, { sessionId: request.sessionId })
+        }
+        if (error.code === 'SESSION_QUERY_STALE_CURSOR') {
+          throw new RemoteError('session/search-cursor-stale', error.message, {})
+        }
+        if (
+          error.code === 'SESSION_QUERY_INVALID_CURSOR'
+          || error.code === 'SESSION_QUERY_INVALID_LIMIT'
+          || error.code === 'SESSION_QUERY_INVALID_QUERY'
+        ) {
+          throw new RemoteError('gateway/bad-request', error.message, {})
+        }
+        if (error.code === 'SESSION_QUERY_ABORTED') {
+          throw new RemoteError('gateway/cancelled', 'session event search was aborted', {})
+        }
+      }
+      throw new RemoteError('gateway/internal', `session event search failed: ${String(error)}`, {})
+    }
+  }
+
+  private mergedSearchScope(): {
+    readonly eventTypes: SessionEventType[]
+    readonly eventTypeSet: ReadonlySet<string>
+    readonly surfaces: SessionEventSurface[]
+    readonly surfaceSet: ReadonlySet<SessionEventSurface>
+  } {
+    const typeSet = new Set<string>(BASE_MESSAGE_TYPES)
+    const surfaceSet = new Set<SessionEventSurface>(BASE_SURFACES)
+    for (const contributor of this.searchScopeContributors) {
+      if (contributor.eventTypes !== undefined) {
+        for (const eventType of contributor.eventTypes) typeSet.add(eventType)
+      }
+      if (contributor.surfaces !== undefined) {
+        for (const surface of contributor.surfaces) surfaceSet.add(surface)
+      }
+    }
+    return {
+      eventTypes: [...typeSet] as SessionEventType[],
+      eventTypeSet: typeSet,
+      surfaces: [...surfaceSet],
+      surfaceSet,
     }
   }
 
@@ -361,6 +816,34 @@ function hintsOf(
   return { kind, asOfSeq: block.asOfSeq, values: block.values }
 }
 
+function hashString(input: string): string {
+  return createHash('sha256').update(input).digest('hex')
+}
+
+function encodeSearchCursor(envelope: OuterSearchCursorEnvelope): string {
+  return Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64url')
+}
+
+function decodeSearchCursor(cursor: string): OuterSearchCursorEnvelope | undefined {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+    const candidate = parsed as Record<string, unknown>
+    if (
+      candidate.v !== 1
+      || typeof candidate.q !== 'string'
+      || typeof candidate.a !== 'string'
+      || typeof candidate.c !== 'string'
+      || candidate.c.length === 0
+    ) {
+      return undefined
+    }
+    return { v: 1, q: candidate.q, a: candidate.a, c: candidate.c }
+  } catch {
+    return undefined
+  }
+}
+
 function normalizeSearchQuery(query: string): string {
   const normalized = query.trim()
   if (normalized.length === 0) {
@@ -377,6 +860,30 @@ function normalizeSearchQuery(query: string): string {
     throw new RemoteError('gateway/bad-request', 'session search query must not contain NUL', {})
   }
   return normalized
+}
+
+function normalizeQueryMode(mode: string | undefined): SessionSearchQueryMode {
+  if (mode === undefined) return 'phrase'
+  if (mode === 'phrase' || mode === 'terms') return mode
+  throw new RemoteError('gateway/bad-request', `invalid session search queryMode: ${mode}`, {})
+}
+
+function normalizeSearchScope(scope: string | undefined): SessionSearchScope {
+  if (scope === undefined) return 'active'
+  if (scope === 'active' || scope === 'archived' || scope === 'all') return scope
+  throw new RemoteError('gateway/bad-request', `invalid session search scope: ${scope}`, {})
+}
+
+function normalizeSearchLimit(limit: number | undefined, fallback: number, maximum: number): number {
+  if (limit === undefined) return fallback
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > maximum) {
+    throw new RemoteError(
+      'gateway/bad-request',
+      `session search limit must be an integer between 1 and ${String(maximum)}`,
+      {},
+    )
+  }
+  return limit
 }
 
 function updatedAt(header: SessionHeader, metadata: SessionListMetadata | undefined): number {

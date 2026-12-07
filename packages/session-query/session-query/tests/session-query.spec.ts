@@ -1336,4 +1336,36 @@ describe('session-query exact reads', () => {
     await disposing
     await persistence.dispose()
   })
+
+  it('tracks deterministic SHA-256 extractorRegistryEpoch and idempotent disposers for registerEventExtractor', async () => {
+    const ctxA = await liveContext()
+    const ctxB = await liveContext()
+    const emptyEpoch = ctxA.sessionQuery.extractorRegistryEpoch
+    expect(emptyEpoch).toMatch(/^[0-9a-f]{64}$/u)
+    expect(ctxB.sessionQuery.extractorRegistryEpoch).toBe(emptyEpoch)
+
+    // Register in opposite orders -> identical deterministic SHA-256 epoch
+    const disposeA1 = ctxA.sessionQuery.registerEventExtractor('custom/a', { version: '1', extract: () => 'a' })
+    const disposeA2 = ctxA.sessionQuery.registerEventExtractor('custom/b', { version: '2', extract: () => 'b' })
+    const disposeB2 = ctxB.sessionQuery.registerEventExtractor('custom/b', { version: '2', extract: () => 'b' })
+    const disposeB1 = ctxB.sessionQuery.registerEventExtractor('custom/a', { version: '1', extract: () => 'a' })
+    expect(ctxA.sessionQuery.extractorRegistryEpoch).toBe(ctxB.sessionQuery.extractorRegistryEpoch)
+    expect(ctxA.sessionQuery.extractorRegistryEpoch).not.toBe(emptyEpoch)
+
+    // Replacing an extractor with a new version changes epoch; disposing the stale descriptor is a no-op
+    const disposeA1V2 = ctxA.sessionQuery.registerEventExtractor('custom/a', { version: '2', extract: () => 'a2' })
+    const v2Epoch = ctxA.sessionQuery.extractorRegistryEpoch
+    expect(v2Epoch).not.toBe(ctxB.sessionQuery.extractorRegistryEpoch)
+    disposeA1()
+    disposeA1()
+    expect(ctxA.sessionQuery.extractorRegistryEpoch).toBe(v2Epoch)
+
+    // Disposing active descriptors restores emptyEpoch
+    disposeA1V2()
+    disposeA2()
+    expect(ctxA.sessionQuery.extractorRegistryEpoch).toBe(emptyEpoch)
+    disposeB1()
+    disposeB2()
+    expect(ctxB.sessionQuery.extractorRegistryEpoch).toBe(emptyEpoch)
+  })
 })

@@ -5,7 +5,7 @@ import { mkdir, open } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 
 /** Current derived-index schema version. Incompatible versions reset in place. */
-export const SESSION_QUERY_SQLITE_SCHEMA_VERSION = 8
+export const SESSION_QUERY_SQLITE_SCHEMA_VERSION = 10
 
 /** SQLite application id protecting unrelated databases from derived resets. */
 export const SESSION_QUERY_SQLITE_APPLICATION_ID = 0x44534851
@@ -104,28 +104,43 @@ function ensurePersistentSchema(db: DatabaseSync): void {
   db.exec(`PRAGMA application_id = ${SESSION_QUERY_SQLITE_APPLICATION_ID}`)
   db.exec(`
     CREATE TABLE IF NOT EXISTS search_state (
-      singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
-      global_generation INTEGER NOT NULL
+      singleton                INTEGER PRIMARY KEY CHECK (singleton = 1),
+      global_generation        INTEGER NOT NULL,
+      extractor_registry_epoch TEXT NOT NULL DEFAULT ''
     ) STRICT
   `)
-  db.exec('INSERT OR IGNORE INTO search_state (singleton, global_generation) VALUES (1, 0)')
+  db.exec("INSERT OR IGNORE INTO search_state (singleton, global_generation, extractor_registry_epoch) VALUES (1, 0, '')")
   db.exec(`
     CREATE TABLE IF NOT EXISTS persisted_sessions (
-      id             TEXT PRIMARY KEY,
-      version        INTEGER NOT NULL,
-      created_at     INTEGER NOT NULL,
-      cwd            TEXT,
-      parent_session TEXT,
-      seed_length    INTEGER,
+      id               TEXT PRIMARY KEY,
+      version          INTEGER NOT NULL,
+      created_at       INTEGER NOT NULL,
+      updated_at       INTEGER NOT NULL,
+      cwd              TEXT,
+      parent_session   TEXT,
+      seed_length      INTEGER,
       delegation_depth INTEGER,
-      agent_preset  TEXT,
-      revision       TEXT NOT NULL,
-      generation     INTEGER NOT NULL
+      agent_preset     TEXT,
+      origin           TEXT,
+      revision         TEXT NOT NULL,
+      generation       INTEGER NOT NULL
     ) STRICT
   `)
+  createPersistedDocsTable(db)
+  db.exec(`PRAGMA user_version = ${SESSION_QUERY_SQLITE_SCHEMA_VERSION}`)
+}
+
+/**
+ * Create the persistent FTS5 document table if absent. Shared by initial schema
+ * setup and fast full-table epoch resets (`DROP TABLE` + recreate).
+ * @param db - open SQLite database handle.
+ */
+export function createPersistedDocsTable(db: DatabaseSync): void {
   db.exec(`
     CREATE VIRTUAL TABLE IF NOT EXISTS persisted_docs USING fts5(
       text,
+      cjk_grams,
+      cjk_chars,
       session_id UNINDEXED,
       seq UNINDEXED,
       type UNINDEXED,
@@ -135,28 +150,31 @@ function ensurePersistentSchema(db: DatabaseSync): void {
       tokenize = 'unicode61'
     )
   `)
-  db.exec(`PRAGMA user_version = ${SESSION_QUERY_SQLITE_SCHEMA_VERSION}`)
 }
 
 function ensureTemporarySchema(db: DatabaseSync): void {
   db.exec(`
     CREATE TEMP TABLE IF NOT EXISTS live_sessions (
-      id             TEXT PRIMARY KEY,
-      version        INTEGER NOT NULL,
-      created_at     INTEGER NOT NULL,
-      cwd            TEXT,
-      parent_session TEXT,
-      seed_length    INTEGER,
+      id               TEXT PRIMARY KEY,
+      version          INTEGER NOT NULL,
+      created_at       INTEGER NOT NULL,
+      updated_at       INTEGER NOT NULL,
+      cwd              TEXT,
+      parent_session   TEXT,
+      seed_length      INTEGER,
       delegation_depth INTEGER,
-      agent_preset  TEXT,
-      fingerprint    TEXT NOT NULL,
-      persisted      INTEGER NOT NULL CHECK (persisted IN (0, 1)),
-      generation     INTEGER NOT NULL
+      agent_preset     TEXT,
+      origin           TEXT,
+      fingerprint      TEXT NOT NULL,
+      persisted        INTEGER NOT NULL CHECK (persisted IN (0, 1)),
+      generation       INTEGER NOT NULL
     ) STRICT
   `)
   db.exec(`
     CREATE VIRTUAL TABLE IF NOT EXISTS temp.live_docs USING fts5(
       text,
+      cjk_grams,
+      cjk_chars,
       session_id UNINDEXED,
       seq UNINDEXED,
       type UNINDEXED,

@@ -2,8 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { SessionSearchCursor, type SessionQueryErrorCode } from '@deepseek-ai/dsh-session-query'
 import {
+  buildCjkChars,
+  buildCjkGrams,
   buildEventWhere,
   buildSessionWhere,
+  compileTermsQuery,
+  dshPhraseMatch,
+  extractSnippetAndRanges,
   FTS_HIGHLIGHT_END,
   FTS_HIGHLIGHT_START,
   makeSnippet,
@@ -27,18 +32,21 @@ describe('SQLite search request normalization', () => {
   it('normalizes both scopes, defaults arrays and limits, and preserves cursors', () => {
     expect(normalizeSessionRequest({ query: '  alpha\n beta  ' }, limits)).toEqual({
       query: 'alpha beta',
+      queryMode: 'phrase',
       sessionFilters: [],
       eventFilters: [],
       limit: 2,
     })
     expect(normalizeSessionRequest({
       query: 'needle',
+      queryMode: 'terms',
       sessionFilters: [{ kind: 'availability', values: ['live'] }],
       eventFilters: [{ kind: 'surface', values: ['current'] }],
       limit: 3,
       cursor: SessionSearchCursor('next'),
     }, limits)).toEqual({
       query: 'needle',
+      queryMode: 'terms',
       sessionFilters: [{ kind: 'availability', values: ['live'] }],
       eventFilters: [{ kind: 'surface', values: ['current'] }],
       limit: 3,
@@ -47,17 +55,20 @@ describe('SQLite search request normalization', () => {
     expect(normalizeEventRequest({ sessionId: SessionId('s'), query: 'needle' }, limits)).toEqual({
       sessionId: SessionId('s'),
       query: 'needle',
+      queryMode: 'phrase',
       filters: [],
       limit: 2,
     })
     expect(normalizeEventRequest({
       sessionId: SessionId('s'),
       query: 'needle',
+      queryMode: 'terms',
       filters: [{ kind: 'seq', from: 1 }],
       cursor: SessionSearchCursor('next'),
     }, limits)).toEqual({
       sessionId: SessionId('s'),
       query: 'needle',
+      queryMode: 'terms',
       filters: [{ kind: 'seq', from: 1 }],
       limit: 2,
       cursor: SessionSearchCursor('next'),
@@ -210,6 +221,7 @@ describe('SQLite query identity and presentation', () => {
   it('canonicalizes request and filter ordering in both scopes', () => {
     const sessionA: NormalizedSessionRequest = {
       query: 'needle',
+      queryMode: 'phrase',
       limit: 2,
       sessionFilters: [
         { kind: 'cwd', values: ['/b', '/a'] },
@@ -221,6 +233,7 @@ describe('SQLite query identity and presentation', () => {
     }
     const sessionB: NormalizedSessionRequest = {
       query: 'needle',
+      queryMode: 'phrase',
       limit: 2,
       sessionFilters: [
         { kind: 'created-at', from: 1 },
@@ -231,21 +244,26 @@ describe('SQLite query identity and presentation', () => {
       eventFilters: [{ kind: 'time', to: 9 }],
     }
     expect(requestFingerprint(sessionA)).toBe(requestFingerprint(sessionB))
+    expect(requestFingerprint(sessionA)).toMatch(/^[0-9a-f]{64}$/u)
+    expect(requestFingerprint(sessionA)).not.toBe(requestFingerprint({ ...sessionB, queryMode: 'terms' }))
 
     const eventA: NormalizedEventRequest = {
       sessionId: SessionId('s'),
       query: 'needle',
+      queryMode: 'phrase',
       limit: 2,
       filters: [{ kind: 'seq' }, { kind: 'surface', values: ['shadowed', 'current'] }],
     }
     const eventB: NormalizedEventRequest = {
       sessionId: SessionId('s'),
       query: 'needle',
+      queryMode: 'phrase',
       limit: 2,
       filters: [{ kind: 'surface', values: ['current', 'shadowed'] }, { kind: 'seq' }],
     }
     expect(requestFingerprint(eventA)).toBe(requestFingerprint(eventB))
     expect(requestFingerprint(eventA)).not.toBe(requestFingerprint({ ...eventB, sessionId: SessionId('other') }))
+    expect(requestFingerprint(eventA)).not.toBe(requestFingerprint({ ...eventB, queryMode: 'terms' }))
   })
 
   it('normalizes, bounds, and positions snippets by Unicode code point', () => {
@@ -258,5 +276,97 @@ describe('SQLite query identity and presentation', () => {
     expect(makeSnippet(`abcde${FTS_HIGHLIGHT_START}f${FTS_HIGHLIGHT_END}`, 5)).toBe('…cdef')
     expect(makeSnippet(`  x—${FTS_HIGHLIGHT_START}café${FTS_HIGHLIGHT_END}\n y  `, 20))
       .toBe('x—café y')
+  })
+
+  it('builds CJK 2-grams, deduplicated single-character tokens, and column-prefixed terms queries', () => {
+    expect(buildCjkGrams('删除会话delete记录')).toBe('删除 除会 会话 delete 记录')
+    expect(buildCjkChars('删除删除会')).toBe('删 除 会')
+
+    const mixed = compileTermsQuery('删除session')
+    expect(mixed.matchExpression).toBe('cjk_grams : "删除" AND (text : "session"* OR cjk_grams : "session"*)')
+    expect(mixed.runs).toEqual([
+      { kind: 'cjk', text: '删除' },
+      { kind: 'ascii', text: 'session' },
+    ])
+    expect(mixed.phrases).toEqual([])
+
+    const single = compileTermsQuery('删')
+    expect(single.matchExpression).toBe('cjk_chars : "删"')
+
+    const quoted = compileTermsQuery('"会话delete记录"')
+    expect(quoted.matchExpression).toBe('cjk_grams : "会话" AND (text : "delete"* OR cjk_grams : "delete"*) AND cjk_grams : "记录"')
+    expect(quoted.phrases).toEqual(['会话delete记录'])
+
+    const hostile = compileTermsQuery('foo:bar OR (NOT "baz*)')
+    expect(hostile.matchExpression).toBe(
+      '(text : "foo"* OR cjk_grams : "foo"*) AND (text : "bar"* OR cjk_grams : "bar"*) AND (text : "OR"* OR cjk_grams : "OR"*) AND (text : "NOT"* OR cjk_grams : "NOT"*) AND (text : "baz"* OR cjk_grams : "baz"*)',
+    )
+  })
+
+  it('verifies quoted phrases deterministically and extracts UTF-16 snippet matchRanges', () => {
+    const encoded = JSON.stringify(['会话delete记录'])
+    expect(dshPhraseMatch('前置 会话DELETE记录 后置', encoded)).toBe(1)
+    expect(dshPhraseMatch('会话 干扰 delete 干扰 记录', encoded)).toBe(0)
+
+    const compiled = compileTermsQuery('删除session')
+    const extracted = extractSnippetAndRanges('  请先删除session缓存再重试  ', compiled.runs, 240)
+    expect(extracted.snippet).toBe('请先删除session缓存再重试')
+    expect(extracted.matchRanges.map(r => extracted.snippet.slice(r.start, r.end))).toEqual(['删除session'])
+
+    const windowed = extractSnippetAndRanges('😀'.repeat(10) + '删除session' + '尾'.repeat(20), compiled.runs, 16)
+    expect(windowed.snippet.length).toBeLessThanOrEqual(16)
+    expect(windowed.matchRanges.length).toBeGreaterThan(0)
+    for (const range of windowed.matchRanges) {
+      expect(range.start).toBeGreaterThanOrEqual(0)
+      expect(range.end).toBeLessThanOrEqual(windowed.snippet.length)
+      expect(range.end).toBeGreaterThan(range.start)
+    }
+  })
+
+  it('prioritizes full-phrase matches and standalone ASCII words in snippet matchRanges', () => {
+    const compiled = compileTermsQuery('UI 实机视觉验收')
+    // Contiguous full phrase present alongside ui-workspace, isolated ui, and build/require:
+    // ONLY the full phrase "UI 实机视觉验收" should be highlighted.
+    const fullPhrase = extractSnippetAndRanges(
+      '排查 ui-workspace 与孤立 ui 及 build require 后完成 UI 实机视觉验收',
+      compiled.runs,
+      240,
+      compiled.phrases,
+    )
+    expect(fullPhrase.matchRanges.map(r => fullPhrase.snippet.slice(r.start, r.end))).toEqual([
+      'UI 实机视觉验收',
+    ])
+
+    // Non-contiguous fallback with standalone UI + ui-workspace + build/require:
+    // highlights standalone UI and 实机视觉验收, skipping ui-workspace and build/require.
+    const scattered = extractSnippetAndRanges(
+      'build require 检查 ui-workspace 后完成 UI 部分的 实机视觉验收',
+      compiled.runs,
+      240,
+      compiled.phrases,
+    )
+    expect(scattered.matchRanges.map(r => scattered.snippet.slice(r.start, r.end))).toEqual([
+      'UI',
+      '实机视觉验收',
+    ])
+
+    // CJK-adjacent fallback still highlights 中文ui and 实机视觉验收
+    const cjkAdjacent = extractSnippetAndRanges(
+      'build 之后检查 中文ui 与 实机视觉验收',
+      compiled.runs,
+      240,
+      compiled.phrases,
+    )
+    expect(cjkAdjacent.matchRanges.map(r => cjkAdjacent.snippet.slice(r.start, r.end))).toEqual([
+      'ui',
+      '实机视觉验收',
+    ])
+  })
+
+  it('rejects unsupported queryMode values', () => {
+    expect(() => normalizeSessionRequest({ query: 'needle', queryMode: 'fuzzy' as never }, limits))
+      .toThrow(expectCode('SESSION_QUERY_INVALID_QUERY'))
+    expect(() => normalizeEventRequest({ sessionId: SessionId('s'), query: 'needle', queryMode: 'fuzzy' as never }, limits))
+      .toThrow(expectCode('SESSION_QUERY_INVALID_QUERY'))
   })
 })

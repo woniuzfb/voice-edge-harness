@@ -101,7 +101,9 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'session/create': 'owner-only', // owner creates a Session
   'session/initializeDefaultModel': 'owner-only', // owner initializes a Session default model
   'session/openWorkspacePath': 'owner-only', // owner opens a Workspace path
+  'session/preview': 'owner-only', // owner previews a Session read-only
   'session/search': 'owner-only', // owner searches across Sessions
+  'session/searchEvents': 'owner-only', // owner searches matching events within a Session
   'session/selectModel': 'owner-only', // owner selects a Session model
   'session/updateQueue': 'owner-only', // owner edits queued input
   'session/workspacePathApplications': 'owner-only', // owner applies a Workspace path

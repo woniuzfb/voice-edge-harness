@@ -26,13 +26,13 @@ import {
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '../src/index.ts'
-import { LEASE_FILENAME, SessionWriteLease } from '../src/lease.ts'
+import { leaseFilename, leasePath, LOCKS_DIRNAME, SessionWriteLease } from '../src/lease.ts'
 import type { JsonlSessionHandle } from '../src/storage.ts'
 import { sessionDir } from '../src/format.ts'
 
-// The lock's base name, duplicated for the hoisted mock factories: they run
-// while `../src/lease.ts` is still evaluating, before LEASE_FILENAME exists.
-const LOCK = vi.hoisted(() => 'session.lock')
+// The lock's suffix, duplicated for the hoisted mock factories: they run
+// while `../src/lease.ts` is still evaluating.
+const LOCK = vi.hoisted(() => '.lock')
 
 const refuse = vi.hoisted(() => ({
   /** Next open of a lock file fails EACCES (read-only directory). */
@@ -132,8 +132,8 @@ async function mount(root: string): Promise<SessionPersistence> {
   return ctx.sessionPersistence
 }
 
-function lockPath(root: string, id: string, cwd = '/work'): string {
-  return join(sessionDir(root, cwd, SessionId(id)), LEASE_FILENAME)
+function lockPath(root: string, id: string): string {
+  return leasePath(join(root, LOCKS_DIRNAME), SessionId(id))
 }
 
 /**
@@ -210,7 +210,7 @@ describe('cross-process write lock', () => {
     const root = await freshRoot()
     const backend = await mount(root)
     await expect(backend.open(SessionId('absent'), 'write')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
-    expect(existsSync(join(root, LEASE_FILENAME))).toBe(false)
+    expect(existsSync(lockPath(root, 'absent'))).toBe(false)
   })
 
   it('write-opening an absent id under an existing project directory reports not-found', async () => {
@@ -230,9 +230,11 @@ describe('cross-process write lock', () => {
     const handle = await backend.create(meta('erased'))
     // The lock is taken only at the first materializing write, so an
     // unmaterialized session creates neither its directory nor a lock file.
-    expect(existsSync(join(lockPath(root, 'erased'), '..'))).toBe(false)
+    expect(existsSync(sessionDir(root, '/work', SessionId('erased')))).toBe(false)
+    expect(existsSync(lockPath(root, 'erased'))).toBe(false)
     await handle.close()
-    expect(existsSync(join(lockPath(root, 'erased'), '..'))).toBe(false)
+    expect(existsSync(sessionDir(root, '/work', SessionId('erased')))).toBe(false)
+    expect(existsSync(lockPath(root, 'erased'))).toBe(false)
     await expect(backend.stat(SessionId('erased'))).resolves.toBeUndefined()
   })
 
@@ -368,7 +370,7 @@ describe('cross-process write lock', () => {
     await writer.close()
     // Corrupt the stored header line so the open fails after the lock is
     // acquired (a garbled tail would be recovered as torn, not refused).
-    const dir = join(lockPath(root, 'open-and-release-fail'), '..')
+    const dir = sessionDir(root, '/work', SessionId('open-and-release-fail'))
     const log = (await readdir(dir)).find(name => name.endsWith('.jsonl'))
     const stored = await readFile(join(dir, String(log)), 'utf8')
     await writeFile(join(dir, String(log)), `#${stored.slice(1)}`)
@@ -405,20 +407,22 @@ describe('cross-process write lock', () => {
 
   it.skipIf(process.platform === 'win32')('release is idempotent and never removes the lock file', async () => {
     const root = await freshRoot()
-    const dir = join(root, 'solo')
-    const lease = await SessionWriteLease.acquire(dir, SessionId('solo'))
+    const dir = join(root, LOCKS_DIRNAME)
+    const soloId = SessionId('solo')
+    const soloLock = leasePath(dir, soloId)
+    const lease = await SessionWriteLease.acquire(dir, soloId)
     await lease.release()
     await lease.release()
     // The file survives every release, keeping the stable inode later
     // lockers verify against; the kernel lock died with the descriptor.
-    expect(existsSync(join(dir, LOCK))).toBe(true)
-    const successor = await SessionWriteLease.acquire(dir, SessionId('solo'))
+    expect(existsSync(soloLock)).toBe(true)
+    expect(leaseFilename(soloId)).toHaveLength(69)
+    const successor = await SessionWriteLease.acquire(dir, soloId)
     await successor.release()
-    expect(existsSync(join(dir, LOCK))).toBe(true)
+    expect(existsSync(soloLock)).toBe(true)
   })
 
-
-  it('keeps distinct sessions independently lockable', async () => {
+  it('keeps distinct sessions independently lockable and excludes .locks from listing', async () => {
     const root = await freshRoot()
     const backend = await mount(root)
     const a = await backend.create(meta('indep-a'))
@@ -426,9 +430,72 @@ describe('cross-process write lock', () => {
     await a.append([...EVENTS])
     await b.append([...EVENTS])
     if (process.platform !== 'win32') {
-      expect((await readdir(join(lockPath(root, 'indep-a'), '..'))).filter(name => name === LOCK)).toHaveLength(1)
+      const locks = await readdir(join(root, LOCKS_DIRNAME))
+      expect(locks.filter(name => name.endsWith(LOCK))).toHaveLength(2)
+      expect(locks.every(name => name.length === 69)).toBe(true)
     }
+    const listed = await backend.list()
+    expect(listed.map(item => item.header.id).sort()).toEqual(['indep-a', 'indep-b'])
     await a.close()
     await b.close()
+  })
+
+  it('cross-instance delete rejects with SessionAlreadyOwnedError while another instance holds the writer and leaves log intact', async () => {
+    const root = await freshRoot()
+    const instanceA = await mount(root)
+    const instanceB = await mount(root)
+    const id = SessionId('held-by-b')
+    const holder = await instanceB.create(meta(id))
+    await holder.append([...EVENTS])
+
+    await expect(instanceA.delete?.(id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+    const after = await instanceA.stat(id)
+    expect(after).toBeDefined()
+    const reader = await instanceA.open(id, 'read')
+    expect((await reader.read()).events).toHaveLength(2)
+    await reader.close()
+
+    await holder.close()
+    await instanceA.delete?.(id)
+    await expect(instanceA.stat(id)).resolves.toBeUndefined()
+    if (process.platform !== 'win32') {
+      // Independent lock file survives session directory deletion.
+      expect(existsSync(lockPath(root, id))).toBe(true)
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('blocks concurrent write-open/recreate from another instance while delete holds the independent lease', async () => {
+    const root = await freshRoot()
+    const instanceA = await mount(root)
+    const instanceB = await mount(root)
+    const id = SessionId('delete-vs-recreate')
+    const writer = await instanceA.create(meta(id))
+    await writer.append([...EVENTS])
+    await writer.close()
+
+    const enteredDelete = Promise.withResolvers<undefined>()
+    const releaseDelete = Promise.withResolvers<undefined>()
+    const targetObj: SessionPersistence & { deleteStored?: (this: SessionPersistence, target: SessionId) => Promise<void> } = instanceA
+    const deleteStoredFn = targetObj.deleteStored
+    if (deleteStoredFn === undefined) throw new Error('expected deleteStored method')
+    targetObj.deleteStored = async (target: SessionId): Promise<void> => {
+      targetObj.deleteStored = deleteStoredFn
+      await deleteStoredFn.call(instanceA, target)
+      enteredDelete.resolve(undefined)
+      await releaseDelete.promise
+    }
+
+    const deleting = instanceA.delete?.(id)
+    await enteredDelete.promise
+
+    // Session directory is already removed, yet the independent lock inode still blocks instanceB.
+    expect(existsSync(sessionDir(root, '/work', id))).toBe(false)
+    const creator = await instanceB.create(meta(id))
+    await expect(creator.append([...EVENTS])).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+    await creator.close()
+
+    releaseDelete.resolve(undefined)
+    await deleting
+    await expect(instanceA.stat(id)).resolves.toBeUndefined()
   })
 })

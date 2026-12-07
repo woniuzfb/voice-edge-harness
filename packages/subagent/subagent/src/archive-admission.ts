@@ -48,11 +48,35 @@ export function installSubagentArchiveAdmission(
     }
   })
   ctx.on('agent/pre-step', ({ agent }, next) => {
-    const archived = ctx.get('workspaceRegistry')?.archivedSessionIds
-    return archived !== undefined && ancestorsOf(agent).some(id => archived.includes(id))
-      ? Promise.resolve({ kind: 'reject' as const })
-      : next()
+    const registry = ctx.get('workspaceRegistry')
+    if (registry !== undefined) {
+      const ancestors = ancestorsOf(agent)
+      const blocked = hasDeleteState(registry, agent.id)
+        || ancestors.some(id =>
+          hasDeleteState(registry, id)
+          || hasArchiveState(registry, id)
+          || registry.archivedSessionIds.includes(id),
+        )
+      if (blocked) return Promise.resolve({ kind: 'reject' as const })
+    }
+    return next()
   })
+}
+
+/** Check delete tombstone state while remaining tolerant of partial test registry stubs. */
+function hasDeleteState(
+  registry: { getSessionDeleteState?(id: SessionId): string | undefined },
+  id: SessionId,
+): boolean {
+  return registry.getSessionDeleteState?.(id) !== undefined
+}
+
+/** Check transient archive state while remaining tolerant of partial test registry stubs. */
+function hasArchiveState(
+  registry: { getSessionArchiveState?(id: SessionId): string | undefined },
+  id: SessionId,
+): boolean {
+  return registry.getSessionArchiveState?.(id) !== undefined
 }
 
 /**

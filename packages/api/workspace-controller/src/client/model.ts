@@ -269,20 +269,26 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   ): Promise<RemoteResult<WorkspaceDeleteSessionValue>> {
     const result = await this.remote.deleteSession({ sessionId })
     if (result.ok) {
-      if (this.archivedSessionIds.includes(sessionId)) {
-        this.installArchived(this.archivedSessionIds.filter(id => id !== sessionId))
-      }
-      if (this.pinnedSessionIds.includes(sessionId)) {
-        this.installPinned(this.pinnedSessionIds.filter(id => id !== sessionId))
-      }
-      const hasSession = this.items.some(item => item.sessionIds.includes(sessionId))
-      if (hasSession) {
-        this.items = this.items.map(item => (
-          item.sessionIds.includes(sessionId)
-            ? { ...item, sessionIds: item.sessionIds.filter(id => id !== sessionId) }
-            : item
-        ))
-        this.invalidate()
+      const removedList = result.value.deletedIds !== undefined
+        ? result.value.deletedIds
+        : (result.value.deleted ? [sessionId] : [])
+      if (removedList.length > 0) {
+        const removed = new Set(removedList)
+        if (this.archivedSessionIds.some(id => removed.has(id))) {
+          this.installArchived(this.archivedSessionIds.filter(id => !removed.has(id)))
+        }
+        if (this.pinnedSessionIds.some(id => removed.has(id))) {
+          this.installPinned(this.pinnedSessionIds.filter(id => !removed.has(id)))
+        }
+        const hasSession = this.items.some(item => item.sessionIds.some(id => removed.has(id)))
+        if (hasSession) {
+          this.items = this.items.map(item => (
+            item.sessionIds.some(id => removed.has(id))
+              ? { ...item, sessionIds: item.sessionIds.filter(id => !removed.has(id)) }
+              : item
+          ))
+          this.invalidate()
+        }
       }
     }
     return result

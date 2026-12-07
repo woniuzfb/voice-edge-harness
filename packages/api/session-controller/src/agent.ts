@@ -9,11 +9,11 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-agent-team'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
-import { isConversationStartEvent } from './list.ts'
+import { isConversationStartEvent, type ListActivityEvaluator } from './list.ts'
 
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
@@ -120,8 +120,14 @@ export class ApiSessionAgentController {
   private readonly claims = new Map<SessionId, Promise<void>>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
 
-  /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
-  constructor(private readonly ctx: Context) {}
+  /**
+   * @param ctx - Host context carrying Agent, model, persistence, and Typert services.
+   * @param listActivity - optional activity evaluator backed by registered list-activity contributors.
+   */
+  constructor(
+    private readonly ctx: Context,
+    private readonly listActivity?: ListActivityEvaluator,
+  ) {}
 
   /**
    * Configure Session and Agent lookups for Typert.
@@ -167,6 +173,18 @@ export class ApiSessionAgentController {
     sessionId: SessionId,
     observation?: SessionObservation,
   ): Promise<ApiSessionAgentResult> {
+    const registry: { getSessionDeleteState?: (id: SessionId) => string | undefined } | undefined =
+      this.ctx.get('workspaceRegistry')
+    const deleteState = registry?.getSessionDeleteState?.(sessionId)
+    if (deleteState !== undefined) {
+      return {
+        error: new RemoteError(
+          'session/agent-busy',
+          `session "${sessionId}" is unavailable while delete state is "${deleteState}"`,
+          { reason: `delete-state:${deleteState}` },
+        ),
+      }
+    }
     const live = this.liveAgent(sessionId)
     if (live !== undefined) return live
     const attached = this.ctx.sessions.get(sessionId)
@@ -349,7 +367,13 @@ export class ApiSessionAgentController {
       observation = await this.ctx.sessionQuery.observeSession(sessionId)
     } catch (error: unknown) {
       if (!(error instanceof SessionQueryError) || error.code !== 'SESSION_QUERY_SESSION_NOT_FOUND') throw error
-      return this.createAgent(sessionId, request.cwd, await this.composeAgent(request.agentPreset))
+      const composition = await this.composeAgent(request.agentPreset)
+      const registry: { getSessionDeleteState?: (id: SessionId) => string | undefined } | undefined =
+        this.ctx.get('workspaceRegistry')
+      if (registry?.getSessionDeleteState?.(sessionId) !== undefined) {
+        return this.createMinted(request.cwd, composition)
+      }
+      return this.createAgent(sessionId, request.cwd, composition)
     }
     let reusable: boolean
     {
@@ -360,7 +384,7 @@ export class ApiSessionAgentController {
       if (observed.header.cwd !== request.cwd) {
         throw new ApiSessionCwdConflict(sessionId, request.cwd, observed.header.cwd)
       }
-      reusable = request.reusable(sessionId) && !observed.events.some(event => isConversationStartEvent(event.type))
+      reusable = request.reusable(sessionId) && !observed.events.some(event => this.isConversationStart(event))
     }
     const composition = await this.composeAgent(request.agentPreset)
     if (!reusable) return this.createMinted(request.cwd, composition)
@@ -428,7 +452,14 @@ export class ApiSessionAgentController {
     const metadata = this.ctx.get('sessionProjections')
       ?.snapshot(session, ['sessionListMetadata'])
       .values.sessionListMetadata
-    return metadata?.blank !== false
+    if (metadata?.blank === false) return false
+    return this.listActivity === undefined || this.listActivity.isBlankByContributors(session)
+  }
+
+  private isConversationStart(event: SessionEvent): boolean {
+    return this.listActivity !== undefined
+      ? this.listActivity.isConversationStart(event)
+      : isConversationStartEvent(event.type)
   }
 
   /** Without a roster, reuse cannot apply a named preset. */

@@ -142,4 +142,22 @@ describe('Job archive admission', () => {
     await stop(ctx, owner)
     expect(jobs.kills).toEqual([])
   })
+
+  it('kills owned running jobs and waits for settlement on workspace/session-delete-drain', async () => {
+    const { ctx, jobs } = await harness()
+    jobs.rows.push(
+      { id: 'bash-1', label: 'worker', owner, status: 'running' },
+      { id: 'bash-2', label: 'other-owner', owner: other, status: 'running' },
+    )
+    setTimeout(() => {
+      const row = jobs.rows.find(entry => entry.id === 'bash-1')
+      if (row !== undefined) row.status = 'completed'
+    }, 30)
+    await ctx.parallel('workspace/session-delete-drain', {
+      sessionId: owner,
+      signal: AbortSignal.timeout(2_000),
+    })
+    expect(jobs.kills).toEqual([[JobId('bash-1'), owner, 'session deleted']])
+    expect(jobs.get(JobId('bash-2')).status).toBe('running')
+  })
 })
