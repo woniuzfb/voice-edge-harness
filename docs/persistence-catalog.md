@@ -82,6 +82,7 @@ The [format references](persistence-changes/historical-formats/README.md) cover 
 | `event:turn/end` | event | `0f8512903d94f57a4748fa1a2092e64342856796684e6b8343db685b192745ce` | [`{ type: "turn/end" }`](#persistence-type-sha256-0f8512903d94f57a4748fa1a2092e64342856796684e6b8343db685b192745ce) |
 | `event:turn/start` | event | `aa0957eca50aeb28bcd2e6930b95809926edacb550c8c340ba526ba6b861b3d8` | [`{ type: "turn/start" }`](#persistence-type-sha256-aa0957eca50aeb28bcd2e6930b95809926edacb550c8c340ba526ba6b861b3d8) |
 | `event:user/message` | event | `50a15408d511e9be3fa93abff37a38ae770f3ab905fc6849fee0d989200d2b97` | [`{ type: "user/message" }`](#persistence-type-sha256-50a15408d511e9be3fa93abff37a38ae770f3ab905fc6849fee0d989200d2b97) |
+| `event:ve/role-assigned` | event | `8174e4fcb18d48f526b1470958766acf2b49d225ec6f3f20763ad8115d956139` | [`{ type: "ve/role-assigned" }`](#persistence-type-sha256-8174e4fcb18d48f526b1470958766acf2b49d225ec6f3f20763ad8115d956139) |
 | `event:voice-edge/finish` | event | `7c70350bd3e0c73ccf976f31990249e71378a59a2ebb9d4b354b79337c3f1a0b` | [`{ type: "voice-edge/finish" }`](#persistence-type-sha256-7c70350bd3e0c73ccf976f31990249e71378a59a2ebb9d4b354b79337c3f1a0b) |
 | `event:voice-edge/model-event` | event | `e10c756e62e22ea8a22cd483ab32adc421c1fd323d6b200026810735b16de9ce` | [`{ type: "voice-edge/model-event" }`](#persistence-type-sha256-e10c756e62e22ea8a22cd483ab32adc421c1fd323d6b200026810735b16de9ce) |
 | `event:voice-edge/sync` | event | `4883eb1f153a6888dee84fd2bb8ee45ed696054172e1052eadaa34c857262f6a` | [`{ type: "voice-edge/sync" }`](#persistence-type-sha256-4883eb1f153a6888dee84fd2bb8ee45ed696054172e1052eadaa34c857262f6a) |
@@ -1307,6 +1308,26 @@ Source: [`packages/core/session/src/types.ts:294`](../packages/core/session/src/
 
 Source: [`packages/core/session/src/types.ts:315`](../packages/core/session/src/types.ts)
 
+### `ve/*`
+
+<a id="verole-assigned--log-only"></a>
+
+#### `ve/role-assigned` — log-only
+
+```ts persistence-catalog
+/** Persistent VE workflow role assignment recorded on the session log. */
+'ve/role-assigned': {
+  /** Assigned VE workflow role (`foreman`, `audit-lead`, or `impl-lead`). */
+  readonly role: 'foreman' | 'audit-lead' | 'impl-lead'
+  /** Optional associated draft identifier. */
+  readonly draftId?: string
+  /** ISO-8601 timestamp when the role was assigned. */
+  readonly assignedAt: string
+}
+```
+
+Source: [`packages/host/command-ve/src/session-role.ts:17`](../packages/host/command-ve/src/session-role.ts)
+
 ### `voice-edge/*`
 
 <a id="voice-edgefinish--log-only"></a>
@@ -1613,6 +1634,14 @@ SHA-256: `6ab45ac76839722df912f3ba50f1c6b41f2d614bde11f1aabfae04117ccdc80d`
 SHA-256: `17aae616ef020b8b9f011ec398ec935450fb06d3e2a0722c456f63aeaf5ff728`
 
 `"at"`
+
+<a id="persistence-type-sha256-b94b89b3076081ec3d04c88f0fc764be732272d1f19984d131044f7883554b77"></a>
+
+### `"audit-lead"`
+
+SHA-256: `b94b89b3076081ec3d04c88f0fc764be732272d1f19984d131044f7883554b77`
+
+`"audit-lead"`
 
 <a id="persistence-type-sha256-1e346446e183ee76f48d7994c97ecb302bddc682abb60b8a10ea0bb26223a69c"></a>
 
@@ -1982,6 +2011,14 @@ SHA-256: `bd499eac047efe091a4df7382eadd06d25cf0cb31fee3981e8b24d85762841cd`
 
 `"finish"`
 
+<a id="persistence-type-sha256-b09df1d4b18331494cd16ce91d28593d75f0deddcadc5e7749639797e93fa49a"></a>
+
+### `"foreman"`
+
+SHA-256: `b09df1d4b18331494cd16ce91d28593d75f0deddcadc5e7749639797e93fa49a`
+
+`"foreman"`
+
 <a id="persistence-type-sha256-2da725e554cd89301d829ed9dc45a572c3cd1b93b5e91d0d71f007976d8a0863"></a>
 
 ### `"fork"`
@@ -2109,6 +2146,14 @@ SHA-256: `58f94390b982f8a5ac1f4f235ba612557f4a1dc4a995d8b1cec63ce7639decb0`
 SHA-256: `ebb768d85ec87fb68e42fc14fd7d8535b5ac11791b14d04c6770180f0a719bf8`
 
 `"image/webp"`
+
+<a id="persistence-type-sha256-8c157d219b1ed173e47b2f885ee43ba24ffde615e5e54a11d311306d7ecad423"></a>
+
+### `"impl-lead"`
+
+SHA-256: `8c157d219b1ed173e47b2f885ee43ba24ffde615e5e54a11d311306d7ecad423`
+
+`"impl-lead"`
 
 <a id="persistence-type-sha256-f311671e07bc7fa645a0b6597de9966b97147956565296ba76a36543801b66c5"></a>
 
@@ -3123,6 +3168,14 @@ SHA-256: `9645cf93769a6dfb227bd400bd6cb9fa7bab9140f4a851e4ae92514ade6e3114`
 SHA-256: `de25352d2dc4196309bd84b5bac6319f6d5c898ea0e82bb5ae66c5738d0d426f`
 
 `"user/message"`
+
+<a id="persistence-type-sha256-212049e132f005050ee19f99e0493fb25e8152c82decf1130bdf0c93c98d3cc7"></a>
+
+### `"ve/role-assigned"`
+
+SHA-256: `212049e132f005050ee19f99e0493fb25e8152c82decf1130bdf0c93c98d3cc7`
+
+`"ve/role-assigned"`
 
 <a id="persistence-type-sha256-61d38f0587fb59aa3967c7f0d0e5d3fba62d026bd32e0eedca29973051b5a0c5"></a>
 
@@ -5961,6 +6014,18 @@ One of:
 - [`{ ignorable?, seq, surfaceOp, time, … }`](#persistence-type-sha256-7af85bf70d4eafce63e739adae38ea85501e68df3a0e22f97f3a0be90fd9e4cb)
 - [`{ ignorable?, seq, time, type }`](#persistence-type-sha256-e3e77b26f0148755a505f5b8ea843a3be117827d4703bb5754d9dc8ddbef521f)
 
+<a id="persistence-type-sha256-6beeba556f4f6160655c9d6cac5581a6173ab833f62e0bb41b0fec8cb583959d"></a>
+
+### `union (3 variants)`
+
+SHA-256: `6beeba556f4f6160655c9d6cac5581a6173ab833f62e0bb41b0fec8cb583959d`
+
+One of:
+
+- `"audit-lead"`
+- `"foreman"`
+- `"impl-lead"`
+
 <a id="persistence-type-sha256-904bf499d98be4a3a5f836fcac533b6c4899569b018071e6604e1d32657d00fd"></a>
 
 ### `union (3 variants)`
@@ -6138,6 +6203,20 @@ Sources: [`packages/core/session/src/types.ts:369`](../packages/core/session/src
 | `name` | required | `string` |
 | `step` | required | `number` |
 | `turn` | required | `number` |
+
+<a id="persistence-type-sha256-c15305193994c526b8ddfd532c370810c8d5da7032af36da17c6b4a42f5572dc"></a>
+
+### `{ assignedAt, draftId?, role }`
+
+SHA-256: `c15305193994c526b8ddfd532c370810c8d5da7032af36da17c6b4a42f5572dc`
+
+Sources: [`packages/host/command-ve/src/session-role.ts:17`](../packages/host/command-ve/src/session-role.ts)
+
+| Property | Presence | Type |
+|---|---|---|
+| `assignedAt` | required | `string` |
+| `draftId` | optional | `string` |
+| `role` | required | [`union (3 variants)`](#persistence-type-sha256-6beeba556f4f6160655c9d6cac5581a6173ab833f62e0bb41b0fec8cb583959d) |
 
 <a id="persistence-type-sha256-4e9360fbc2e2b8ae9bfd70f5de8408c5ccfdd39eef614daa9e61a4dc20b41f0a"></a>
 
@@ -9611,6 +9690,22 @@ SHA-256: `50a15408d511e9be3fa93abff37a38ae770f3ab905fc6849fee0d989200d2b97`
 | `surfaceOp` | required | [`SurfaceOp`](#persistence-type-sha256-335e242de1fcc17b6ca920fc420d71bec2d76e53e37955c00948b65ab77f05c5) |
 | `time` | required | `number` |
 | `type` | required | `"user/message"` |
+
+<a id="persistence-type-sha256-8174e4fcb18d48f526b1470958766acf2b49d225ec6f3f20763ad8115d956139"></a>
+
+<a id="persistence-type-eventverole-assigned"></a>
+
+### `{ type: "ve/role-assigned" }`
+
+SHA-256: `8174e4fcb18d48f526b1470958766acf2b49d225ec6f3f20763ad8115d956139`
+
+| Property | Presence | Type |
+|---|---|---|
+| `data` | required | [`{ assignedAt, draftId?, role }`](#persistence-type-sha256-c15305193994c526b8ddfd532c370810c8d5da7032af36da17c6b4a42f5572dc) |
+| `ignorable` | optional | `true` |
+| `seq` | required | `number` |
+| `time` | required | `number` |
+| `type` | required | `"ve/role-assigned"` |
 
 <a id="persistence-type-sha256-7c70350bd3e0c73ccf976f31990249e71378a59a2ebb9d4b354b79337c3f1a0b"></a>
 

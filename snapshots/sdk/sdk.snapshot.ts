@@ -203,6 +203,18 @@ const SDK_ASSERTIONS: Readonly<Record<string, SdkAssertions>> = {
     replayStandaloneCommands: true,
     commandAttachments: true,
   },
+  've-run-impl': {
+    environment: { DSH_PERMISSION_MODE: 'workspace-write' },
+    patches: [fileURLToPath(new URL('./ve-run-impl/runtime.cordis.yml', import.meta.url))],
+    modelRequestsFile: 've-run-impl-requests.jsonl',
+    replayStandaloneCommands: true,
+  },
+  've-run-audit': {
+    environment: { DSH_PERMISSION_MODE: 'workspace-write' },
+    patches: [fileURLToPath(new URL('./ve-run-audit/runtime.cordis.yml', import.meta.url))],
+    modelRequestsFile: 've-run-audit-requests.jsonl',
+    replayStandaloneCommands: true,
+  },
   'minimal-image-compaction': {
     expectedFinalResponse: 'MINIMAL_IMAGE_OK',
     expectedTools: { bash: ['command'], read_image: ['file_path'], working_directory: [] },
@@ -823,6 +835,7 @@ async function runScenario(scenario: CorpusScenario): Promise<{
     DSH_SNAPSHOT_MODEL: route.model,
     DSH_TELEMETRY_DISABLED: '1',
     DSH_AGENTS_HOME: join(cwd, '.agents'),
+    VEH_HOME: join(dshHome, 'veh'),
     NODE_OPTIONS: [process.env.NODE_OPTIONS, '--disable-warning=ExperimentalWarning'].filter(Boolean).join(' '),
     ...parentFixture === undefined ? {} : {
       DSH_SNAPSHOT_FILE: parentFixture,
@@ -1219,6 +1232,41 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
       )
       reconcileCatalogCreationTimes(ordered.map(log => log.content), 'validate')
       const actualContext = contextOf(ordered, cwd)
+      if (scenario.name === 've-run-impl' || scenario.name === 've-run-audit') {
+        const parent = ordered[0]!
+        const events = parseSessionLog(parent.content)
+        const expectedRole = scenario.name === 've-run-impl' ? 'impl-lead' : 'audit-lead'
+        const expectedDraftId = scenario.name === 've-run-impl'
+          ? '2026-12-08_1200_ve_impl_snapshot'
+          : '2026-12-08_1200_ve_audit_snapshot'
+        const expectedBodyMarkers = scenario.name === 've-run-impl'
+          ? ['VE_IMPL_CONTRACT_SENTINEL', '[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]']
+          : [expectedDraftId, 'versions/v001.md', '[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]']
+        const expectedSystemMarker = scenario.name === 've-run-impl'
+          ? '[VE Implementation Team Lead Runtime Redlines]'
+          : '[VE Audit Team Lead Runtime Redlines]'
+
+        expect(events.filter(event => event.type === 've/role-assigned').map(event => event.data)).toEqual([
+          expect.objectContaining({ role: expectedRole, draftId: expectedDraftId }),
+        ])
+        const userMessages = events.filter(event => event.type === 'user/message')
+        expect(userMessages.some(event => (event.data.source as JsonObject | undefined)?.kind === 've-role-redline')).toBe(false)
+        expect(modelRequests.length).toBeGreaterThanOrEqual(1)
+        const firstRequest = modelRequests[0]!
+        const requestMessages = firstRequest.messages as JsonObject[]
+        expect(requestMessages.some(msg => (msg.source as JsonObject | undefined)?.kind === 've-role-redline')).toBe(false)
+        const serializedMessages = JSON.stringify(requestMessages)
+        for (const marker of expectedBodyMarkers) {
+          expect(serializedMessages).toContain(marker)
+        }
+        const systemText = assembledSystem(parent)
+        expect(systemText).toContain(expectedSystemMarker)
+        const expectedReply = scenario.name === 've-run-impl' ? 'VE_RUN_IMPL_OK' : 'VE_RUN_AUDIT_OK'
+        const assistantMessages = events.filter(event => event.type === 'assistant/message')
+        expect(assistantMessages.at(-1)).toMatchObject({
+          data: { message: { content: [{ type: 'text', text: expectedReply }] } },
+        })
+      }
       if (scenario.name === 'team-default-enabled') {
         const parent = ordered[0]!
         const events = parseSessionLog(parent.content)
@@ -1677,7 +1725,14 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
       const expectedContext = contextOfContents(expectedContents)
       const actualSnapshots = normalizeSessionSnapshots(ordered.map(log => log.content), actualContext, { nativeWriterOutput: true })
       const expectedSnapshots = normalizeSessionSnapshots(expectedContents, expectedContext, { nativeWriterOutput: true })
-      expect(actualSnapshots.map(records), `${scenario.name}: sessions`).toEqual(expectedSnapshots.map(records))
+      const normalizeVeAssignedAt = (rows: JsonObject[]): JsonObject[] => rows.map((row) => {
+        if (row.type !== 've/role-assigned') return row
+        const data = row.data as JsonObject | undefined
+        if (data === undefined || typeof data.assignedAt !== 'string') return row
+        return { ...row, data: { ...data, assignedAt: '{{assignedAt}}' } }
+      })
+      expect(actualSnapshots.map(content => normalizeVeAssignedAt(records(content))), `${scenario.name}: sessions`)
+        .toEqual(expectedSnapshots.map(content => normalizeVeAssignedAt(records(content))))
       await verifyHeaders(scenario, ordered, actualContext, assertions.dshSdkChild?.agentConfig)
 
       // Genuine SDK protocol cases retain their secondary wire projections.

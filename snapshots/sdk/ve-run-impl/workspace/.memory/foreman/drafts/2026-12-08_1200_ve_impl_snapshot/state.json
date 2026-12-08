@@ -1,0 +1,32 @@
+{
+  "schema_version": 2,
+  "draft_id": "2026-12-08_1200_ve_impl_snapshot",
+  "task_slug": "ve_impl_snapshot",
+  "status": "FROZEN",
+  "requirement": "VE impl snapshot",
+  "requirement_sha256": "3ccd222ced1d1b66a0e2a4ef0a0f334ef29792f666abd109f0c9fb6c08a04e5f",
+  "revision": 1,
+  "current_version_file": "versions/v001.md",
+  "current_version_sha256": "3607106c35d6ff53df7dfb24f9b408b1416478a4502a137d0a77c8add0d55462",
+  "attachment_hashes": [],
+  "effective_lessons_sha256": "9eeb2ce98b8ff4b8468f9e50d5c2fb2f27afb154358ec1e329550eeb960e710d",
+  "template_sha256": "13c416085d06b6a6c129e3f6e041e50295cfd99a49d5bdcd34a2c44ff0ed31cc",
+  "basis_status": "FRESH",
+  "frozen_basis_hashes": {
+    "$VEH_HOME/ve/01-prompt-spec.md": "a88fd834e3d2d3e4e57333a1f9c332b7963080dde90cb6c33f1726544e4273da",
+    "$VEH_HOME/ve/02-team-workflow.md": "d030f9c0fa7aea94661751cbb20861ed425fbae9df48f4d3bd6d8a25ecbc51ea",
+    "$VEH_HOME/ve/templates/team-task-prompt.template.md": "13c416085d06b6a6c129e3f6e041e50295cfd99a49d5bdcd34a2c44ff0ed31cc"
+  },
+  "head_sha": null,
+  "open_blockers": [],
+  "frozen_export_path": ".memory/prompt/2026-12-08_1200_ve_impl_snapshot.md",
+  "frozen_export_sha256": "ecf13da47b22e760775b28f00a426d8bface77030a91c8a02f8cf9ed8fe41e7c",
+  "frozen_at": "2026-12-08T12:00:00.000Z",
+  "superseded_by": null,
+  "archived_export_path": null,
+  "parent_draft_id": null,
+  "basis_override_ack": null,
+  "created_at": "2026-12-08T12:00:00.000Z",
+  "updated_at": "2026-12-08T12:00:00.000Z",
+  "final_prompt_sha256": "9999753071a0a9e32d5d1bebc2bb6a91cb464dde7cc09f454947939c06428797"
+}

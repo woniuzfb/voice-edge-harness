@@ -214,6 +214,192 @@
       "items": {
         "type": "string"
       }
+    },
+    "dual_reviews": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "review_round_id",
+          "phase",
+          "round",
+          "reviewer_a",
+          "reviewer_b",
+          "focus_a",
+          "focus_b",
+          "mode",
+          "swapped_focus_completed",
+          "small_scope_exemption",
+          "is_fresh_pair",
+          "p0_count",
+          "p1_count",
+          "p2_count",
+          "cross_exam_completed",
+          "report_ref"
+        ],
+        "properties": {
+          "review_round_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "phase": {
+            "enum": [
+              "milestone_a",
+              "stage_3_initial",
+              "stage_3_fresh_pair",
+              "stage_4_compare",
+              "stage_5_rework",
+              "post_finalize_rework"
+            ]
+          },
+          "round": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reviewer_a": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reviewer_b": {
+            "type": "string",
+            "minLength": 1
+          },
+          "focus_a": {
+            "type": "string",
+            "minLength": 1
+          },
+          "focus_b": {
+            "type": "string",
+            "minLength": 1
+          },
+          "mode": {
+            "enum": [
+              "swapped_focus",
+              "small_scope_single_round"
+            ]
+          },
+          "swapped_focus_completed": {
+            "type": "boolean"
+          },
+          "small_scope_exemption": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "kind",
+                  "touches_arch_or_state_machine",
+                  "touches_security_or_schema"
+                ],
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "doc",
+                      "code"
+                    ]
+                  },
+                  "touches_arch_or_state_machine": {
+                    "type": "boolean"
+                  },
+                  "touches_security_or_schema": {
+                    "type": "boolean"
+                  },
+                  "changed_files": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "changed_lines": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "target_doc_total_lines": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "evidence_ref": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            ]
+          },
+          "is_fresh_pair": {
+            "type": "boolean"
+          },
+          "p0_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "p1_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "p2_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cross_exam_completed": {
+            "type": "boolean"
+          },
+          "report_ref": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "stage_gates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stage",
+          "passed",
+          "checked_at",
+          "required_artifacts",
+          "dual_review_ids"
+        ],
+        "properties": {
+          "stage": {
+            "enum": [
+              "stage_0",
+              "stage_1_milestone_a",
+              "stage_2_milestone_b",
+              "stage_3_pre_pass",
+              "stage_4_compare",
+              "stage_5_rework",
+              "stage_6_finalize"
+            ]
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "checked_at": {
+            "type": "string",
+            "minLength": 1
+          },
+          "required_artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "dual_review_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
     }
   }
 }

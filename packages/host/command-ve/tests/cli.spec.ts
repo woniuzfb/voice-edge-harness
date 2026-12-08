@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { resolvePackageRoot } from '../src/asset-root.ts'
-import { DEFAULT_AUDIT_LOOP_MAX_ROUNDS, isSafeDraftId, parseVeCommand, resolveUniquePrefix, VE_USAGE } from '../src/cli.ts'
+import { DEFAULT_AUDIT_MAX_ROUNDS, isSafeDraftId, parseVeCommand, resolveUniquePrefix, VE_USAGE } from '../src/cli.ts'
 
 const tempDirs: string[] = []
 
@@ -34,7 +34,7 @@ describe('asset-root resolver', () => {
   })
 })
 
-describe('CLI parser & attachment gate (Oracle 1)', () => {
+describe('CLI parser & attachment gate (Oracle 1, 12, 13)', () => {
   it('parses bare /ve and rejects attachments on bare /ve', () => {
     expect(parseVeCommand('')).toEqual({ ok: true, command: { kind: 'bare' } })
     expect(parseVeCommand('   ')).toEqual({ ok: true, command: { kind: 'bare' } })
@@ -84,33 +84,49 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
     expect(parseVeCommand('revise').ok).toBe(false)
   })
 
-  it('parses /ve audit single-round and --loop [--max-rounds N] and rejects invalid args or attachments', () => {
+  it('BUG_REPRO (Oracle 12): parses /ve audit [--max-rounds N] [--read-only] orthogonally, rejects removed --loop, and blocks attachments', () => {
     expect(parseVeCommand('audit d-1')).toEqual({
       ok: true,
-      command: { kind: 'audit', draftId: 'd-1', loop: false, maxRounds: DEFAULT_AUDIT_LOOP_MAX_ROUNDS },
+      command: { kind: 'audit', draftId: 'd-1', readOnly: false, maxRounds: DEFAULT_AUDIT_MAX_ROUNDS },
     })
-    expect(parseVeCommand('audit d-1 --loop')).toEqual({
+    expect(parseVeCommand('audit d-1 --max-rounds 1')).toEqual({
       ok: true,
-      command: { kind: 'audit', draftId: 'd-1', loop: true, maxRounds: 5 },
+      command: { kind: 'audit', draftId: 'd-1', readOnly: false, maxRounds: 1 },
     })
-    expect(parseVeCommand('audit d-1 --loop --max-rounds 3')).toEqual({
+    expect(parseVeCommand('audit d-1 --read-only')).toEqual({
       ok: true,
-      command: { kind: 'audit', draftId: 'd-1', loop: true, maxRounds: 3 },
+      command: { kind: 'audit', draftId: 'd-1', readOnly: true, maxRounds: DEFAULT_AUDIT_MAX_ROUNDS },
     })
+    // Orthogonal in both orders
+    expect(parseVeCommand('audit d-1 --read-only --max-rounds 3')).toEqual({
+      ok: true,
+      command: { kind: 'audit', draftId: 'd-1', readOnly: true, maxRounds: 3 },
+    })
+    expect(parseVeCommand('audit d-1 --max-rounds 3 --read-only')).toEqual({
+      ok: true,
+      command: { kind: 'audit', draftId: 'd-1', readOnly: true, maxRounds: 3 },
+    })
+
+    // Removed --loop is deterministically rejected
+    const loopErr = parseVeCommand('audit d-1 --loop')
+    expect(loopErr.ok).toBe(false)
+    if (!loopErr.ok) {
+      expect(loopErr.error).toContain('--loop')
+    }
+    expect(parseVeCommand('audit d-1 --loop --max-rounds 3').ok).toBe(false)
 
     expect(parseVeCommand('audit').ok).toBe(false)
-    expect(parseVeCommand('audit d-1 --max-rounds 3').ok).toBe(false)
-    expect(parseVeCommand('audit d-1 --loop --max-rounds 0').ok).toBe(false)
-    expect(parseVeCommand('audit d-1 --loop --max-rounds -2').ok).toBe(false)
-    expect(parseVeCommand('audit d-1 --loop --max-rounds 2.5').ok).toBe(false)
-    expect(parseVeCommand('audit d-1 --loop --max-rounds abc').ok).toBe(false)
-    expect(parseVeCommand('audit d-1 --loop --max-rounds').ok).toBe(false)
+    expect(parseVeCommand('audit d-1 --max-rounds 0').ok).toBe(false)
+    expect(parseVeCommand('audit d-1 --max-rounds -2').ok).toBe(false)
+    expect(parseVeCommand('audit d-1 --max-rounds 2.5').ok).toBe(false)
+    expect(parseVeCommand('audit d-1 --max-rounds abc').ok).toBe(false)
+    expect(parseVeCommand('audit d-1 --max-rounds').ok).toBe(false)
     expect(parseVeCommand('audit d-1 --unknown').ok).toBe(false)
     expect(parseVeCommand('audit d-1', true).ok).toBe(false)
-    expect(parseVeCommand('audit d-1 --loop --max-rounds 3', true).ok).toBe(false)
+    expect(parseVeCommand('audit d-1 --read-only --max-rounds 3', true).ok).toBe(false)
   })
 
-  it('parses freeze, review, decide, and status and blocks attachments on all 6 restricted entries', () => {
+  it('parses freeze, review, decide, and status and blocks attachments on all restricted entries', () => {
     expect(parseVeCommand('check d-1')).toEqual({ ok: true, command: { kind: 'check', draftId: 'd-1' } })
     expect(parseVeCommand('check').ok).toBe(false)
     expect(parseVeCommand('check d-1 extra').ok).toBe(false)
@@ -167,7 +183,7 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
     expect(parseVeCommand('unknown-cmd').ok).toBe(false)
   })
 
-  it('validates draft_id safety across resume, audit, check, and freeze', () => {
+  it('validates draft_id safety across resume, audit, check, freeze, and run impl|audit', () => {
     expect(isSafeDraftId('2026-11-28_1200_auth_fix')).toBe(true)
     expect(isSafeDraftId('draft_v1.2')).toBe(true)
     expect(isSafeDraftId('')).toBe(false)
@@ -185,9 +201,11 @@ describe('CLI parser & attachment gate (Oracle 1)', () => {
         `resume ${badId}`,
         `resume ${badId} update note`,
         `audit ${badId}`,
-        `audit ${badId} --loop --max-rounds 2`,
+        `audit ${badId} --max-rounds 2 --read-only`,
         `check ${badId}`,
         `freeze ${badId}`,
+        `run impl ${badId}`,
+        `run audit ${badId}`,
       ]) {
         const res = parseVeCommand(cmd)
         expect(res.ok).toBe(false)
@@ -235,11 +253,11 @@ describe('unambiguous prefix shorthand resolution', () => {
     })
     expect(parseVeCommand('a d-1')).toEqual({
       ok: true,
-      command: { kind: 'audit', draftId: 'd-1', loop: false, maxRounds: DEFAULT_AUDIT_LOOP_MAX_ROUNDS },
+      command: { kind: 'audit', draftId: 'd-1', readOnly: false, maxRounds: DEFAULT_AUDIT_MAX_ROUNDS },
     })
-    expect(parseVeCommand('a d-1 --loop --max-rounds 2')).toEqual({
+    expect(parseVeCommand('a d-1 --read-only --max-rounds 2')).toEqual({
       ok: true,
-      command: { kind: 'audit', draftId: 'd-1', loop: true, maxRounds: 2 },
+      command: { kind: 'audit', draftId: 'd-1', readOnly: true, maxRounds: 2 },
     })
     expect(parseVeCommand('c d-1')).toEqual({ ok: true, command: { kind: 'check', draftId: 'd-1' } })
     expect(parseVeCommand('f d-1')).toEqual({ ok: true, command: { kind: 'freeze', draftId: 'd-1' } })
@@ -267,9 +285,9 @@ describe('unambiguous prefix shorthand resolution', () => {
     })
   })
 
-  it('BUG_REPRO (Oracle 1): fails closed on ambiguous level-1 subcommand prefixes (r/re -> resume, review) and rejects removed revise', () => {
+  it('BUG_REPRO (Oracle 1): fails closed on ambiguous level-1 subcommand prefixes (r -> resume, review, run; re -> resume, review) and rejects removed revise', () => {
     for (const [input, expected] of [
-      ['r', 'Ambiguous /ve subcommand "r": matches resume, review.'],
+      ['r', 'Ambiguous /ve subcommand "r": matches resume, review, run.'],
       ['re', 'Ambiguous /ve subcommand "re": matches resume, review.'],
       ['RE', 'Ambiguous /ve subcommand "RE": matches resume, review.'],
     ] as const) {
@@ -377,11 +395,19 @@ describe('unambiguous prefix shorthand resolution', () => {
 
     expect(parseVeCommand('r d-1', true)).toEqual({
       ok: false,
-      error: 'Ambiguous /ve subcommand "r": matches resume, review.',
+      error: 'Ambiguous /ve subcommand "r": matches resume, review, run.',
     })
     expect(parseVeCommand('re d-1', true)).toEqual({
       ok: false,
       error: 'Ambiguous /ve subcommand "re": matches resume, review.',
+    })
+    expect(parseVeCommand('run impl d-1', true)).toEqual({
+      ok: false,
+      error: 'Attachments are not allowed for /ve run. Only /ve task and /ve resume accept attachments.',
+    })
+    expect(parseVeCommand('ru a d-1', true)).toEqual({
+      ok: false,
+      error: 'Attachments are not allowed for /ve run. Only /ve task and /ve resume accept attachments.',
     })
     const unknownWithAtt = parseVeCommand('unknown-cmd', true)
     expect(unknownWithAtt.ok).toBe(false)
@@ -402,6 +428,8 @@ describe('unambiguous prefix shorthand resolution', () => {
       'a ../escape',
       'c ../escape',
       'f ../escape',
+      'ru i ../escape',
+      'ru a ../escape',
     ]) {
       const res = parseVeCommand(cmd)
       expect(res.ok).toBe(false)
@@ -419,28 +447,32 @@ describe('unambiguous prefix shorthand resolution', () => {
         note: '--next-review-at-foo keep as note',
       },
     })
-    expect(parseVeCommand('a d-1 --lo').ok).toBe(false)
+    expect(parseVeCommand('a d-1 --read').ok).toBe(false)
     expect(parseVeCommand('revie --inc').ok).toBe(false)
   })
 })
 
-describe('/ve audit & /ve resume user CLI boundary (Oracle 1/2: zero /ve revise, review_json_path, or --import)', () => {
-  it('BUG_REPRO: VE_USAGE exposes /ve resume <draft_id> [instruction], omits /ve revise, and omits review_json_path/--import', () => {
+describe('/ve audit, /ve resume & /ve run impl|audit user CLI boundary (Oracle 12 & 13)', () => {
+  it('BUG_REPRO: VE_USAGE exposes /ve audit [--max-rounds N] [--read-only] and /ve run impl|audit without --loop or /ve revise', () => {
     expect(VE_USAGE).toContain('/ve resume <draft_id> [instruction]')
-    expect(VE_USAGE).toContain('/ve audit <draft_id> [--loop [--max-rounds N]]')
+    expect(VE_USAGE).toContain('/ve audit <draft_id> [--max-rounds N] [--read-only]')
+    expect(VE_USAGE).toContain('/ve run impl <draft_id>')
+    expect(VE_USAGE).toContain('/ve run audit <draft_id> [--max-rounds N] [--read-only]')
+    expect(VE_USAGE).not.toContain('--loop')
     expect(VE_USAGE).not.toContain('/ve revise')
     expect(VE_USAGE).not.toContain('review_json_path')
     expect(VE_USAGE).not.toContain('instruction_or_review_path')
     expect(VE_USAGE).not.toContain('--import')
   })
 
-  it('BUG_REPRO & PRESERVATION: rejects --import and positional .json tokens on /ve audit while accepting empty, natural language, or arbitrary local review file paths on /ve resume', () => {
+  it('BUG_REPRO & PRESERVATION: rejects --import, --loop, and positional .json tokens on /ve audit while accepting empty, natural language, or arbitrary local review file paths on /ve resume', () => {
     for (const badAudit of [
       'audit d-1 --import reviews/rev-1.json',
       'audit d-1 reviews/rev-1.json',
       'a d-1 --import reviews/rev-1.json',
       'a d-1 reviews/rev-1.json',
       'audit d-1 --import',
+      'audit d-1 --loop',
       'audit d-1 foo.txt',
       'audit d-1 --unknown',
     ]) {
@@ -466,6 +498,50 @@ describe('/ve audit & /ve resume user CLI boundary (Oracle 1/2: zero /ve revise,
     expect(parseVeCommand('resume d-1 请按 notes/review.md 中的意见补充回滚边界')).toEqual({
       ok: true,
       command: { kind: 'resume', draftId: 'd-1', instruction: '请按 notes/review.md 中的意见补充回滚边界' },
+    })
+  })
+
+  it('BUG_REPRO (Oracle 12 & 13): parses /ve run impl and /ve run audit (with unique level-2 prefixes i/a), rejects bare /ve run <draft_id> and --loop', () => {
+    expect(parseVeCommand('run impl 2026-12-08_demo')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'impl', draftId: '2026-12-08_demo' },
+    })
+    expect(parseVeCommand('ru i 2026-12-08_demo')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'impl', draftId: '2026-12-08_demo' },
+    })
+    expect(parseVeCommand('run audit 2026-12-08_demo')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'audit', draftId: '2026-12-08_demo', readOnly: false, maxRounds: DEFAULT_AUDIT_MAX_ROUNDS },
+    })
+    expect(parseVeCommand('ru a 2026-12-08_demo --read-only --max-rounds 2')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'audit', draftId: '2026-12-08_demo', readOnly: true, maxRounds: 2 },
+    })
+    expect(parseVeCommand('run audit 2026-12-08_demo --max-rounds 4 --read-only')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'audit', draftId: '2026-12-08_demo', readOnly: true, maxRounds: 4 },
+    })
+
+    // Omitting level-2 target or passing unknown target is rejected
+    expect(parseVeCommand('run').ok).toBe(false)
+    expect(parseVeCommand('run 2026-12-08_demo').ok).toBe(false)
+    expect(parseVeCommand('run unknown 2026-12-08_demo').ok).toBe(false)
+    expect(parseVeCommand('run impl').ok).toBe(false)
+    expect(parseVeCommand('run impl d-1 extra').ok).toBe(false)
+    expect(parseVeCommand('run audit').ok).toBe(false)
+    expect(parseVeCommand('run audit d-1 --loop').ok).toBe(false)
+    expect(parseVeCommand('run impl ../escape')).toEqual({
+      ok: false,
+      error: 'Invalid draft_id: ../escape',
+    })
+    expect(parseVeCommand('run impl 2026-12-08_demo', true)).toEqual({
+      ok: false,
+      error: 'Attachments are not allowed for /ve run. Only /ve task and /ve resume accept attachments.',
+    })
+    expect(parseVeCommand('run audit 2026-12-08_demo', true)).toEqual({
+      ok: false,
+      error: 'Attachments are not allowed for /ve run. Only /ve task and /ve resume accept attachments.',
     })
   })
 })

@@ -5051,6 +5051,90 @@ describe('ChatView', () => {
     }
   })
 
+  it('[BUG_REPRO] renders clickable artifact links for multiline /ve freeze, read-only/revisable /ve audit, and unique subcommand prefixes', () => {
+    const freezePath = '.memory/prompt/draft_2026-12-08.md'
+    const multilineFreezeText = [
+      `Frozen draft draft_2026-12-08 -> ${freezePath}.`,
+      '',
+      '### Next Executable Commands',
+      '',
+      `- Start implementation in a separate new session (references ${freezePath}):`,
+      '```',
+      '/ve run impl draft_2026-12-08',
+      '```',
+    ].join('\n')
+    const freezeHarness = makeHarness({
+      nodes: [command({
+        commandId: 'cmd-ve-freeze-multiline' as CommandNode['commandId'],
+        name: 've',
+        args: 'freeze draft_2026-12-08',
+        outcome: { kind: 'success', text: multilineFreezeText },
+      })],
+    })
+    const freezeView = render(<freezeHarness.ChatView {...freezeHarness.props} />)
+    const freezeRow = freezeView.container.querySelector<HTMLElement>('[data-disclosure-row]')!
+    const collapsedLink = freezeView.getByRole('button', { name: freezePath })
+    fireEvent.click(collapsedLink)
+    expect(freezeHarness.props.openFile).toHaveBeenCalledTimes(1)
+    expect(freezeHarness.props.openFile).toHaveBeenLastCalledWith(freezePath)
+    expect(freezeRow.getAttribute('aria-expanded')).toBe('false')
+
+    fireEvent.click(freezeRow)
+    expect(freezeRow.getAttribute('aria-expanded')).toBe('true')
+    const pre = freezeView.container.querySelector('pre')!
+    const expandedLink = within(pre).getByRole('button', { name: freezePath })
+    // The highlighted button must anchor on the opening "Frozen draft ... -> <path>." line, not the trailing section.
+    expect(expandedLink.previousSibling?.textContent).toContain('Frozen draft draft_2026-12-08 -> ')
+    expect(expandedLink.nextSibling?.textContent).toContain('### Next Executable Commands')
+    fireEvent.click(expandedLink)
+    expect(freezeHarness.props.openFile).toHaveBeenCalledTimes(2)
+    expect(freezeHarness.props.openFile).toHaveBeenLastCalledWith(freezePath)
+    freezeView.unmount()
+
+    const modeAndPrefixCases = [
+      {
+        id: 'cmd-ve-audit-readonly',
+        args: 'audit draft-ro --read-only',
+        path: '.memory/foreman/drafts/draft-ro/reviews/audit_prompt_v001.md',
+        text: 'Generated read-only (max_rounds=1) audit prompt at .memory/foreman/drafts/draft-ro/reviews/audit_prompt_v001.md (sha256: deadbeef0123).',
+      },
+      {
+        id: 'cmd-ve-audit-revisable',
+        args: 'audit draft-rev --max-rounds 3',
+        path: '.memory/foreman/drafts/draft-rev/reviews/audit_prompt_v002.md',
+        text: 'Generated revisable (max_rounds=3) audit prompt at .memory/foreman/drafts/draft-rev/reviews/audit_prompt_v002.md (sha256: abcdef012345).\n\nExtra details',
+      },
+      {
+        id: 'cmd-ve-freeze-prefix',
+        args: 'f draft-short',
+        path: '.memory/prompt/draft-short.md',
+        text: 'Frozen draft draft-short -> .memory/prompt/draft-short.md.\n\n### Next Executable Commands\n/ve run impl draft-short',
+      },
+      {
+        id: 'cmd-ve-audit-prefix',
+        args: 'A draft-short-a',
+        path: '.memory/foreman/drafts/draft-short-a/reviews/audit_prompt_v003.md',
+        text: 'Generated revisable audit prompt at .memory/foreman/drafts/draft-short-a/reviews/audit_prompt_v003.md (sha256: 1234567890ab).',
+      },
+    ]
+    for (const item of modeAndPrefixCases) {
+      const h = makeHarness({
+        nodes: [command({
+          commandId: item.id as CommandNode['commandId'],
+          name: 've',
+          args: item.args,
+          outcome: { kind: 'success', text: item.text },
+        })],
+      })
+      const view = render(<h.ChatView {...h.props} />)
+      const link = view.getByRole('button', { name: item.path })
+      fireEvent.click(link)
+      expect(h.props.openFile).toHaveBeenCalledTimes(1)
+      expect(h.props.openFile).toHaveBeenLastCalledWith(item.path)
+      view.unmount()
+    }
+  })
+
   it('[BUG_REPRO] activates /ve prompt artifact links once on Enter and Space without repeat firing or toggling disclosure', () => {
     const artifactPath = '.memory/prompt/draft-kbd.md'
     const h = makeHarness({

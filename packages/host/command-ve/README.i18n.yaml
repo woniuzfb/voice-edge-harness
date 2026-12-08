@@ -15,23 +15,23 @@
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-command-ve/use-this-package:
-  en: c45602f68dd27932
-  zh: f65ca0b02aca2805
+  en: 7c81da053edfcf0b
+  zh: 3576bedd46edb94f
 /deepseek-ai-dsh-command-ve/use-this-package/command-reference:
-  en: afa31496a209c02b
-  zh: 6defc0361d10c2ff
+  en: 8f804916c9927c93
+  zh: 29f5e7dd8b194036
 /deepseek-ai-dsh-command-ve/use-this-package/attachment-validation:
-  en: cc59ca460999ee0d
-  zh: 7ab714428c93e009
+  en: d9469f9be18b931b
+  zh: 369eec768f9efbee
 /deepseek-ai-dsh-command-ve/use-this-package/optional-ve-check-draft-and-ve-check-artifacts-tools:
-  en: 5a785970d409ccfd
-  zh: 177479b7d6fec668
+  en: 66778e79a822faee
+  zh: 3aa44425d7c5244e
 /deepseek-ai-dsh-command-ve/understand-the-implementation:
   en: 42b15ac6321706aa
   zh: 4ed0861911abaf5d
 /deepseek-ai-dsh-command-ve/understand-the-implementation/source-map:
-  en: e71a916ed5bcef97
-  zh: a69be621a357c6b9
+  en: 226821f2a289ea3a
+  zh: 4f877f830fae707f
 /deepseek-ai-dsh-command-ve/further-exploration:
   en: eca0946fcf71f249
   zh: 84b79a7e1d11d175
@@ -42,20 +42,41 @@
   en: f178cd48257a8030
   zh: 3546d84c03d2bd9b
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/what-the-model-sees:
-  en: d7c8d1683e00a629
-  zh: ff68be137067868f
+  en: 3b20258d76672fae
+  zh: ee95776bdf3b35ce
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/token-effect:
-  en: b48a9b0b99e9d0a6
-  zh: 303803279da0b192
+  en: 35eb08d383cc6f61
+  zh: c58ea10767296f41
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/kv-cache-effect:
   en: 463326297c06b83b
   zh: 2e869187f95b68d6
+/deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt:
+  en: 9ef4302f805365ec
+  zh: 3db38c1f913eb19a
+/deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt/what-the-model-sees:
+  en: b7a872533a59bba7
+  zh: 491381246b5d651a
+/deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt/what-the-model-sees/foreman-role-redlines-foreman:
+  en: a180b8333bb59d10
+  zh: 7ccc0ec3b14aefd6
+/deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt/what-the-model-sees/audit-team-lead-role-redlines-audit-lead:
+  en: f51edcc2f7d311ab
+  zh: 5fb056757e6b21d3
+/deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt/what-the-model-sees/implementation-team-lead-role-redlines-impl-lead:
+  en: 0b7503ead3f2467b
+  zh: 2363d24120f3e173
+/deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt/token-effect:
+  en: a4a0a31ead07ac5d
+  zh: 9fcae920e888c5b3
+/deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt/kv-cache-effect:
+  en: ea87e4f3994bf856
+  zh: ee1597df86b4abb3
 /deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools:
   en: 1ab84292936b5c0a
   zh: 1c7f9c562956a7c2
 /deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools/what-the-model-sees:
-  en: 18ab2755d8235061
-  zh: fdabf0ede3138881
+  en: f103e76105b243fb
+  zh: 549b8e029c933238
 /deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools/token-effect:
   en: 831b13bd3381b73c
   zh: f5c2c77a6702549b

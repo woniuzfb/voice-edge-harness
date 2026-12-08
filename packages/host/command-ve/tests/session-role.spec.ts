@@ -1,0 +1,395 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import CommandRuntime from '@deepseek-ai/dsh-commands'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import SessionStore, { Session, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry, { type ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
+import * as CommandVePlugin from '../src/index.ts'
+import {
+  applyVeSessionRoleEvent,
+  assignVeSessionRole,
+  buildVeRoleSystemPromptSection,
+  EMPTY_VE_SESSION_ROLE_STATE,
+  getVeSessionRoleState,
+  registerFallbackVeRoleProjectionHandle,
+  registerVeRoleProjectionHandle,
+  veRoleProjectionDefinition,
+  veSessionRoleStateSchema,
+  type VeSessionRoleState,
+} from '../src/session-role.ts'
+
+let context: Context | undefined
+
+afterEach(async () => {
+  await context?.fiber.dispose()
+  context = undefined
+})
+
+async function assembleSystemPromptText(ctx: Context, session: Session): Promise<string> {
+  const systemPrompt = ctx.get('systemPrompt') as SystemPrompt
+  const agent: Agent = { session, status: 'idle', options: {} } as never
+  const assembly = await systemPrompt.assemble({ agent })
+  return assembly.sections.map(section => section.text).filter(text => text.length > 0).join('\n\n')
+}
+
+async function runPreStep(
+  ctx: Context,
+  session: Session,
+  messages: UserMessage[],
+): Promise<PreStepDecision> {
+  const agent: Agent = { session, status: 'idle', options: {} } as never
+  const baseDecision: PreStepDecision = { kind: 'enter', messages: [...messages] }
+  return ctx.waterfall(
+    'agent/pre-step',
+    {
+      agent,
+      messages,
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'mock', model: 'mock' },
+    },
+    async () => baseDecision,
+  )
+}
+
+describe('VE session-role projection & System Prompt runtime redline guard (Oracle 1, 2, 3, 6)', () => {
+  it('builds compact, non-conflicting System Prompt redline sections for all 3 VE roles', () => {
+    const conflictPatterns: readonly RegExp[] = [
+      /除非[^\n]{0,20}(?:人类|用户)[^\n]{0,12}授权/u,
+      /即使获得人类[^\n]{0,12}授权/u,
+      /without explicit human authorization/iu,
+    ]
+
+    const foreman = buildVeRoleSystemPromptSection('foreman')
+    expect(foreman).toContain('[VE Foreman Runtime Redlines]')
+    expect(foreman).toContain('Foreman is strictly read-only on production source, tests, and non-VE repository files across all turns.')
+    expect(foreman).toContain('NEVER modify production source or test code')
+    expect(foreman).toContain('NEVER run tests')
+    expect(foreman).toContain('spawn/start Team Lead')
+    expect(foreman).toContain('.memory/prompt/')
+    expect(foreman).toContain('CONSTITUTION.md')
+    expect(foreman).toContain('versions/v(NNN+1).md')
+    expect(foreman).toContain('ve_check_draft')
+    expect(foreman).toContain('.memory/ve/03-lessons.md')
+    expect(foreman).toContain('4 KiB')
+    expect(foreman).toContain('/ve review')
+    expect(foreman).toContain('/ve run audit <draft_id> --read-only')
+
+    const auditLead = buildVeRoleSystemPromptSection('audit-lead')
+    expect(auditLead).toContain('[VE Audit Team Lead Runtime Redlines]')
+    expect(auditLead).toContain('anti-recursion')
+    expect(auditLead).toContain('pending_global_backprop.jsonl')
+    expect(auditLead).toContain('.memory/ve/roles/audit-lead/')
+    expect(auditLead).toContain('Fresh-Pair')
+    expect(auditLead).toContain('--max-rounds N')
+    expect(auditLead).toContain('NEVER hand back `FIX_BEFORE_FREEZE` while `round < max_rounds`')
+    expect(auditLead).toContain('completed historical `reviews/*.json`')
+    expect(auditLead).toContain('4 KiB')
+    expect(auditLead).toContain('fenced code blocks')
+
+    const implLead = buildVeRoleSystemPromptSection('impl-lead')
+    expect(implLead).toContain('[VE Implementation Team Lead Runtime Redlines]')
+    expect(implLead).toContain('Permanently read-only')
+    expect(implLead).toContain('no authorization exception')
+    expect(implLead).toContain('scoped Worker')
+    expect(implLead).toContain('Stage 3')
+    expect(implLead).toContain('rework root causes')
+    expect(implLead).toContain('ve_check_artifacts(run_id, stage)')
+    expect(implLead).toContain('stage_gates')
+    expect(implLead).toContain('dual_reviews')
+    expect(implLead).toContain('07_post_finalize_rework_r<k>.md')
+    expect(implLead).toContain('4 KiB')
+    expect(implLead).toContain('new_proposal_ids: []')
+    expect(implLead).toContain('fenced code blocks')
+
+    for (const text of [foreman, auditLead, implLead]) {
+      for (const pattern of conflictPatterns) {
+        expect(text).not.toMatch(pattern)
+      }
+    }
+  })
+
+  it('folds all 3 roles in applyVeSessionRoleEvent and validates state schema', () => {
+    const initial = EMPTY_VE_SESSION_ROLE_STATE
+    expect(veSessionRoleStateSchema.parse(initial)).toEqual({ role: null })
+
+    const unrelated = applyVeSessionRoleEvent(initial, {
+      seq: SessionSeq(1),
+      time: 1,
+      type: 'user/message',
+      surfaceOp: 'append',
+      data: createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }),
+    })
+    expect(Object.is(unrelated, initial)).toBe(true)
+
+    const assignedForeman = applyVeSessionRoleEvent(initial, {
+      seq: SessionSeq(2),
+      time: 2,
+      type: 've/role-assigned',
+      data: { role: 'foreman', assignedAt: '2026-12-08T00:00:00.000Z' },
+    })
+    expect(assignedForeman).toEqual({
+      role: 'foreman',
+      assignedAt: '2026-12-08T00:00:00.000Z',
+    })
+    expect(veSessionRoleStateSchema.parse(assignedForeman)).toEqual(assignedForeman)
+
+    const assignedAudit = applyVeSessionRoleEvent(assignedForeman, {
+      seq: SessionSeq(3),
+      time: 3,
+      type: 've/role-assigned',
+      data: { role: 'audit-lead', draftId: 'draft-audit-7', assignedAt: '2026-12-08T00:00:30.000Z' },
+    })
+    expect(assignedAudit).toEqual({
+      role: 'audit-lead',
+      draftId: 'draft-audit-7',
+      assignedAt: '2026-12-08T00:00:30.000Z',
+    })
+    expect(veSessionRoleStateSchema.parse(assignedAudit)).toEqual(assignedAudit)
+
+    const assignedImpl = applyVeSessionRoleEvent(assignedAudit, {
+      seq: SessionSeq(4),
+      time: 4,
+      type: 've/role-assigned',
+      data: { role: 'impl-lead', draftId: 'draft-42', assignedAt: '2026-12-08T00:01:00.000Z' },
+    })
+    expect(assignedImpl).toEqual({
+      role: 'impl-lead',
+      draftId: 'draft-42',
+      assignedAt: '2026-12-08T00:01:00.000Z',
+    })
+    expect(veSessionRoleStateSchema.parse(assignedImpl)).toEqual(assignedImpl)
+
+    expect(veRoleProjectionDefinition.init({
+      version: 4,
+      id: SessionId('ve-init-test'),
+      createdAt: 1,
+      isSeeded: false,
+    }, SessionLogOffset(0))).toEqual(EMPTY_VE_SESSION_ROLE_STATE)
+  })
+
+  it('BUG_REPRO (Oracle 1, 2, 3): injects role-specific redlines into System Prompt across all 3 roles, compaction, restore, and user fork while isolating subagents and keeping user messages clean', async () => {
+    context = new Context()
+    await context.plugin(SessionStore)
+    await context.plugin(SessionProjectionRegistry)
+    await context.plugin(SystemPrompt)
+    await context.plugin(CommandRuntime)
+    await context.plugin(CommandVePlugin)
+
+    const sessions = context.get('sessions') as SessionStore
+    const userTurn1 = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })
+
+    // 1. Unassigned plain session -> zero System Prompt injection
+    const plainSession = sessions.create(SessionId('ve-plain-session'), { meta: { createdAt: 1 } })
+    expect(await assembleSystemPromptText(context, plainSession)).not.toContain('[VE ')
+
+    // 2. Foreman session -> Foreman System Prompt redline injected
+    const foremanSession = sessions.create(SessionId('ve-foreman-session'), { meta: { createdAt: 2 } })
+    assignVeSessionRole(foremanSession, 'foreman', 'draft-foreman', new Date('2026-12-08T00:00:00.000Z'))
+    const foremanPrompt = await assembleSystemPromptText(context, foremanSession)
+    expect(foremanPrompt).toContain('[VE Foreman Runtime Redlines]')
+    expect(foremanPrompt).not.toContain('[VE Implementation Team Lead Runtime Redlines]')
+
+    // 3. Audit-lead session -> Audit Team Lead System Prompt redline injected
+    const auditSession = sessions.create(SessionId('ve-audit-session'), { meta: { createdAt: 3 } })
+    assignVeSessionRole(auditSession, 'audit-lead', 'draft-audit', new Date('2026-12-08T00:02:00.000Z'))
+    const auditPrompt = await assembleSystemPromptText(context, auditSession)
+    expect(auditPrompt).toContain('[VE Audit Team Lead Runtime Redlines]')
+    expect(auditPrompt).not.toContain('[VE Foreman Runtime Redlines]')
+
+    // 4. Impl-lead session -> System Prompt redline injected, and agent/pre-step NEVER appends user messages
+    const implSession = sessions.create(SessionId('ve-impl-session'), { meta: { createdAt: 4 } })
+    expect(await assembleSystemPromptText(context, implSession)).not.toContain('[VE ')
+
+    assignVeSessionRole(implSession, 'impl-lead', 'draft-impl-1', new Date('2026-12-08T00:05:00.000Z'))
+    const implPrompt = await assembleSystemPromptText(context, implSession)
+    expect(implPrompt).toContain('[VE Implementation Team Lead Runtime Redlines]')
+    expect(implPrompt).toContain('Permanently read-only')
+
+    // Zero user-message pollution via agent/pre-step
+    const preStepDecision = await runPreStep(context, implSession, [userTurn1])
+    expect(preStepDecision.kind).toBe('enter')
+    if (preStepDecision.kind === 'enter') {
+      expect(preStepDecision.messages).toHaveLength(1)
+      expect(preStepDecision.messages[0]).toBe(userTurn1)
+    }
+
+    // 5. Persists across compaction
+    const msgEvent1 = implSession.append('user/message', userTurn1, { surfaceOp: 'append' })
+    implSession.append(
+      'user/message',
+      createUserMessage({
+        content: [{ type: 'text', text: 'Compacted prior turns.' }],
+        source: { kind: 'user' },
+      }),
+      {
+        surfaceOp: { op: 'replace', startSeq: msgEvent1.seq, endSeq: msgEvent1.seq },
+        sourceEventSeqs: [msgEvent1.seq],
+      },
+    )
+    expect(await assembleSystemPromptText(context, implSession)).toContain('[VE Implementation Team Lead Runtime Redlines]')
+
+    // 6. Persists across Session.fromRestore
+    const persistedEvents = implSession.snapshotEvents()
+    const restoredSession = Session.fromRestore(
+      implSession.id,
+      persistedEvents,
+      implSession.header,
+      SessionLogOffset(0),
+      'shared-frozen',
+    )
+    expect(await assembleSystemPromptText(context, restoredSession)).toContain('[VE Implementation Team Lead Runtime Redlines]')
+
+    // 7. User fork (no origin: 'subagent') retains parent role redline
+    const userFork = sessions.fork(implSession, undefined, SessionId('ve-user-fork-session'))
+    expect(userFork.header.origin).toBeUndefined()
+    expect(await assembleSystemPromptText(context, userFork)).toContain('[VE Implementation Team Lead Runtime Redlines]')
+
+    // 8. Subagent / subagent_fork (origin: 'subagent') NEVER inherits lead redlines even when log carries ve/role-assigned
+    const subagentFork = Session.fromRestore(
+      SessionId('ve-subagent-fork-session'),
+      persistedEvents,
+      {
+        ...implSession.header,
+        id: SessionId('ve-subagent-fork-session'),
+        isSeeded: true,
+        origin: 'subagent',
+        parentSession: implSession.id,
+      },
+      SessionLogOffset(persistedEvents.length),
+      'shared-frozen',
+    )
+    expect(getVeSessionRoleState(context, subagentFork).role).toBe('impl-lead')
+    expect(await assembleSystemPromptText(context, subagentFork)).not.toContain('[VE ')
+  })
+
+  it('BUG_REPRO (Oracle 6): preserves role across Session.fromRestore and seeded fork in minimal hosts without sessionProjections', async () => {
+    context = new Context()
+    await context.plugin(SessionStore)
+    await context.plugin(SystemPrompt)
+    await context.plugin(CommandRuntime)
+    await context.plugin(CommandVePlugin)
+
+    const sessions = context.get('sessions') as SessionStore
+    const original = sessions.create(SessionId('ve-minimal-origin'), { meta: { createdAt: 10 } })
+    expect(getVeSessionRoleState(context, original)).toEqual({ role: null })
+
+    assignVeSessionRole(original, 'audit-lead', 'draft-min-1', new Date('2026-12-08T01:00:00.000Z'))
+    expect(getVeSessionRoleState(context, original)).toEqual({
+      role: 'audit-lead',
+      draftId: 'draft-min-1',
+      assignedAt: '2026-12-08T01:00:00.000Z',
+    })
+
+    // 1. Session.fromRestore without sessionProjections service
+    const restored = Session.fromRestore(
+      SessionId('ve-minimal-restored'),
+      original.snapshotEvents(),
+      { ...original.header, id: SessionId('ve-minimal-restored') },
+      SessionLogOffset(0),
+      'shared-frozen',
+    )
+    expect(getVeSessionRoleState(context, restored)).toEqual({
+      role: 'audit-lead',
+      draftId: 'draft-min-1',
+      assignedAt: '2026-12-08T01:00:00.000Z',
+    })
+    expect(await assembleSystemPromptText(context, restored)).toContain('[VE Audit Team Lead Runtime Redlines]')
+
+    // 2. Seeded user fork without sessionProjections service
+    const forked = sessions.fork(original, undefined, SessionId('ve-minimal-forked'))
+    expect(getVeSessionRoleState(context, forked)).toEqual({
+      role: 'audit-lead',
+      draftId: 'draft-min-1',
+      assignedAt: '2026-12-08T01:00:00.000Z',
+    })
+    expect(await assembleSystemPromptText(context, forked)).toContain('[VE Audit Team Lead Runtime Redlines]')
+
+    // 3. Stale host/fallback handle disposers do not detach newer handles
+    const h1: ProjectionHandle<VeSessionRoleState> = {
+      stateOf: () => ({ role: 'foreman' }),
+      readerFor: () => () => ({ role: 'foreman' }),
+      dispose: async () => {},
+    }
+    const h2: ProjectionHandle<VeSessionRoleState> = {
+      stateOf: () => ({ role: 'impl-lead' }),
+      readerFor: () => () => ({ role: 'impl-lead' }),
+      dispose: async () => {},
+    }
+    const detachHost1 = registerVeRoleProjectionHandle(context, h1)
+    const detachHost2 = registerVeRoleProjectionHandle(context, h2)
+    detachHost1()
+    expect(getVeSessionRoleState(context, original)).toEqual({ role: 'impl-lead' })
+    detachHost2()
+
+    const detachFallback1 = registerFallbackVeRoleProjectionHandle(context, h1)
+    const detachFallback2 = registerFallbackVeRoleProjectionHandle(context, h2)
+    detachFallback1()
+    expect(getVeSessionRoleState(context, original)).toEqual({ role: 'impl-lead' })
+    detachFallback2()
+  })
+
+  it('BUG_REPRO (Oracle 6): safely handles plugin disposal while async sessionProjections.register is in flight without leaking handles', async () => {
+    let resolveRegister: ((handle: ProjectionHandle<VeSessionRoleState>) => void) | undefined
+    let rejectRegister: ((error: Error) => void) | undefined
+    let registerStarted: (() => void) | undefined
+
+    // Case 1: resolves while plugin disposal is in flight -> handle must not leak onto ctx
+    context = new Context()
+    await context.plugin(SessionStore)
+    await context.plugin(CommandRuntime)
+    const started1 = new Promise<void>((resolve) => {
+      registerStarted = resolve
+    })
+    context.provide('sessionProjections', {
+      register: () => {
+        registerStarted?.()
+        return new Promise<ProjectionHandle<VeSessionRoleState>>((resolve) => {
+          resolveRegister = resolve
+        })
+      },
+    } as never)
+
+    const sessions = context.get('sessions') as SessionStore
+    const session = sessions.create(SessionId('ve-race-session'), { meta: { createdAt: 20 } })
+    const fiber = context.plugin(CommandVePlugin)
+    await started1
+    const disposePromise1 = fiber.dispose()
+
+    const lateHandle: ProjectionHandle<VeSessionRoleState> = {
+      stateOf: () => ({ role: 'impl-lead' }),
+      readerFor: () => () => ({ role: 'impl-lead' }),
+      dispose: async () => {},
+    }
+    resolveRegister?.(lateHandle)
+    await disposePromise1
+    expect(getVeSessionRoleState(context, session)).toEqual({ role: null })
+
+    await context.fiber.dispose()
+
+    // Case 2: rejects while plugin disposal is in flight -> unload rejection is cleanly absorbed
+    context = new Context()
+    await context.plugin(SessionStore)
+    await context.plugin(CommandRuntime)
+    const started2 = new Promise<void>((resolve) => {
+      registerStarted = resolve
+    })
+    context.provide('sessionProjections', {
+      register: () => {
+        registerStarted?.()
+        return new Promise<ProjectionHandle<VeSessionRoleState>>((_resolve, reject) => {
+          rejectRegister = reject
+        })
+      },
+    } as never)
+
+    const fiber2 = context.plugin(CommandVePlugin)
+    await started2
+    const disposePromise2 = fiber2.dispose()
+    rejectRegister?.(new Error('fiber disposed during register'))
+    await disposePromise2
+  })
+})

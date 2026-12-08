@@ -1,0 +1,7 @@
+- insert:
+    - id: command-ve
+      name: '../../../packages/host/command-ve/src/index.ts'
+    - id: ve-run-audit-capture
+      name: '../ve-run-impl/capture-ve-requests.mjs'
+      config:
+        path: !!js dshHomePath('ve-run-audit-requests.jsonl')

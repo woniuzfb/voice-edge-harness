@@ -1,0 +1,3 @@
+# Audit Team Lead 专属角色自治 ARCHIVE（第二层）
+
+> **归档边界**：本文件属于第二层角色自治归档区（`.memory/ve/roles/audit-lead/ARCHIVE.md`），由**Audit 团队 Lead（Audit Team Lead）**在自治治理 `.memory/ve/roles/audit-lead/lessons.md` 时自主将已过时或不再适用的外审侧教训归档至此（写前备份至 `.memory/ve/history/`），无需等待包工头或实施团队 Lead 审批。本文件与第一层 `.memory/ve/ARCHIVE.md` 及全局 `$VEH_HOME/ve/ARCHIVE.md` 物理隔离；严禁他角色越权删改本文件内容。

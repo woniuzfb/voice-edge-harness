@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -7,15 +7,25 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation } from '@deepseek-ai/dsh-commands'
 import { CommandId } from '@deepseek-ai/dsh-commands/brand'
-import { createDraft, getDraftDir, readDraftState } from '../src/drafts.ts'
+import { createDraft, freezeDraft, getDraftDir, readDraftState } from '../src/drafts.ts'
 import {
   buildForemanFollowupPrompt,
   executeVeCommand,
   formatDraftGateCheckResult,
+  formatStatusSnapshot,
   resolveInvocationCwd,
 } from '../src/handler.ts'
 import { sha256Hex } from '../src/path-safety.ts'
-import { CONSTITUTION_FILE, SEED_VERSION } from '../src/seeds.ts'
+import {
+  CONSTITUTION_FILE,
+  formatRoleLessonsSection,
+  MAX_ROLE_LESSONS_INJECT_BYTES,
+  readRoleLessons,
+  ROLE_LESSON_SEED_FILES,
+  SEED_VERSION,
+  tryEnsureRepoRoleLessons,
+} from '../src/seeds.ts'
+import { getVeSessionRoleState } from '../src/session-role.ts'
 
 const tempDirs: string[] = []
 
@@ -30,13 +40,24 @@ function makeInvocation(
   options?: {
     readonly cwd?: string
     readonly attachments?: CommandInvocation['attachments']
+    readonly session?: Agent['session']
   },
-): { invocation: CommandInvocation; followup: ReturnType<typeof vi.fn> } {
+): {
+  invocation: CommandInvocation
+  followup: ReturnType<typeof vi.fn>
+  appendedEvents: { readonly type: string; readonly data: unknown }[]
+} {
   const followup = vi.fn()
-  const agent = {
-    session: {
-      header: options?.cwd === undefined ? {} : { cwd: options.cwd },
+  const appendedEvents: { readonly type: string; readonly data: unknown }[] = []
+  const session: Agent['session'] = options?.session ?? ({
+    header: options?.cwd === undefined ? {} : { cwd: options.cwd },
+    append: (type: string, data: unknown) => {
+      appendedEvents.push({ type, data })
     },
+    deriveMessages: () => [],
+  } as never)
+  const agent = {
+    session,
     followup,
   } as unknown as Agent
   const invocation: CommandInvocation = {
@@ -46,7 +67,7 @@ function makeInvocation(
     attachments: options?.attachments ?? [],
     signal: new AbortController().signal,
   }
-  return { invocation, followup }
+  return { invocation, followup, appendedEvents }
 }
 
 function makeCtx(wd?: string): Context {
@@ -80,7 +101,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     }
     const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
 
-    for (const raw of ['', 'status', 'review', 'check d-1', 'freeze d-1', 'audit d-1', 'audit d-1 --loop --max-rounds 3', 'decide PROP-1 rejected']) {
+    for (const raw of ['', 'status', 'review', 'check d-1', 'freeze d-1', 'audit d-1', 'audit d-1 --read-only --max-rounds 3', 'run impl d-1', 'run audit d-1', 'decide PROP-1 rejected']) {
       const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
       const res = await executeVeCommand(makeCtx(), invocation, env)
       expect(res.kind).toBe('error')
@@ -176,14 +197,18 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(reviseRemoved.kind).toBe('error')
     expect(reviseRemoved.text).toContain('Unknown /ve subcommand "revise"')
 
-    // 5. /ve audit single-round, --loop, and error on missing draft
-    const auditSingle = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
-    expect(auditSingle.kind).toBe('success')
-    expect(auditSingle.text).toContain('single-round')
+    // 5. /ve audit default revisable, --read-only --max-rounds 3, rejected --loop, and error on missing draft
+    const auditDefault = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
+    expect(auditDefault.kind).toBe('success')
+    expect(auditDefault.text).toContain('revisable (max_rounds=5)')
 
-    const auditLoop = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --loop --max-rounds 3`).invocation, env)
-    expect(auditLoop.kind).toBe('success')
-    expect(auditLoop.text).toContain('loop (max_rounds=3)')
+    const auditReadOnly = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --read-only --max-rounds 3`).invocation, env)
+    expect(auditReadOnly.kind).toBe('success')
+    expect(auditReadOnly.text).toContain('read-only (max_rounds=3)')
+
+    const auditRemovedLoop = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --loop`).invocation, env)
+    expect(auditRemovedLoop.kind).toBe('error')
+    expect(auditRemovedLoop.text).toContain('--loop')
 
     const auditMissing = await executeVeCommand(ctx, makeInvocation('audit missing-id').invocation, env)
     expect(auditMissing.kind).toBe('error')
@@ -210,6 +235,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     const freezeOk = await executeVeCommand(ctx, makeInvocation(`freeze ${readyDraft.draft_id}`).invocation, env)
     expect(freezeOk.kind).toBe('success')
     expect(freezeOk.text).toContain(`.memory/prompt/${readyDraft.draft_id}.md`)
+    expect(freezeOk.text).toContain(`/ve run impl ${readyDraft.draft_id}`)
 
     // Basis drift on disk causes CLI /ve freeze to reject with BASIS_STALE (Gate 7)
     const driftDraft = await createDraft(repo, 'drift task', {
@@ -520,7 +546,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(cleanAudit.kind).toBe('success')
     expect(cleanAudit.text).not.toContain('manual edit captured into new version')
 
-    // Mutate v001.md on disk -> single-round /ve audit captures into v002.md and reports it
+    // Mutate v001.md on disk -> default revisable /ve audit captures into v002.md and reports it
     const editedV1 = '# Manually edited v001 on disk\n'
     await writeFile(join(draftDir, 'versions/v001.md'), editedV1, 'utf8')
     const driftSingle = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
@@ -529,14 +555,14 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(driftSingle.text).toContain(sha256Hex(editedV1))
     expect(driftSingle.text).toContain('(manual edit captured into new version)')
 
-    // Mutate v002.md on disk -> --loop /ve audit captures into v003.md and reports it
+    // Mutate v002.md on disk -> --read-only /ve audit captures into v003.md and reports it
     const editedV2 = '# Manually edited v002 on disk\n'
     await writeFile(join(draftDir, 'versions/v002.md'), editedV2, 'utf8')
-    const driftLoop = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --loop --max-rounds 2`).invocation, env)
-    expect(driftLoop.kind).toBe('success')
-    expect(driftLoop.text).toContain('audit_loop_prompt_v003.md')
-    expect(driftLoop.text).toContain(sha256Hex(editedV2))
-    expect(driftLoop.text).toContain('(manual edit captured into new version)')
+    const driftReadOnly = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --read-only --max-rounds 2`).invocation, env)
+    expect(driftReadOnly.kind).toBe('success')
+    expect(driftReadOnly.text).toContain('audit_prompt_v003.md')
+    expect(driftReadOnly.text).toContain(sha256Hex(editedV2))
+    expect(driftReadOnly.text).toContain('(manual edit captured into new version)')
   })
 
   it('BUG_REPRO & PRESERVATION (Oracle-1 & Oracle-5): hides non-user /ve review validation warnings from users while preserving valid proposals and Foreman boundaries', async () => {
@@ -1046,13 +1072,13 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       expect(badCall.followup).not.toHaveBeenCalled()
     }
 
-    // 3. Freeze draft -> /ve audit single & --loop rejected with /ve resume <draft_id> [instruction] guidance
+    // 3. Freeze draft -> /ve audit revisable & --read-only rejected with /ve resume <draft_id> [instruction] guidance
     const freezeRes = await executeVeCommand(ctx, makeInvocation(`freeze ${mutableDraft.draft_id}`).invocation, env)
     expect(freezeRes.kind).toBe('success')
 
     for (const cmd of [
       `audit ${mutableDraft.draft_id}`,
-      `audit ${mutableDraft.draft_id} --loop --max-rounds 2`,
+      `audit ${mutableDraft.draft_id} --read-only --max-rounds 2`,
     ]) {
       const call = makeInvocation(cmd)
       const res = await executeVeCommand(ctx, call.invocation, env)
@@ -1360,5 +1386,496 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
         /local_only/,
       )
     }
+  })
+
+  it('BUG_REPRO & PRESERVATION (Layer 2 role lessons): buildForemanFollowupPrompt separates Layer 1/2 paths, enforces cross-role non-overreach (including backlog L165), and preserves standby negative sentinels', () => {
+    const standbyPrompt = buildForemanFollowupPrompt({
+      headline: 'VE Foreman standby intake',
+      repoRoot: '/tmp/demo-repo',
+      globalVeDir: '/tmp/veh/ve',
+      pendingProposalCount: 0,
+    })
+
+    const activeWithBacklogPrompt = buildForemanFollowupPrompt({
+      headline: 'VE Foreman active draft',
+      repoRoot: '/tmp/demo-repo',
+      globalVeDir: '/tmp/veh/ve',
+      draftId: '2026-12-07_2209_demo',
+      draftDir: '/tmp/demo-repo/.memory/foreman/drafts/2026-12-07_2209_demo',
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 0,
+      repoArtifactIssues: [
+        {
+          kind: 'role_lessons',
+          owner: 'team_lead',
+          file: '.memory/ve/roles/impl-lead/extra.md',
+          code: 'schema_invalid',
+          message: 'Unexpected file under role lessons directory: .memory/ve/roles/impl-lead/extra.md.',
+        },
+      ],
+    })
+
+    for (const [mode, prompt] of [
+      ['standby intake', standbyPrompt],
+      ['active draft with backlog', activeWithBacklogPrompt],
+    ] as const) {
+      expect(prompt, `${mode} must separate Layer 1 and Layer 2 lessons`).toContain('Layer 1')
+      expect(prompt, `${mode} must include Layer 2 role-autonomous lessons`).toContain('Layer 2')
+      expect(prompt, `${mode} must reference .memory/ve/roles`).toContain('.memory/ve/roles')
+      expect(prompt, `${mode} must grant Foreman autonomy over .memory/ve/roles/foreman/lessons.md`).toContain('.memory/ve/roles/foreman/lessons.md')
+      expect(prompt, `${mode} must forbid overreaching into impl-lead lessons`).toContain('.memory/ve/roles/impl-lead/')
+      expect(prompt, `${mode} must forbid overreaching into audit-lead lessons`).toContain('.memory/ve/roles/audit-lead/')
+      expect(prompt, `${mode} must forbid overreaching to edit/delete/archive other roles existing lessons`).toMatch(
+        /NEVER overreach to edit, delete, or archive/,
+      )
+    }
+
+    // Standby negative sentinels preserved when pendingProposalCount === 0
+    expect(standbyPrompt).not.toContain('/ve review')
+    expect(standbyPrompt).not.toContain('ve_check_draft')
+    expect(standbyPrompt).not.toContain('/ve check ')
+
+    // Backlog section explicitly enforces role_lessons owner boundary
+    const backlogIdx = activeWithBacklogPrompt.indexOf('[Repo VE Artifact Validation Backlog')
+    expect(backlogIdx).toBeGreaterThan(0)
+    const backlogSection = activeWithBacklogPrompt.slice(backlogIdx)
+    expect(backlogSection).toContain('role_lessons')
+    expect(backlogSection).toContain('issue.owner')
+    expect(backlogSection).toContain('.memory/ve/roles/impl-lead/')
+    expect(backlogSection).toContain('.memory/ve/roles/audit-lead/')
+    expect(backlogSection).toContain('non-blocking for Foreman')
+  })
+
+  it('BUG_REPRO (Oracle 2, 3, 4): executes /ve run end-to-end, enforces symmetrical zero-write role conflicts, auto-initializes Layer 2 roles on write entries only, and injects non-default lessons across all 3 roles', async () => {
+    const ceiling = await makeTempDir('ve-handler-milestone-a-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    // 1. Read-only commands NEVER create repo .memory/
+    expect((await executeVeCommand(ctx, makeInvocation('').invocation, env)).kind).toBe('success')
+    expect((await executeVeCommand(ctx, makeInvocation('status').invocation, env)).kind).toBe('success')
+    expect((await executeVeCommand(ctx, makeInvocation('check missing-id').invocation, env)).kind).toBe('error')
+    expect(existsSync(join(repo, '.memory'))).toBe(false)
+
+    // 2. /ve task (standby) initializes .memory/ve/roles/* and binds foreman role
+    const standbyCall = makeInvocation('task')
+    const standbyRes = await executeVeCommand(ctx, standbyCall.invocation, env)
+    expect(standbyRes.kind).toBe('success')
+    for (const rel of ROLE_LESSON_SEED_FILES) {
+      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+    }
+    expect(getVeSessionRoleState(ctx, standbyCall.invocation.agent.session).role).toBe('foreman')
+
+    // 3. Foreman session attempting /ve run impl or /ve run audit is rejected with ZERO writes (even on fresh VEH_HOME/repo!)
+    const freshCeiling = await makeTempDir('ve-handler-conflict-zero-')
+    const freshVeh = join(freshCeiling, 'veh')
+    const freshRepo = join(freshCeiling, 'repo')
+    await mkdir(freshRepo, { recursive: true })
+    const freshEnv: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: freshVeh, GIT_CEILING_DIRECTORIES: freshCeiling }
+    const freshCtx = makeCtx(freshRepo)
+
+    const foremanSession = standbyCall.invocation.agent.session
+    for (const cmd of ['run impl some-draft', 'run audit some-draft']) {
+      const conflictRun = makeInvocation(cmd, { session: foremanSession })
+      const conflictRunRes = await executeVeCommand(freshCtx, conflictRun.invocation, freshEnv)
+      expect(conflictRunRes.kind).toBe('error')
+      expect(conflictRunRes.text).toContain('foreman')
+      expect(conflictRun.followup).not.toHaveBeenCalled()
+    }
+    expect(existsSync(freshVeh)).toBe(false)
+    expect(existsSync(join(freshRepo, '.memory'))).toBe(false)
+
+    // 4. Write non-default custom lessons for all 3 roles and verify preservation (ensureRepoRoleLessons never overwrites)
+    const foremanSentinel = 'FOREMAN_CUSTOM_LESSON_SENTINEL_20261208'
+    const implSentinel = 'IMPL_LEAD_CUSTOM_LESSON_SENTINEL_20261208'
+    const auditSentinel = 'AUDIT_LEAD_CUSTOM_LESSON_SENTINEL_20261208'
+    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n- ${foremanSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n- ${auditSentinel}\n`, 'utf8')
+
+    // /ve task <req> reads custom foreman lesson without overwriting it and includes /ve run audit & /ve run impl guidance
+    const taskCall = makeInvocation('task milestone a runtime test')
+    const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
+    expect(taskRes.kind).toBe('success')
+    const draftId = /Created draft (\S+)/u.exec(taskRes.text ?? '')![1]!
+    const taskFollowupText = (taskCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(taskFollowupText).toContain(foremanSentinel)
+    expect(taskFollowupText).toContain(`/ve run audit ${draftId}`)
+    expect(taskFollowupText).toContain(`/ve run impl ${draftId}`)
+    expect(taskFollowupText).not.toContain('--loop')
+    expect(await readFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), 'utf8')).toContain(foremanSentinel)
+
+    // /ve resume independently re-initializes all 6 Layer 2 role lesson files when missing, and preserves custom foreman lessons
+    await rm(join(repo, '.memory', 've', 'roles'), { recursive: true, force: true })
+    expect(existsSync(join(repo, '.memory', 've', 'roles'))).toBe(false)
+    const resumeInitCall = makeInvocation(`resume ${draftId} verify resume init`)
+    expect((await executeVeCommand(ctx, resumeInitCall.invocation, env)).kind).toBe('success')
+    for (const rel of ROLE_LESSON_SEED_FILES) {
+      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+    }
+    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n- ${foremanSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n- ${auditSentinel}\n`, 'utf8')
+
+    // /ve resume reads custom foreman lesson
+    const resumeCall = makeInvocation(`resume ${draftId} refine scope`)
+    const resumeRes = await executeVeCommand(ctx, resumeCall.invocation, env)
+    expect(resumeRes.kind).toBe('success')
+    const resumeFollowupText = (resumeCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(resumeFollowupText).toContain(foremanSentinel)
+
+    // Top-level /ve audit works inside a foreman session, exports file only, binds no role, and does not invoke followup
+    const auditInForeman = makeInvocation(`audit ${draftId}`, { session: foremanSession })
+    const auditRes = await executeVeCommand(ctx, auditInForeman.invocation, env)
+    expect(auditRes.kind).toBe('success')
+    expect(auditInForeman.followup).not.toHaveBeenCalled()
+    expect(getVeSessionRoleState(ctx, foremanSession).role).toBe('foreman')
+    const auditPromptRel = /at (\S+)/u.exec(auditRes.text ?? '')![1]!
+    expect(await readFile(join(repo, auditPromptRel), 'utf8')).toContain(auditSentinel)
+
+    // /ve run audit on mutable draft binds audit-lead, delivers full audit.content without duplicating lessons, and is idempotent on repeat
+    const runAuditCall = makeInvocation(`run audit ${draftId} --read-only --max-rounds 2`)
+    const runAuditRes = await executeVeCommand(ctx, runAuditCall.invocation, env)
+    expect(runAuditRes.kind).toBe('success')
+    expect(runAuditRes.text).toContain('audit-lead')
+    expect(runAuditCall.appendedEvents).toHaveLength(1)
+    expect(runAuditCall.appendedEvents[0]?.type).toBe('ve/role-assigned')
+    expect(runAuditCall.appendedEvents[0]?.data).toMatchObject({ role: 'audit-lead', draftId })
+    expect(runAuditCall.followup).toHaveBeenCalledTimes(1)
+    const runAuditFollowupText = (runAuditCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(runAuditFollowupText).toContain(auditSentinel)
+    expect(runAuditFollowupText).toContain(`/ve freeze ${draftId}`)
+    expect(runAuditFollowupText).toContain(`/ve run impl ${draftId}`)
+    // Must not duplicate Layer 2 audit-lead lessons section
+    expect(runAuditFollowupText.match(/\[Layer 2 audit-lead Lessons/gu)?.length).toBe(1)
+
+    const auditSession = runAuditCall.invocation.agent.session
+    const repeatRunAudit = makeInvocation(`run audit ${draftId}`, { session: auditSession })
+    expect((await executeVeCommand(ctx, repeatRunAudit.invocation, env)).kind).toBe('success')
+    // Same role & same draftId -> no duplicate ve/role-assigned event appended
+    expect(runAuditCall.appendedEvents).toHaveLength(1)
+
+    // Audit-lead session attempting /ve task, /ve resume, or /ve run impl is rejected with ZERO writes
+    for (const cmd of ['task blocked', `resume ${draftId}`, `run impl ${draftId}`]) {
+      const blocked = makeInvocation(cmd, { session: auditSession })
+      const blockedRes = await executeVeCommand(freshCtx, blocked.invocation, freshEnv)
+      expect(blockedRes.kind).toBe('error')
+      expect(blockedRes.text).toContain('audit-lead')
+      expect(blocked.followup).not.toHaveBeenCalled()
+    }
+    expect(existsSync(freshVeh)).toBe(false)
+    expect(existsSync(join(freshRepo, '.memory'))).toBe(false)
+
+    // Prepare a clean frozen draft and run /ve run impl <draft_id>
+    const cleanBody = [
+      '# Clean Frozen Draft',
+      '## 目标\n- Implement runtime',
+      '## 非目标\n- None',
+      '## 写入白名单\n- packages/host/command-ve/src/**',
+      '## Oracle\n- Pass',
+      '## DoD\n- Green',
+    ].join('\n')
+    const cleanDraft = await createDraft(repo, 'clean frozen run', {
+      initialContent: cleanBody,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    // Unfrozen draft rejected by /ve run impl
+    const unfrozenRun = makeInvocation(`run impl ${cleanDraft.draft_id}`)
+    const unfrozenRes = await executeVeCommand(ctx, unfrozenRun.invocation, env)
+    expect(unfrozenRes.kind).toBe('error')
+    expect(unfrozenRes.text).toContain('FROZEN')
+
+    const frozen = await freezeDraft(repo, cleanDraft.draft_id, { env })
+    expect(frozen.ok).toBe(true)
+    const exportAbs = join(repo, `.memory/prompt/${cleanDraft.draft_id}.md`)
+    const exportBefore = await readFile(exportAbs, 'utf8')
+
+    // Frozen draft rejected by /ve run audit (no role bound, no followup)
+    const frozenRunAudit = makeInvocation(`run audit ${cleanDraft.draft_id}`)
+    const frozenRunAuditRes = await executeVeCommand(ctx, frozenRunAudit.invocation, env)
+    expect(frozenRunAuditRes.kind).toBe('error')
+    expect(frozenRunAuditRes.text).toContain('FROZEN')
+    expect(frozenRunAudit.appendedEvents).toHaveLength(0)
+    expect(frozenRunAudit.followup).not.toHaveBeenCalled()
+
+    // /ve run impl independently re-initializes all 6 Layer 2 role lesson files when missing
+    await rm(join(repo, '.memory', 've', 'roles'), { recursive: true, force: true })
+    expect(existsSync(join(repo, '.memory', 've', 'roles'))).toBe(false)
+    const runInitCall = makeInvocation(`run impl ${cleanDraft.draft_id}`)
+    expect((await executeVeCommand(ctx, runInitCall.invocation, env)).kind).toBe('success')
+    for (const rel of ROLE_LESSON_SEED_FILES) {
+      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+    }
+    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
+
+    const runCall = makeInvocation(`run impl ${cleanDraft.draft_id}`)
+    const runRes = await executeVeCommand(ctx, runCall.invocation, env)
+    expect(runRes.kind).toBe('success')
+    expect(runRes.text).toContain(cleanDraft.draft_id)
+    expect(runCall.appendedEvents).toHaveLength(1)
+    expect(runCall.appendedEvents[0]?.type).toBe('ve/role-assigned')
+    expect(runCall.appendedEvents[0]?.data).toMatchObject({ role: 'impl-lead', draftId: cleanDraft.draft_id })
+    expect(runCall.followup).toHaveBeenCalledTimes(1)
+    const runFollowupText = (runCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    // Frozen prompt comes first (preserving FROZEN_PROOF), Layer 2 impl-lead lessons appended at tail
+    const proofIdx = runFollowupText.indexOf('<!-- VE_FROZEN_PROOF:BEGIN -->')
+    const lessonsIdx = runFollowupText.indexOf('[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]')
+    expect(proofIdx).toBeGreaterThanOrEqual(0)
+    expect(lessonsIdx).toBeGreaterThan(proofIdx)
+    expect(runFollowupText).toContain(implSentinel)
+    // Export file on disk untouched byte-for-byte
+    expect(await readFile(exportAbs, 'utf8')).toBe(exportBefore)
+
+    // Repeat /ve run impl with same draftId on same impl-lead session is idempotent (no duplicate ve/role-assigned)
+    const implSession = runCall.invocation.agent.session
+    const repeatRunImpl = makeInvocation(`run impl ${cleanDraft.draft_id}`, { session: implSession })
+    expect((await executeVeCommand(ctx, repeatRunImpl.invocation, env)).kind).toBe('success')
+    expect(runCall.appendedEvents).toHaveLength(1)
+
+    // 5. Repeat /ve task (standby), /ve task <req>, and /ve resume on already-bound foreman session
+    const repeatStandby = makeInvocation('task', { session: foremanSession })
+    expect((await executeVeCommand(ctx, repeatStandby.invocation, env)).kind).toBe('success')
+    const repeatReq = makeInvocation('task second foreman task', { session: foremanSession })
+    const repeatReqRes = await executeVeCommand(ctx, repeatReq.invocation, env)
+    expect(repeatReqRes.kind).toBe('success')
+    const repeatDraftId = /Created draft (\S+)/u.exec(repeatReqRes.text ?? '')![1]!
+    const repeatResumeSame = makeInvocation(`resume ${repeatDraftId} same draft`, { session: foremanSession })
+    expect((await executeVeCommand(ctx, repeatResumeSame.invocation, env)).kind).toBe('success')
+
+    // 6. Symmetrical guard: impl-lead session attempting /ve task, /ve resume, or /ve run audit rejected with ZERO writes!
+    for (const cmd of ['task blocked', `resume ${cleanDraft.draft_id}`, `run audit ${draftId}`]) {
+      const blocked = makeInvocation(cmd, { session: implSession })
+      const blockedRes = await executeVeCommand(freshCtx, blocked.invocation, freshEnv)
+      expect(blockedRes.kind).toBe('error')
+      expect(blockedRes.text).toContain('impl-lead')
+      expect(blocked.followup).not.toHaveBeenCalled()
+    }
+    expect(existsSync(freshVeh)).toBe(false)
+    expect(existsSync(join(freshRepo, '.memory'))).toBe(false)
+  })
+
+  it('BUG_REPRO (Oracle 4, 5, 7): readRoleLessons enforces strict UTF-8 byte cap (including zero & tiny budgets), fails closed on EACCES/non-ENOENT errors, rejects symlinks without leaking content, and tryEnsureRepoRoleLessons degrades gracefully', async () => {
+    const repo = await makeTempDir('ve-role-lessons-reader-')
+    const outside = await makeTempDir('ve-role-lessons-outside-')
+    await writeFile(join(outside, 'secret.md'), 'TOP_SECRET_LEAK_TOKEN', 'utf8')
+
+    // 1. Missing directory & missing leaf inside existing role dir
+    const missing = await readRoleLessons(repo, 'foreman')
+    expect(missing).toEqual({
+      status: 'missing',
+      role: 'foreman',
+      path: '.memory/ve/roles/foreman/lessons.md',
+    })
+    expect(formatRoleLessonsSection(missing)).toContain('No role lessons file found yet')
+    await mkdir(join(repo, '.memory', 've', 'roles', 'foreman'), { recursive: true })
+    expect((await readRoleLessons(repo, 'foreman')).status).toBe('missing')
+
+    // 2. UTF-8 multi-byte truncation, strict total byte cap, tiny budget (< footerBytes), and zero budget
+    const roleDir = join(repo, '.memory', 've', 'roles', 'impl-lead')
+    await mkdir(roleDir, { recursive: true })
+    const longCjk = '中'.repeat(2000) // 6000 UTF-8 bytes > 4096
+    await writeFile(join(roleDir, 'lessons.md'), longCjk, 'utf8')
+    const truncated = await readRoleLessons(repo, 'impl-lead')
+    expect(truncated.status).toBe('ok')
+    if (truncated.status === 'ok') {
+      expect(truncated.truncated).toBe(true)
+      expect(truncated.totalBytes).toBe(6000)
+      expect(Buffer.byteLength(truncated.content, 'utf8')).toBeLessThanOrEqual(MAX_ROLE_LESSONS_INJECT_BYTES)
+      expect(truncated.content).toContain(`Truncated to ${MAX_ROLE_LESSONS_INJECT_BYTES} bytes`)
+      expect(truncated.content.includes('\uFFFD')).toBe(false)
+    }
+    const zeroBudget = await readRoleLessons(repo, 'impl-lead', { maxBytes: 0 })
+    expect(zeroBudget.status).toBe('ok')
+    if (zeroBudget.status === 'ok') {
+      expect(zeroBudget.truncated).toBe(true)
+      expect(zeroBudget.content).toBe('')
+      expect(Buffer.byteLength(zeroBudget.content, 'utf8')).toBe(0)
+    }
+    const tinyBudget = await readRoleLessons(repo, 'impl-lead', { maxBytes: 10 })
+    expect(tinyBudget.status).toBe('ok')
+    if (tinyBudget.status === 'ok') {
+      expect(tinyBudget.truncated).toBe(true)
+      expect(Buffer.byteLength(tinyBudget.content, 'utf8')).toBeLessThanOrEqual(10)
+      expect(tinyBudget.content.includes('\uFFFD')).toBe(false)
+    }
+
+    // 2b. Non-ENOENT error (EACCES) fails closed as status: 'unsafe' with real errno code
+    const lessonsFile = join(roleDir, 'lessons.md')
+    if (process.getuid?.() !== 0) {
+      await chmod(lessonsFile, 0o000)
+      try {
+        const unreadable = await readRoleLessons(repo, 'impl-lead')
+        expect(unreadable.status).toBe('unsafe')
+        if (unreadable.status === 'unsafe') {
+          expect(unreadable.reason).toContain('EACCES')
+        }
+      } finally {
+        await chmod(lessonsFile, 0o600)
+      }
+    }
+
+    // 3. Symlink leaf -> unsafe, zero content leak, tryEnsureRepoRoleLessons returns null gracefully
+    await rm(join(roleDir, 'lessons.md'))
+    await symlink(join(outside, 'secret.md'), join(roleDir, 'lessons.md'))
+    const unsafeLeaf = await readRoleLessons(repo, 'impl-lead')
+    expect(unsafeLeaf.status).toBe('unsafe')
+    const renderedUnsafe = formatRoleLessonsSection(unsafeLeaf)
+    expect(renderedUnsafe).toContain('SECURITY WARNING')
+    expect(renderedUnsafe).not.toContain('TOP_SECRET_LEAK_TOKEN')
+    expect(await tryEnsureRepoRoleLessons(repo)).toBeNull()
+
+    // 4. Non-regular leaf (directory) -> unsafe
+    await rm(join(roleDir, 'lessons.md'))
+    await mkdir(join(roleDir, 'lessons.md'), { recursive: true })
+    expect((await readRoleLessons(repo, 'impl-lead')).status).toBe('unsafe')
+
+    // 5. Symlink parent directory & non-directory parent -> unsafe
+    const repoSymDir = await makeTempDir('ve-role-lessons-symdir-')
+    await mkdir(join(repoSymDir, '.memory', 've'), { recursive: true })
+    await symlink(outside, join(repoSymDir, '.memory', 've', 'roles'))
+    const unsafeDir = await readRoleLessons(repoSymDir, 'audit-lead')
+    expect(unsafeDir.status).toBe('unsafe')
+    expect(formatRoleLessonsSection(unsafeDir)).toContain('SECURITY WARNING')
+
+    const repoFileParent = await makeTempDir('ve-role-lessons-fileparent-')
+    await mkdir(join(repoFileParent, '.memory', 've'), { recursive: true })
+    await writeFile(join(repoFileParent, '.memory', 've', 'roles'), 'not-a-dir', 'utf8')
+    expect((await readRoleLessons(repoFileParent, 'audit-lead')).status).toBe('unsafe')
+
+    // 6. buildForemanFollowupPrompt with actionable + >5 deferred issues (with line numbers) separates & truncates cleanly
+    const mixedPrompt = buildForemanFollowupPrompt({
+      headline: 'Mixed backlog',
+      repoRoot: repo,
+      globalVeDir: '/tmp/veh/ve',
+      pendingProposalCount: 0,
+      repoArtifactIssues: [
+        { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/rogue', code: 'schema_invalid', message: 'unknown role' },
+        { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra1.md', line: 3, code: 'schema_invalid', message: 'extra 1' },
+        { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra2.md', code: 'schema_invalid', message: 'extra 2' },
+        { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra3.md', code: 'schema_invalid', message: 'extra 3' },
+        { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra4.md', code: 'schema_invalid', message: 'extra 4' },
+        { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra5.md', code: 'schema_invalid', message: 'extra 5' },
+        { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra6.md', code: 'schema_invalid', message: 'extra 6' },
+      ],
+    })
+    expect(mixedPrompt).toContain('Foreman-actionable')
+    expect(mixedPrompt).toContain('.memory/ve/roles/rogue')
+    expect(mixedPrompt).toContain('Deferred to other owners')
+    expect(mixedPrompt).toContain('[owner=team_lead/schema_invalid] .memory/ve/roles/impl-lead/extra1.md:3')
+    expect(mixedPrompt).toContain('... and 1 more deferred issue(s).')
+
+    // 7. formatStatusSnapshot with uninitialized seedVersion (null)
+    const uninitStatus = formatStatusSnapshot({
+      vehHome: '/tmp/veh',
+      repoRoot: repo,
+      seedVersion: null,
+      activeDrafts: [],
+      pendingJournalCount: 0,
+      pendingProposalCount: 0,
+      deferredProposalCount: 0,
+    })
+    expect(uninitStatus).toContain('Seed Version: uninitialized')
+  })
+
+  it('BUG_REPRO (d) & (e): injects lessons health/4 KiB budget warnings across all 3 roles and renders explicit fenced next commands without bracket placeholders', async () => {
+    const ceiling = await makeTempDir('ve-handler-bugrepro-de-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(join(repo, '.memory', 've', 'roles', 'foreman'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'roles', 'impl-lead'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
+
+    // Create oversized Layer 1 (> 16 KiB) and near/over 4 KiB Layer 2 files for all 3 roles
+    await writeFile(join(repo, '.memory', 've', '03-lessons.md'), `# Lessons\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n${'F'.repeat(3700)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n${'I'.repeat(4300)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(4200)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'pending_global_backprop.jsonl'), `${JSON.stringify({
+      prop_id: 'PROP-DE-1',
+      run_id: 'run-de-1',
+      target_file: '03-lessons.md',
+      summary: 'Pending proposal for next commands',
+      patch: '- lesson',
+      status: 'unreviewed',
+    })}\n`, 'utf8')
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    // 1. /ve task (standby) injects Layer 1 curation warning, foreman near-budget warning, and fenced foreman_idle commands with /ve review
+    const standbyCall = makeInvocation('task')
+    expect((await executeVeCommand(ctx, standbyCall.invocation, env)).kind).toBe('success')
+    const standbyText = (standbyCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(standbyText).toContain('CURATION RECOMMENDED')
+    expect(standbyText).toContain('[Layer 2 foreman Lessons Budget Warning]')
+    expect(standbyText).toContain('### Next Executable Commands')
+    expect(standbyText).toContain('```text')
+    expect(standbyText).toContain('[Current session]')
+    expect(standbyText).toContain('/ve review')
+    expect(standbyText).not.toContain('[--read-only]')
+    expect(standbyText).not.toContain('[--max-rounds N]')
+
+    // 2. /ve task <req> expands BOTH /ve run audit <id> and /ve run audit <id> --read-only explicitly
+    const taskCall = makeInvocation('task verify explicit next commands')
+    const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
+    expect(taskRes.kind).toBe('success')
+    const draftId = /Created draft (\S+)/u.exec(taskRes.text ?? '')![1]!
+    const taskText = (taskCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(taskText).toContain('CURATION RECOMMENDED')
+    expect(taskText).toContain('[Layer 2 foreman Lessons Budget Warning]')
+    expect(taskText).toContain('[Separate new session]')
+    expect(taskText).toContain(`/ve run audit ${draftId}`)
+    expect(taskText).toContain(`/ve run audit ${draftId} --read-only`)
+    expect(taskText).not.toContain('[--read-only]')
+    expect(taskText).not.toContain('[--max-rounds N]')
+
+    // 3. /ve run audit injects Layer 2 audit-lead 4 KiB budget warning
+    const runAuditCall = makeInvocation(`run audit ${draftId}`)
+    expect((await executeVeCommand(ctx, runAuditCall.invocation, env)).kind).toBe('success')
+    const runAuditText = (runAuditCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(runAuditText).toContain('[Layer 2 audit-lead Lessons Budget Warning]')
+    expect(runAuditText).toContain('roles/audit-lead/ARCHIVE.md')
+
+    // 4. /ve freeze uses formatNextExecutableCommands('foreman_frozen') and /ve run impl injects Layer 2 impl-lead 4 KiB budget warning
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Done',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- 1+1=2',
+      '## DoD\n- Green',
+    ].join('\n')
+    const readyDraft = await createDraft(repo, 'freeze next-commands check', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const freezeRes = await executeVeCommand(ctx, makeInvocation(`freeze ${readyDraft.draft_id}`).invocation, env)
+    expect(freezeRes.kind).toBe('success')
+    expect(freezeRes.text).toContain('### Next Executable Commands')
+    expect(freezeRes.text).toContain('[Separate new session]')
+    expect(freezeRes.text).toContain(`/ve run impl ${readyDraft.draft_id}`)
+    expect(freezeRes.text).toContain(`/ve resume ${readyDraft.draft_id}`)
+    expect(freezeRes.text).toContain('```text')
+
+    const runImplCall = makeInvocation(`run impl ${readyDraft.draft_id}`)
+    expect((await executeVeCommand(ctx, runImplCall.invocation, env)).kind).toBe('success')
+    const runImplText = (runImplCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(runImplText).toContain('[Layer 2 impl-lead Lessons Budget Warning]')
+    expect(runImplText).toContain('roles/impl-lead/ARCHIVE.md')
   })
 })

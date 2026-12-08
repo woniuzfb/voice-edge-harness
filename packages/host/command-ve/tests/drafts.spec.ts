@@ -16,6 +16,7 @@ import {
   freezeDraft,
   generateAuditPrompt,
   getDraftDir,
+  loadFrozenDraftForRun,
   normalizeDraftContent,
   readDraftReviews,
   readDraftState,
@@ -30,6 +31,7 @@ import {
   validateExternalReviewRecord,
 } from '../src/drafts.ts'
 import { sha256Hex } from '../src/path-safety.ts'
+import { ROLE_LESSON_SEED_FILES } from '../src/seeds.ts'
 import { loadDraftStateSchema } from '../src/state-machine.ts'
 import type { DraftState, ExternalReviewRecord } from '../src/types.ts'
 
@@ -123,7 +125,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     expect((await resumeDraft(repo, 'missing')).ok).toBe(false)
   })
 
-  it('generates single-round and --loop audit prompts for mutable drafts, and rejects --loop on terminal drafts', async () => {
+  it('generates read-only and revisable audit prompts for mutable drafts, and rejects audit on terminal drafts', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'audit target', {
@@ -133,25 +135,36 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       env,
     })
 
-    // Single-round audit for mutable draft
-    const single = await generateAuditPrompt(repo, draft.draft_id)
-    expect(single.ok).toBe(true)
-    if (single.ok) {
-      expect(single.mode).toBe('single')
-      expect(single.promptPath).toContain('reviews/audit_prompt_v001.md')
-      expect(single.promptPath.startsWith('.memory/prompt/')).toBe(false)
-      const content = await readFile(join(repo, single.promptPath), 'utf8')
+    // Read-only audit for mutable draft (orthogonal with maxRounds)
+    const readOnlyRes = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true, maxRounds: 2 })
+    expect(readOnlyRes.ok).toBe(true)
+    if (readOnlyRes.ok) {
+      expect(readOnlyRes.readOnly).toBe(true)
+      expect(readOnlyRes.maxRounds).toBe(2)
+      expect(readOnlyRes.promptPath).toContain('reviews/audit_prompt_v001.md')
+      expect(readOnlyRes.promptPath.startsWith('.memory/prompt/')).toBe(false)
+      const content = await readFile(join(repo, readOnlyRes.promptPath), 'utf8')
+      expect(readOnlyRes.content).toBe(content)
       expect(content).toContain(draft.current_version_sha256)
+      expect(content).toContain('audit_batch_id')
+      expect(content).toContain('audit_mode: "read_only"')
+      expect(content).toContain('max_rounds: 2')
+      expect(content).toContain('review_kind: "read_only_dual"')
+      expect(content).toContain('stop_reason: "read_only_report"')
+      expect(content).toContain('is_final_handoff: true')
+      expect(content).toContain(`/ve freeze ${draft.draft_id}`)
+      expect(content).toContain(`/ve run impl ${draft.draft_id}`)
     }
 
-    // Loop audit for mutable draft with custom maxRounds
-    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 3 })
-    expect(loop.ok).toBe(true)
-    if (loop.ok) {
-      expect(loop.mode).toBe('loop')
-      expect(loop.maxRounds).toBe(3)
-      expect(loop.promptPath).toContain('reviews/audit_loop_prompt_v001.md')
-      const content = await readFile(join(repo, loop.promptPath), 'utf8')
+    // Default revisable multi-round audit for mutable draft with custom maxRounds
+    const revisable = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 3 })
+    expect(revisable.ok).toBe(true)
+    if (revisable.ok) {
+      expect(revisable.readOnly).toBe(false)
+      expect(revisable.maxRounds).toBe(3)
+      expect(revisable.promptPath).toContain('reviews/audit_prompt_v001.md')
+      const content = await readFile(join(repo, revisable.promptPath), 'utf8')
+      expect(revisable.content).toBe(content)
       expect(content).toContain('max_rounds: `3`')
       expect(content).toContain('PROMPT_HASH_MISMATCH')
       expect(content).toContain('concurrent cross-examination')
@@ -161,7 +174,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(content).toContain(`draft_id: "${draft.draft_id}"`)
       expect(content).toContain('Intermediate rounds')
       expect(content).toContain('versions/v(NNN+1).md')
-      expect(content).toContain('historical blocking P0/P1 ... is OPEN')
+      expect(content).toContain('Historical reviews on older versions never block a newer draft version.')
       expect(content).toContain('Final closure')
       expect(content).toContain('verdict: "READY"')
       expect(content).toContain('current_version_sha256')
@@ -174,28 +187,30 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(content).toContain('acknowledged_by: "user"')
       expect(content).toContain('Gate 7 (BASIS_STALE)')
       expect(content).toContain('open_blockers')
+      expect(content).toContain(`/ve freeze ${draft.draft_id}`)
+      expect(content).toContain(`/ve run impl ${draft.draft_id}`)
     }
 
-    // Freeze draft, then both single-round and --loop audit are rejected with /ve resume guidance
+    // Freeze draft, then both default revisable and --read-only audit are rejected with /ve resume guidance
     const frozen = await freezeDraft(repo, draft.draft_id, { env })
     expect(frozen.ok).toBe(true)
 
-    const frozenSingle = await generateAuditPrompt(repo, draft.draft_id)
-    expect(frozenSingle.ok).toBe(false)
-    if (!frozenSingle.ok) {
-      expect(frozenSingle.error).toContain('FROZEN')
-      expect(frozenSingle.error).toContain(`/ve resume ${draft.draft_id} [instruction]`)
-      expect(frozenSingle.error).not.toContain('review_json_path')
-      expect(frozenSingle.error).not.toContain('/ve revise')
+    const frozenDefault = await generateAuditPrompt(repo, draft.draft_id)
+    expect(frozenDefault.ok).toBe(false)
+    if (!frozenDefault.ok) {
+      expect(frozenDefault.error).toContain('FROZEN')
+      expect(frozenDefault.error).toContain(`/ve resume ${draft.draft_id} [instruction]`)
+      expect(frozenDefault.error).not.toContain('review_json_path')
+      expect(frozenDefault.error).not.toContain('/ve revise')
     }
 
-    const frozenLoop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 3 })
-    expect(frozenLoop.ok).toBe(false)
-    if (!frozenLoop.ok) {
-      expect(frozenLoop.error).toContain('FROZEN')
-      expect(frozenLoop.error).toContain(`/ve resume ${draft.draft_id} [instruction]`)
-      expect(frozenLoop.error).not.toContain('review_json_path')
-      expect(frozenLoop.error).not.toContain('/ve revise')
+    const frozenReadOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true, maxRounds: 3 })
+    expect(frozenReadOnly.ok).toBe(false)
+    if (!frozenReadOnly.ok) {
+      expect(frozenReadOnly.error).toContain('FROZEN')
+      expect(frozenReadOnly.error).toContain(`/ve resume ${draft.draft_id} [instruction]`)
+      expect(frozenReadOnly.error).not.toContain('review_json_path')
+      expect(frozenReadOnly.error).not.toContain('/ve revise')
     }
 
     // Frozen draft cannot be frozen again; resuming it supersedes it, and terminal SUPERSEDED cannot be resumed
@@ -392,7 +407,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     })
     expect(importedMutable.ok).toBe(true)
     if (importedMutable.ok) {
-      expect(importedMutable.state.status).toBe('READY_TO_FREEZE')
+      expect(importedMutable.state.status).toBe('EXTERNAL_REVIEW')
       expect(importedMutable.importedReviewId).toBe('rev-ready')
       expect(importedMutable.capturedManualEdit).toBe(false)
       expect(importedMutable.state.attachment_hashes).toEqual([reviewAttHash])
@@ -1030,7 +1045,7 @@ describe('Oracle-4 & Oracle-5: Gate 4 structured Markdown section heading valida
 })
 
 describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict protection & terminal integrity', () => {
-  it('Oracle-2 (BUG_REPRO): ingests mutable draft disk hash drift in single-round and --loop audit, and enforces version conflict & missing file guards', async () => {
+  it('Oracle-2 (BUG_REPRO): ingests mutable draft disk hash drift in read-only and revisable audit, and enforces version conflict & missing file guards', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'audit drift repro', {
@@ -1042,10 +1057,10 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     })
     const draftDir = getDraftDir(repo, draft.draft_id)
 
-    // 1. Mutate v001.md on disk -> single-round audit captures into immutable v002.md
+    // 1. Mutate v001.md on disk -> read-only audit captures into immutable v002.md
     const editedV1 = `${CLEAN_PROMPT}\n<!-- manual edit 1 -->\n`
     await writeFile(join(draftDir, 'versions/v001.md'), editedV1, 'utf8')
-    const single = await generateAuditPrompt(repo, draft.draft_id)
+    const single = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(single.ok).toBe(true)
     if (!single.ok) return
     expect(single.capturedManualEdit).toBe(true)
@@ -1059,14 +1074,14 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     expect(afterSingle.current_version_file).toBe('versions/v002.md')
     expect(afterSingle.current_version_sha256).toBe(sha256Hex(editedV1))
 
-    // 2. Mutate v002.md on disk -> --loop audit captures into immutable v003.md
+    // 2. Mutate v002.md on disk -> default revisable audit captures into immutable v003.md
     const editedV2 = `${CLEAN_PROMPT}\n<!-- manual edit 2 -->\n`
     await writeFile(join(draftDir, 'versions/v002.md'), editedV2, 'utf8')
-    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 4 })
     expect(loop.ok).toBe(true)
     if (!loop.ok) return
     expect(loop.capturedManualEdit).toBe(true)
-    expect(loop.promptPath).toBe(`.memory/foreman/drafts/${draft.draft_id}/reviews/audit_loop_prompt_v003.md`)
+    expect(loop.promptPath).toBe(`.memory/foreman/drafts/${draft.draft_id}/reviews/audit_prompt_v003.md`)
     expect(loop.promptSha256).toBe(sha256Hex(editedV2))
     const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
     expect(loopText).toContain('target_version: `versions/v003.md`')
@@ -1078,11 +1093,11 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     const editedV3 = `${CLEAN_PROMPT}\n<!-- manual edit 3 -->\n`
     await writeFile(join(draftDir, 'versions/v003.md'), editedV3, 'utf8')
 
-    const conflictSingle = await generateAuditPrompt(repo, draft.draft_id)
+    const conflictSingle = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(conflictSingle.ok).toBe(false)
     if (!conflictSingle.ok) expect(conflictSingle.error).toContain('Version file conflict: versions/v004.md')
 
-    const conflictLoop = await generateAuditPrompt(repo, draft.draft_id, { loop: true })
+    const conflictLoop = await generateAuditPrompt(repo, draft.draft_id)
     expect(conflictLoop.ok).toBe(false)
     if (!conflictLoop.ok) expect(conflictLoop.error).toContain('Version file conflict: versions/v004.md')
 
@@ -1125,11 +1140,11 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
 
     // 4. Missing current_version_file on disk -> structured errors, never uncaught ENOENT
     await rm(join(draftDir, 'versions/v003.md'))
-    const missingSingle = await generateAuditPrompt(repo, draft.draft_id)
+    const missingSingle = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(missingSingle.ok).toBe(false)
     if (!missingSingle.ok) expect(missingSingle.error).toContain('versions/v003.md')
 
-    const missingLoop = await generateAuditPrompt(repo, draft.draft_id, { loop: true })
+    const missingLoop = await generateAuditPrompt(repo, draft.draft_id)
     expect(missingLoop.ok).toBe(false)
     if (!missingLoop.ok) expect(missingLoop.error).toContain('versions/v003.md')
 
@@ -1175,15 +1190,15 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     await writeFile(join(draftDir, 'versions/v001.md'), originalV1, 'utf8')
     await writeFile(join(draftDir, 'state.json'), stateBeforeClosed, 'utf8')
 
-    // 3. FROZEN rejects both single-round and --loop audit with /ve resume guidance (v2 and legacy)
+    // 3. FROZEN rejects both revisable and --read-only audit with /ve resume guidance (v2 and legacy)
     const exportAbs = join(repo, frozen.exportPath)
-    const frozenSingleReject = await generateAuditPrompt(repo, draft.draft_id)
+    const frozenSingleReject = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(frozenSingleReject.ok).toBe(false)
     if (!frozenSingleReject.ok) {
       expect(frozenSingleReject.error).toContain('FROZEN')
       expect(frozenSingleReject.error).toContain(`/ve resume ${draft.draft_id}`)
     }
-    const frozenLoopReject = await generateAuditPrompt(repo, draft.draft_id, { loop: true })
+    const frozenLoopReject = await generateAuditPrompt(repo, draft.draft_id)
     expect(frozenLoopReject.ok).toBe(false)
     if (!frozenLoopReject.ok) {
       expect(frozenLoopReject.error).toContain('FROZEN')
@@ -1213,21 +1228,21 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     expect(supMissingRes.ok).toBe(false)
     if (!supMissingRes.ok) expect(supMissingRes.error).toContain('Draft version file missing')
 
-    // 7. SUPERSEDED and CLOSED reject both single-round and --loop audit
+    // 7. SUPERSEDED and CLOSED reject both revisable and --read-only audit
     for (const terminalStatus of ['SUPERSEDED', 'CLOSED'] as const) {
       const termState: DraftState = { ...frozen.state, status: terminalStatus }
       await writeFile(join(draftDir, 'state.json'), `${JSON.stringify(termState, null, 2)}\n`, 'utf8')
-      const termSingle = await generateAuditPrompt(repo, draft.draft_id)
+      const termSingle = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
       expect(termSingle.ok).toBe(false)
       if (!termSingle.ok) expect(termSingle.error).toContain(`terminal status ${terminalStatus}`)
-      const termLoop = await generateAuditPrompt(repo, draft.draft_id, { loop: true })
+      const termLoop = await generateAuditPrompt(repo, draft.draft_id)
       expect(termLoop.ok).toBe(false)
       if (!termLoop.ok) expect(termLoop.error).toContain(`terminal status ${terminalStatus}`)
     }
   })
 })
 
-describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalReviewRecord & Gate 3 multi-round closure', () => {
+describe('Oracle-4, Oracle-5 & Oracle-6: revisable audit Schema lock, validateExternalReviewRecord & Gate 3 multi-round closure', () => {
   function makeValidReview(
     overrides: Partial<ExternalReviewRecord> & Pick<ExternalReviewRecord, 'review_id' | 'draft_id' | 'prompt_sha256'>,
   ): ExternalReviewRecord {
@@ -1241,7 +1256,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     }
   }
 
-  it('Oracle-4 (BUG_REPRO): --loop audit prompt locks full ExternalReviewRecord JSON Schema and embeds a schema-valid example', async () => {
+  it('Oracle-4 (BUG_REPRO): default revisable audit prompt locks full ExternalReviewRecord JSON Schema and embeds a schema-valid example', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'loop schema lock', {
@@ -1251,7 +1266,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       env,
     })
 
-    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 5 })
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 5 })
     expect(loop.ok).toBe(true)
     if (!loop.ok) return
     const text = await readFile(join(repo, loop.promptPath), 'utf8')
@@ -1277,7 +1292,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(validateExternalReviewRecord(parsedExample, 'example.json').ok).toBe(true)
   })
 
-  it('Oracle-5 (BUG_REPRO & PRESERVATION): Gate 3 passes multi-round --loop closure when current version has valid READY, and blocks when current version is only FIX_BEFORE_FREEZE', async () => {
+  it('Oracle-5 (BUG_REPRO & PRESERVATION): Gate 3 scopes blocking to current version so historical v001 OPEN P0/P1 never blocks revised v002 while current-version OPEN P0/P1 still blocks', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'multi round closure', {
@@ -1327,7 +1342,15 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(loadedDirectly).toHaveLength(1)
     expect(loadedDirectly[0]?.review_id).toBe(r1.review_id)
 
-    // Revise to v002
+    // While still on v001, current-version OPEN P0 and ACCEPTED P1 MUST block freeze
+    const blockedOnV1 = await freezeDraft(repo, draft.draft_id, { env })
+    expect(blockedOnV1.ok).toBe(false)
+    if (!blockedOnV1.ok) {
+      expect(blockedOnV1.failures.some(f => f.includes('blocking P0 finding F-01'))).toBe(true)
+      expect(blockedOnV1.failures.some(f => f.includes('blocking P1 finding F-02'))).toBe(true)
+    }
+
+    // Revise to v002: historical v001 OPEN P0/P1 MUST NOT block v002 even without a new READY review
     const revised = await resumeDraft(repo, draft.draft_id, {
       instruction: 'fix r1 findings',
       newContent: `${CLEAN_PROMPT}\n<!-- fixed r1 -->\n`,
@@ -1336,15 +1359,9 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     if (!revised.ok) return
     const v2Hash = revised.state.current_version_sha256
 
-    // Without a current-version READY review, historical unclosed P0/P1 MUST block freeze
-    const blockedNoReady = await freezeDraft(repo, draft.draft_id, { env })
-    expect(blockedNoReady.ok).toBe(false)
-    if (!blockedNoReady.ok) {
-      expect(blockedNoReady.failures.some(f => f.includes('historical blocking P0 finding F-01'))).toBe(true)
-      expect(blockedNoReady.failures.some(f => f.includes('historical blocking P1 finding F-02'))).toBe(true)
-    }
+    expect((await checkDraftGates(repo, draft.draft_id, { env })).ok).toBe(true)
 
-    // Current-version FIX_BEFORE_FREEZE with findings: [] does NOT clear historical unclosed P0/P1
+    // Current-version review with findings: [] also passes without requiring READY verdict
     const r2FixOnly = makeValidReview({
       review_id: 'rev-20261129-0110-r2',
       draft_id: draft.draft_id,
@@ -1353,10 +1370,9 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       findings: [],
     })
     await writeFile(join(draftDir, 'reviews', `${r2FixOnly.review_id}.json`), JSON.stringify(r2FixOnly, null, 2))
-    const blockedFixOnly = await freezeDraft(repo, draft.draft_id, { env })
-    expect(blockedFixOnly.ok).toBe(false)
+    expect((await checkDraftGates(repo, draft.draft_id, { env })).ok).toBe(true)
 
-    // Add valid current-version READY review -> Gate 3 passes with zero false negatives
+    // Add valid current-version READY review -> Gate 3 passes and freezes cleanly
     const r3Ready = makeValidReview({
       review_id: 'rev-20261129-0120-r3',
       draft_id: draft.draft_id,
@@ -1500,7 +1516,8 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(directMalformed.failures.some(f => f.includes('rev-custom-key'))).toBe(true)
     expect(directMalformed.failures.join('\n')).not.toContain('finding undefined')
 
-    // 2. Priority 1: Historical NEEDS_RECONFIRM blocks even when current version has valid READY
+    // 2. Historical NEEDS_RECONFIRM on an older version does NOT block a newer version,
+    //    while NEEDS_RECONFIRM on the current version MUST block unconditionally.
     const oldHash = sha256Hex('historical-v0')
     const histNeedsReconfirm = makeValidReview({
       review_id: 'rev-hist-reconfirm',
@@ -1508,10 +1525,10 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       prompt_sha256: oldHash,
       verdict: 'FIX_BEFORE_FREEZE',
       findings: [{
-        finding_id: 'F-RC',
+        finding_id: 'F-RC-HIST',
         severity: 'P2',
         location: 'versions/v000.md:1',
-        summary: 'Needs human reconfirm',
+        summary: 'Historical reconfirm on old version',
         evidence: 'docs',
         suggestion: 'confirm',
         status: 'NEEDS_RECONFIRM',
@@ -1526,7 +1543,27 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       verdict: 'READY',
       findings: [],
     })
-    const reconfirmGate = evaluateFreezeGates(draft, normalizedV1, [histNeedsReconfirm, currentReady])
+    expect(evaluateFreezeGates(draft, normalizedV1, [histNeedsReconfirm]).ok).toBe(true)
+    expect(evaluateFreezeGates(draft, normalizedV1, [histNeedsReconfirm, currentReady]).ok).toBe(true)
+
+    const curNeedsReconfirm = makeValidReview({
+      review_id: 'rev-cur-reconfirm',
+      draft_id: draft.draft_id,
+      prompt_sha256: v1Hash,
+      verdict: 'FIX_BEFORE_FREEZE',
+      findings: [{
+        finding_id: 'F-RC',
+        severity: 'P2',
+        location: 'versions/v001.md:1',
+        summary: 'Needs human reconfirm on current version',
+        evidence: 'docs',
+        suggestion: 'confirm',
+        status: 'NEEDS_RECONFIRM',
+        fixed_in_version: null,
+        rationale: '',
+      }],
+    })
+    const reconfirmGate = evaluateFreezeGates(draft, normalizedV1, [curNeedsReconfirm, currentReady])
     expect(reconfirmGate.ok).toBe(false)
     expect(reconfirmGate.failures.some(f => f.includes('F-RC') && f.includes('NEEDS_RECONFIRM'))).toBe(true)
 
@@ -1695,7 +1732,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
     expect(gateRes.failures.some(f => f.includes('Gate 7'))).toBe(true)
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle-3 & Oracle-4): wraps frozen export in dynamic copyable fence, stays bijective, supports standalone inner copy Preflight, and enforces swapped-focus blind review without zero-defect exemption in --loop', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle-3 & Oracle-4): wraps frozen export in dynamic copyable fence, stays bijective, supports standalone inner copy Preflight, and enforces swapped-focus blind review without zero-defect exemption in revisable audit', async () => {
     const repo = await mkdtemp(join(tmpdir(), 've-oracle34-frozen-'))
     tempDirs.push(repo)
     const bodyWithFourTicks = [
@@ -1721,8 +1758,8 @@ describe('Oracle-4, Oracle-5 & Oracle-6: --loop Schema lock, validateExternalRev
       basisHashes: {},
     })
 
-    // Oracle 7: --loop audit prompt preserves "concurrent cross-examination" and enforces swapped-focus blind review before 0 P0/P1/P2 pass
-    const loopAudit = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 3 })
+    // Oracle 7: default revisable audit enforces cross-examination and swapped-focus blind review
+    const loopAudit = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 3 })
     expect(loopAudit.ok).toBe(true)
     if (loopAudit.ok) {
       const loopText = await readFile(join(repo, loopAudit.promptPath), 'utf8')
@@ -2796,7 +2833,7 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(lexicalImport.ok).toBe(true)
   })
 
-  it('BUG_REPRO (Oracle 6 & 7): single-round (Mode B) and --loop (Mode A) audit prompts enforce wait_agent discipline, mandatory swapped-focus blind review, cross-examination, original-2-reviewer re-review, and Fresh-Pair 0 P0/P1/P2 closure', async () => {
+  it('BUG_REPRO (Oracle 6 & 7): read-only and revisable audit prompts enforce wait_agent discipline, mandatory swapped-focus blind review, cross-examination, original-2-reviewer re-review, and Fresh-Pair 0 P0/P1/P2 closure', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'blind review protocol check', {
@@ -2806,14 +2843,18 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
       env,
     })
 
-    const single = await generateAuditPrompt(repo, draft.draft_id)
+    const single = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(single.ok).toBe(true)
-    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
-    expect(loop.ok).toBe(true)
-    if (!single.ok || !loop.ok) return
+    if (!single.ok) return
+    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
+    expect(single.content).toBe(singleText)
 
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 4 })
+    expect(loop.ok).toBe(true)
+    if (!loop.ok) return
     const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
-    // Mode A positive sentinels
+    expect(loop.content).toBe(loopText)
+    // Revisable mode positive sentinels
     expect(loopText).toContain('wait_agent')
     expect(loopText).toContain('MUST NEVER exit the current turn')
     expect(loopText).toContain('严禁主动退出当前轮次或中断对话')
@@ -2826,8 +2867,8 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(loopText).toContain('zero prior-findings context')
     expect(loopText).toContain('严禁注入任何此前审查出的问题上下文')
     expect(loopText).toContain('0 P0/P1/P2')
-    // Preserve Gate 3 machine gate description
-    expect(loopText).toContain('historical blocking P0/P1 ... is OPEN')
+    // Preserve Gate 3 machine gate description (v3: historical reviews never block newer versions)
+    expect(loopText).toContain('Historical reviews on older versions never block a newer draft version.')
     expect(loopText).toContain('Gate 3 with all P0/P1 closed and zero `NEEDS_RECONFIRM`')
     // Mode A negative sentinels (no weakened closure or removed /ve revise)
     expect(loopText).not.toContain('light re-check')
@@ -2835,7 +2876,6 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(loopText).not.toContain('singleton findings only')
     expect(loopText).not.toContain('/ve revise')
 
-    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
     const singleHeaderEnd = singleText.indexOf('\n# ')
     const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
     // Mode B positive sentinels
@@ -2852,11 +2892,12 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(singleGuardrails).toContain('0 P0/P1/P2')
     expect(singleGuardrails).toContain('严禁注入任何此前审查出的问题上下文')
     expect(singleGuardrails).toContain('/ve resume')
-    expect(singleGuardrails).toContain('/ve audit --loop')
+    expect(singleGuardrails).toContain(`/ve run audit ${draft.draft_id}`)
     // Mode B negative sentinels on guardrail section
     expect(singleGuardrails).not.toContain('light re-check')
     expect(singleGuardrails).not.toContain('only singleton findings')
     expect(singleGuardrails).not.toContain('/ve revise')
+    expect(singleGuardrails).not.toContain('--loop')
   })
 
   it('BUG_REPRO (Oracle 3): resumeDraft without instruction syncs manual edits & merges attachments without empty version bump on mutable drafts, supersedes cleanly without empty Revision note on FROZEN, and rejects terminal drafts', async () => {
@@ -2929,7 +2970,7 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
 })
 
 describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completion rework, and Fresh-Pair / small-change discipline', () => {
-  it('BUG_REPRO (R2): single-round and --loop audit prompts whitelist repo-local 03-lessons.md (+ history backup) while keeping other .memory/ve/ files forbidden', async () => {
+  it('BUG_REPRO (R2): read-only and revisable audit prompts whitelist repo-local 03-lessons.md (+ history backup) while keeping other .memory/ve/ files forbidden', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'audit r2 lessons whitelist', {
@@ -2939,20 +2980,21 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       env,
     })
 
-    const single = await generateAuditPrompt(repo, draft.draft_id)
-    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
+    const single = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(single.ok).toBe(true)
+    if (!single.ok) return
+    const singleText = single.content
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 4 })
     expect(loop.ok).toBe(true)
-    if (!single.ok || !loop.ok) return
+    if (!loop.ok) return
 
-    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
     const singleHeaderEnd = singleText.indexOf('\n# ')
     const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
-    const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
+    const loopText = loop.content
 
     for (const [label, content] of [
-      ['single-round guardrail', singleGuardrails],
-      ['--loop prompt', loopText],
+      ['read-only guardrail', singleGuardrails],
+      ['revisable prompt', loopText],
     ] as const) {
       // Whitelisted repo-local lessons + pre-write history backup
       expect(content, `${label} must whitelist .memory/ve/03-lessons.md`).toContain('.memory/ve/03-lessons.md')
@@ -2980,7 +3022,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     }
   })
 
-  it('BUG_REPRO (R3): single-round and --loop audit prompts define post-completion rework workflow (independent verification, FROZEN hard block, False Positive .md-only, mandatory lesson)', async () => {
+  it('BUG_REPRO (R3): read-only and revisable audit prompts define post-completion rework workflow (independent verification, FROZEN hard block, False Positive .md-only, mandatory lesson)', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'audit r3 post-completion rework', {
@@ -2990,20 +3032,21 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       env,
     })
 
-    const single = await generateAuditPrompt(repo, draft.draft_id)
-    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
+    const single = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(single.ok).toBe(true)
+    if (!single.ok) return
+    const singleText = single.content
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 4 })
     expect(loop.ok).toBe(true)
-    if (!single.ok || !loop.ok) return
+    if (!loop.ok) return
 
-    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
     const singleHeaderEnd = singleText.indexOf('\n# ')
     const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
-    const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
+    const loopText = loop.content
 
     for (const [label, content] of [
-      ['single-round guardrail', singleGuardrails],
-      ['--loop prompt', loopText],
+      ['read-only guardrail', singleGuardrails],
+      ['revisable prompt', loopText],
     ] as const) {
       const reworkIdx = content.indexOf('Post-completion rework protocol')
       expect(reworkIdx, `${label} must contain Post-completion rework protocol section`).toBeGreaterThan(0)
@@ -3018,7 +3061,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     }
   })
 
-  it('BUG_REPRO (R4): single-round and --loop audit prompts forbid leaking Lead edits to Fresh-Pair, forbid extra focus restrictions, and define <= 120-line Fail-Closed single-round criteria', async () => {
+  it('BUG_REPRO (R4): read-only and revisable audit prompts forbid leaking Lead edits to Fresh-Pair, forbid extra focus restrictions, and define <= 120-line Fail-Closed single-round criteria', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'audit r4 fresh-pair and small-change', {
@@ -3028,20 +3071,21 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       env,
     })
 
-    const single = await generateAuditPrompt(repo, draft.draft_id)
-    const loop = await generateAuditPrompt(repo, draft.draft_id, { loop: true, maxRounds: 4 })
+    const single = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(single.ok).toBe(true)
+    if (!single.ok) return
+    const singleText = single.content
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 4 })
     expect(loop.ok).toBe(true)
-    if (!single.ok || !loop.ok) return
+    if (!loop.ok) return
 
-    const singleText = await readFile(join(repo, single.promptPath), 'utf8')
     const singleHeaderEnd = singleText.indexOf('\n# ')
     const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
-    const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
+    const loopText = loop.content
 
     for (const [label, content] of [
-      ['single-round guardrail', singleGuardrails],
-      ['--loop prompt', loopText],
+      ['read-only guardrail', singleGuardrails],
+      ['revisable prompt', loopText],
     ] as const) {
       expect(content, `${label} must forbid mentioning Lead edits or edit history to Fresh-Pair`).toMatch(
         /(修正过的内容|历史修改脉络|Lead.*修正|what.*Lead.*edited|edit history)/i,
@@ -3049,16 +3093,16 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       expect(content, `${label} must forbid restricting Fresh-Pair review scope beyond Focus split`).toMatch(
         /(除\s*Focus.*外.*严禁|beyond.*Focus.*split|严禁额外限制)/i,
       )
-      expect(content, `${label} must specify <= 120 lines full target document threshold for single-round review`).toMatch(
+      expect(content, `${label} must specify <= 120 lines full target document threshold for small-doc review`).toMatch(
         /(?:≤|<=)\s*120\s*(?:行|lines)/i,
       )
-      expect(content, `${label} must specify Fail-Closed single-round review criteria`).toMatch(
+      expect(content, `${label} must specify Fail-Closed small-doc review criteria`).toMatch(
         /Fail-Closed/i,
       )
     }
   })
 
-  it('CONTRACT_REGRESSION (R3): appending a single-round rework review with OPEN P1 after an existing READY review blocks checkDraftGates and freezeDraft', async () => {
+  it('CONTRACT_REGRESSION (R3): appending a read-only rework review with OPEN P1 after an existing READY review blocks checkDraftGates and freezeDraft', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'single round rework gate3 block', {
@@ -3124,5 +3168,648 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
 
     const freezeBlocked = await freezeDraft(repo, draft.draft_id, { env })
     expect(freezeBlocked.ok).toBe(false)
+  })
+
+  it('BUG_REPRO (Two-layer lessons & rework interrogation): read-only and revisable audit prompts grant Layer 2 audit-lead autonomy, forbid cross-role overreach, and mandate interrogating original 2 reviewers first on Confirmed rework', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'audit two-layer lessons and rework interrogation', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const single = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
+    expect(single.ok).toBe(true)
+    if (!single.ok) return
+    const singleText = single.content
+    const loop = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 4 })
+    expect(loop.ok).toBe(true)
+    if (!loop.ok) return
+
+    const singleHeaderEnd = singleText.indexOf('\n# ')
+    const singleGuardrails = singleHeaderEnd > 0 ? singleText.slice(0, singleHeaderEnd) : singleText
+    const loopText = loop.content
+
+    // Read-only guardrails must not introduce any extra `# ` heading before the template
+    expect(singleGuardrails.split('\n').filter(line => line.startsWith('# ')).length).toBe(1)
+
+    for (const [label, content] of [
+      ['read-only guardrail', singleGuardrails],
+      ['revisable prompt', loopText],
+    ] as const) {
+      const reworkIdx = content.indexOf('Post-completion rework protocol')
+      expect(reworkIdx, `${label} must contain Post-completion rework protocol`).toBeGreaterThan(0)
+      const regularSection = content.slice(0, reworkIdx)
+      const reworkSection = content.slice(reworkIdx)
+
+      // Regular section: Layer 2 audit-lead autonomy + anti-overreach + Layer 1 03-lessons.md preserved
+      expect(regularSection, `${label} must grant Layer 2 audit-lead autonomy`).toContain('.memory/ve/roles/audit-lead/')
+      expect(regularSection, `${label} must forbid overreaching into foreman lessons`).toContain('.memory/ve/roles/foreman/')
+      expect(regularSection, `${label} must forbid overreaching into impl-lead lessons`).toContain('.memory/ve/roles/impl-lead/')
+      expect(regularSection, `${label} must forbid editing/deleting/archiving other roles lessons`).toMatch(
+        /NEVER overreach to edit, delete, or archive/,
+      )
+      expect(regularSection, `${label} must preserve Layer 1 .memory/ve/03-lessons.md channel`).toContain('.memory/ve/03-lessons.md')
+      expect(regularSection, `${label} must keep Layer 1 ARCHIVE.md forbidden`).toContain('ARCHIVE.md')
+
+      // Rework section (b) FROZEN branch: on Confirmed defects also mandates interrogating original 2 reviewers first
+      const frozenBranchStart = reworkSection.indexOf('(b)')
+      const frozenBranchEnd = reworkSection.indexOf('(c)')
+      expect(frozenBranchStart, `${label} rework must have (b) FROZEN branch`).toBeGreaterThan(0)
+      expect(frozenBranchEnd, `${label} rework must have (c) mutable branch`).toBeGreaterThan(frozenBranchStart)
+      const frozenBranch = reworkSection.slice(frozenBranchStart, frozenBranchEnd)
+      expect(frozenBranch, `${label} FROZEN branch must interrogate original 2 reviewers first on Confirmed defects`).toContain(
+        '先质问此前通过审查的原双审子代理排查漏检根因',
+      )
+      expect(frozenBranch, `${label} FROZEN branch must forbid spawning replacement reviewers`).toContain(
+        '禁止此步新开审查子代理替代质问',
+      )
+
+      // Rework section: Confirmed branch mandates interrogating original 2 reviewers first & forbids spawning replacement reviewers
+      expect(reworkSection, `${label} rework must interrogate original 2 reviewers first`).toContain(
+        '先质问此前通过审查的原双审子代理排查漏检根因',
+      )
+      expect(reworkSection, `${label} rework must forbid spawning replacement reviewers during root-cause interrogation`).toContain(
+        '禁止此步新开审查子代理替代质问',
+      )
+      expect(reworkSection, `${label} rework must distill Audit miss-cause lesson to Layer 2 audit-lead/lessons.md`).toContain(
+        '.memory/ve/roles/audit-lead/lessons.md',
+      )
+      expect(reworkSection, `${label} rework must keep Layer 1 .memory/ve/03-lessons.md cross-role feedback`).toContain(
+        '.memory/ve/03-lessons.md',
+      )
+    }
+  })
+
+  it('BUG_REPRO (Oracle 2): loadFrozenDraftForRun validates frozen exports fail-closed (lstat symlinks, hashes, FROZEN_PROOF, and stripFrozenProof)', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const outside = await mkdtemp(join(tmpdir(), 've-outside-run-'))
+    tempDirs.push(outside)
+    const outsideFile = join(outside, 'secret.md')
+    await writeFile(outsideFile, '# Secret Outside File\n', 'utf8')
+
+    // 1. Invalid draft_id & missing draft
+    expect(await loadFrozenDraftForRun(repo, '../escape')).toEqual({
+      ok: false,
+      error: 'Invalid draft_id: ../escape',
+    })
+    const missingRes = await loadFrozenDraftForRun(repo, 'missing-draft')
+    expect(missingRes.ok).toBe(false)
+
+    // 2. Non-frozen draft rejected
+    const cleanPrompt = [
+      '# Clean Prompt for Run',
+      '## 目标\n- Ship safely',
+      '## 非目标\n- None',
+      '## 写入白名单\n- packages/host/command-ve/src/**',
+      '## Oracle\n- Pass',
+      '## DoD\n- Green',
+    ].join('\n')
+    const draft = await createDraft(repo, 'run test task', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const notFrozen = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(notFrozen.ok).toBe(false)
+    if (!notFrozen.ok) {
+      expect(notFrozen.error).toContain('FROZEN')
+    }
+
+    // 3. Freeze draft -> happy path succeeds
+    const frozen = await freezeDraft(repo, draft.draft_id, { env })
+    expect(frozen.ok).toBe(true)
+    const loaded = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(loaded.ok).toBe(true)
+    if (loaded.ok) {
+      expect(loaded.state.draft_id).toBe(draft.draft_id)
+      expect(loaded.exportRelPath).toBe(`.memory/prompt/${draft.draft_id}.md`)
+      expect(loaded.rawExport).toContain('<!-- VE_FROZEN_PROOF:BEGIN -->')
+      expect(loaded.canonicalBody).not.toContain('<!-- VE_FROZEN_PROOF:BEGIN -->')
+    }
+
+    // 4. Tampered export file -> hash mismatch rejected
+    const exportAbs = join(repo, `.memory/prompt/${draft.draft_id}.md`)
+    const originalExport = await readFile(exportAbs, 'utf8')
+    await writeFile(exportAbs, `${originalExport}\nTAMPERED\n`, 'utf8')
+    const tamperedExport = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(tamperedExport.ok).toBe(false)
+    if (!tamperedExport.ok) {
+      expect(tamperedExport.error).toContain('hash mismatch')
+    }
+
+    // 5. Symlink export file -> rejected via non-following lstat
+    await rm(exportAbs)
+    await symlink(outsideFile, exportAbs)
+    const symlinkExport = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(symlinkExport.ok).toBe(false)
+    if (!symlinkExport.ok) {
+      expect(symlinkExport.error).toContain('Symlink')
+    }
+    await rm(exportAbs)
+    await writeFile(exportAbs, originalExport, 'utf8')
+
+    // 6. Missing/invalid state hashes & FROZEN_PROOF tampering
+    const stateAbs = join(getDraftDir(repo, draft.draft_id), 'state.json')
+    const origStateRaw = await readFile(stateAbs, 'utf8')
+    const origState = JSON.parse(origStateRaw) as DraftState
+
+    // Missing frozen_export_sha256
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_sha256: null }, null, 2))
+    const missingExportSha = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(missingExportSha.ok).toBe(false)
+
+    // Missing final_prompt_sha256
+    await writeFile(stateAbs, JSON.stringify({ ...origState, final_prompt_sha256: null }, null, 2))
+    const missingFinalSha = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(missingFinalSha.ok).toBe(false)
+
+    // Missing frozen_export_path & invalid frozen_export_path variants (NUL, backslash, absolute, traversal)
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_path: null }, null, 2))
+    expect((await loadFrozenDraftForRun(repo, draft.draft_id)).ok).toBe(false)
+    for (const badPath of ['../escape.md', 'bad\0path.md', 'bad\\path.md', '/abs/path.md']) {
+      await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_path: badPath }, null, 2))
+      expect((await loadFrozenDraftForRun(repo, draft.draft_id)).ok).toBe(false)
+    }
+
+    // Missing VE_FROZEN_PROOF block even when frozen_export_sha256 matches
+    const noProofExport = '# No proof block\n'
+    await writeFile(exportAbs, noProofExport, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_sha256: sha256Hex(noProofExport) }, null, 2))
+    const noProofRes = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(noProofRes.ok).toBe(false)
+    if (!noProofRes.ok) {
+      expect(noProofRes.error).toContain('VE_FROZEN_PROOF')
+    }
+
+    // Mismatched & missing draft_id inside VE_FROZEN_PROOF
+    const wrongDraftProof = originalExport.replace(`\`${draft.draft_id}\``, '`other-draft-id`')
+    await writeFile(exportAbs, wrongDraftProof, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_sha256: sha256Hex(wrongDraftProof) }, null, 2))
+    const wrongDraftRes = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(wrongDraftRes.ok).toBe(false)
+    if (!wrongDraftRes.ok) {
+      expect(wrongDraftRes.error).toContain('draft_id mismatch')
+    }
+    const missingDraftLineProof = originalExport.replace(/^> - `draft_id`:.*\n/mu, '')
+    await writeFile(exportAbs, missingDraftLineProof, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_sha256: sha256Hex(missingDraftLineProof) }, null, 2))
+    expect((await loadFrozenDraftForRun(repo, draft.draft_id)).ok).toBe(false)
+
+    // Mismatched & missing final_prompt_sha256 inside VE_FROZEN_PROOF
+    const wrongFinalProof = originalExport.replace(origState.final_prompt_sha256!, 'b'.repeat(64))
+    await writeFile(exportAbs, wrongFinalProof, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_sha256: sha256Hex(wrongFinalProof) }, null, 2))
+    const wrongFinalRes = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(wrongFinalRes.ok).toBe(false)
+    if (!wrongFinalRes.ok) {
+      expect(wrongFinalRes.error).toContain('final_prompt_sha256 mismatch')
+    }
+    const missingFinalLineProof = originalExport.replace(/^> - `final_prompt_sha256`:.*\n/mu, '')
+    await writeFile(exportAbs, missingFinalLineProof, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_sha256: sha256Hex(missingFinalLineProof) }, null, 2))
+    expect((await loadFrozenDraftForRun(repo, draft.draft_id)).ok).toBe(false)
+
+    // Tampered trailing content causing stripFrozenProof to fail-closed
+    const badTailExport = `${originalExport}\n# Injected Trailing Heading\n`
+    await writeFile(exportAbs, badTailExport, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...origState, frozen_export_sha256: sha256Hex(badTailExport) }, null, 2))
+    const badTailRes = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(badTailRes.ok).toBe(false)
+    if (!badTailRes.ok) {
+      expect(badTailRes.error).toContain('stripFrozenProof')
+    }
+
+    // Invalid JSON & schema-invalid state.json rejected
+    await writeFile(stateAbs, '{not-json', 'utf8')
+    expect((await loadFrozenDraftForRun(repo, draft.draft_id)).ok).toBe(false)
+    await writeFile(stateAbs, JSON.stringify({ schema_version: 2 }), 'utf8')
+    expect((await loadFrozenDraftForRun(repo, draft.draft_id)).ok).toBe(false)
+
+    // Non-regular state.json (directory) & non-directory parent rejected
+    await rm(stateAbs)
+    await mkdir(stateAbs, { recursive: true })
+    expect((await loadFrozenDraftForRun(repo, draft.draft_id)).ok).toBe(false)
+    await rm(stateAbs, { recursive: true })
+    await symlink(outsideFile, stateAbs)
+    const symlinkState = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(symlinkState.ok).toBe(false)
+    if (!symlinkState.ok) {
+      expect(symlinkState.error).toContain('Symlink')
+    }
+    await writeFile(join(repo, '.memory', 'foreman', 'drafts', 'not-a-dir'), 'file', 'utf8')
+    expect((await loadFrozenDraftForRun(repo, 'not-a-dir')).ok).toBe(false)
+  })
+
+  it('BUG_REPRO (Oracle 3 & 4): generateAuditPrompt initializes Layer 2 role lessons on success (never on error) and injects custom audit-lead lessons into both single and loop prompts', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'audit layer 2 lesson test', {
+      initialContent: '# Draft\n## 目标\n- ok\n## 非目标\n- ok\n## 写入白名单\n- ok\n## Oracle\n- ok\n## DoD\n- ok\n',
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    // Missing draft fails without creating .memory/ve/roles
+    expect((await generateAuditPrompt(repo, 'nonexistent')).ok).toBe(false)
+    expect(existsSync(join(repo, '.memory', 've', 'roles'))).toBe(false)
+
+    // Read-only audit initializes all 6 Layer 2 role lesson files
+    const singleRes = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
+    expect(singleRes.ok).toBe(true)
+    for (const rel of ROLE_LESSON_SEED_FILES) {
+      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+    }
+
+    // Write a non-default custom lesson for audit-lead and verify both read-only & default revisable prompts absorb it
+    const customAuditSentinel = 'AUDIT_LEAD_CUSTOM_SENTINEL_20261208: Always verify non-following lstat on frozen exports.'
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Custom Audit Lessons\n- ${customAuditSentinel}\n`, 'utf8')
+
+    const singleWithCustom = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
+    expect(singleWithCustom.ok).toBe(true)
+    if (singleWithCustom.ok) {
+      const content = await readFile(join(repo, singleWithCustom.promptPath), 'utf8')
+      expect(content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+      expect(content).toContain(customAuditSentinel)
+    }
+
+    const loopWithCustom = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 3 })
+    expect(loopWithCustom.ok).toBe(true)
+    if (loopWithCustom.ok) {
+      const content = await readFile(join(repo, loopWithCustom.promptPath), 'utf8')
+      expect(content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+      expect(content).toContain(customAuditSentinel)
+    }
+  })
+
+  it('BUG_REPRO (rev-a-arch-r1 P2 & 100% coverage): loadFrozenDraftForRun rejects state.draft_id mismatch and drafts.ts covers all placeholder, resume, archive-collision, and gate truncation edges', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const cleanPrompt = [
+      '# Clean Prompt',
+      '## 目标\n- Ship',
+      '## 非目标\n- None',
+      '## 写入白名单\n- src/**',
+      '## Oracle\n- Pass',
+      '## DoD\n- Green',
+    ].join('\n')
+
+    // 1. P2: state.draft_id !== draftId rejected fail-closed by loadFrozenDraftForRun
+    const d1 = await createDraft(repo, 'mismatch draft id', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    expect((await freezeDraft(repo, d1.draft_id, { env })).ok).toBe(true)
+    const d1StateAbs = join(getDraftDir(repo, d1.draft_id), 'state.json')
+    const d1State = JSON.parse(await readFile(d1StateAbs, 'utf8')) as DraftState
+    await writeFile(d1StateAbs, JSON.stringify({ ...d1State, draft_id: 'forged-other-id' }, null, 2))
+    const mismatchRes = await loadFrozenDraftForRun(repo, d1.draft_id)
+    expect(mismatchRes).toEqual({
+      ok: false,
+      error: `Draft state draft_id mismatch: expected "${d1.draft_id}", got "forged-other-id".`,
+    })
+
+    // 2. Placeholder & legacy contract shell edge cases (L288, 294, 295, 340-405, 509)
+    expect(findUnresolvedPlaceholders('<placeholder> at col 0\n`<placeholder>` at col 0\n``nested ` tick`` and `unclosed')).toEqual([
+      { line: 1, token: '<placeholder>', context: '<placeholder> at col 0' },
+      { line: 2, token: '<placeholder>', context: '`<placeholder>` at col 0' },
+    ])
+    // Summary followed by another heading + summary at line 0 + no HR + duplicate contract + EOF + non-md + unclosed
+    for (const sample of [
+      '## 二、本版 Prompt 设计要点摘要\n- only summary at line 0\n',
+      '## 二、本版 Prompt 设计要点摘要\n- a\n# Later Heading\n',
+      '## 一、Team Lead 执行任务契约\n````markdown\n# Body\n````\n## 二、本版 Prompt 设计要点摘要\n- item\n',
+      '## 一、Team Lead 执行任务契约\n## 一、Team Lead 执行任务契约\n',
+      '## 一、Team Lead 执行任务契约\n\n',
+      '## 一、Team Lead 执行任务契约\n````ts\nconst x = 1\n````\n',
+      '## 一、Team Lead 执行任务契约\n````markdown\n# Unclosed fence\n',
+    ]) {
+      expect(findUnresolvedPlaceholders(sample)).toEqual([])
+    }
+
+    // 3. Gate truncation (>3 copy-paste/blockers, >8 headings), empty content, BASIS_STALE, and hashMapsEqual mismatch
+    const manyBad = [
+      '> 可直接复制使用的 Prompt',
+      '> 可直接复制使用的 Prompt',
+      '> 可直接复制使用的 Prompt',
+      '> 可直接复制使用的 Prompt',
+      '## H1', '## H2', '## H3', '## H4', '## H5', '## H6', '## H7', '## H8', '## H9',
+    ].join('\n')
+    const baseDraft = await createDraft(repo, 'gate edges', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const truncGate = evaluateFreezeGates(
+      {
+        ...baseDraft,
+        open_blockers: ['b1', 'b2', 'b3', 'b4'],
+        basis_status: 'BASIS_STALE',
+        basis_override_ack: {
+          acknowledged: true,
+          acknowledged_by: 'user',
+          acknowledged_at: '2026-12-08T00:00:00.000Z',
+          frozen_basis_hashes: baseDraft.frozen_basis_hashes,
+          current_basis_hashes: { ...baseDraft.frozen_basis_hashes, extra_key: HASH_A },
+        },
+      },
+      manyBad,
+      [],
+      baseDraft.frozen_basis_hashes,
+    )
+    expect(truncGate.ok).toBe(false)
+    expect(truncGate.failures.some(f => f.includes('(+1 more)'))).toBe(true)
+    expect(truncGate.failures.some(f => f.includes('status=BASIS_STALE'))).toBe(true)
+
+    const emptyContentGate = evaluateFreezeGates(baseDraft, '   \n', [], baseDraft.frozen_basis_hashes)
+    expect(emptyContentGate.ok).toBe(false)
+    expect(emptyContentGate.failures.some(f => f.includes('content is empty'))).toBe(true)
+
+    // 4. resumeDraft edges: non-dir review parent, empty+newContent (+ collision), FROZEN+newContent, archive _3.md
+    await writeFile(join(repo, 'file-parent'), 'not-a-dir', 'utf8')
+    const nonDirReview = await resumeDraft(repo, baseDraft.draft_id, { instruction: 'file-parent/rev.json', env })
+    expect(nonDirReview.ok).toBe(false)
+
+    const withNewContent = await resumeDraft(repo, baseDraft.draft_id, { newContent: `${cleanPrompt}\n- updated\n`, env })
+    expect(withNewContent.ok).toBe(true)
+    // Pre-create next version file to trigger writeNextVersionUnlocked collision branch inside empty-instruction + newContent
+    if (withNewContent.ok) {
+      const collideFile = join(getDraftDir(repo, baseDraft.draft_id), `versions/v${String(withNewContent.state.revision + 1).padStart(3, '0')}.md`)
+      await writeFile(collideFile, 'preexisting', 'utf8')
+      const collided = await resumeDraft(repo, baseDraft.draft_id, { newContent: `${cleanPrompt}\n- collide\n`, env })
+      expect(collided.ok).toBe(false)
+      await rm(collideFile)
+    }
+
+    // FROZEN draft supersede with newContent across empty instruction, text instruction, and review JSON + archive collision _3.md
+    const f1 = await createDraft(repo, 'frozen newContent empty', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const f1Frozen = await freezeDraft(repo, f1.draft_id, { env })
+    expect(f1Frozen.ok).toBe(true)
+    if (f1Frozen.ok) {
+      const shortSha = sha256Hex(await readFile(join(repo, f1Frozen.exportPath), 'utf8')).slice(0, 8)
+      await mkdir(join(repo, '.memory/prompt/archive'), { recursive: true })
+      await writeFile(join(repo, `.memory/prompt/archive/${f1.draft_id}_superseded_${shortSha}.md`), '1', 'utf8')
+      await writeFile(join(repo, `.memory/prompt/archive/${f1.draft_id}_superseded_${shortSha}_2.md`), '2', 'utf8')
+      const supEmpty = await resumeDraft(repo, f1.draft_id, { newContent: `${cleanPrompt}\n- empty-new\n` })
+      expect(supEmpty.ok).toBe(true)
+      if (supEmpty.ok) {
+        expect(supEmpty.archivedExportPath).toContain('_3.md')
+      }
+    }
+
+    const f2 = await createDraft(repo, 'frozen newContent text', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    expect((await freezeDraft(repo, f2.draft_id, { env })).ok).toBe(true)
+    const supText = await resumeDraft(repo, f2.draft_id, {
+      instruction: 'apply override',
+      newContent: `${cleanPrompt}\n- text-new\n`,
+    })
+    expect(supText.ok).toBe(true)
+
+    const f3 = await createDraft(repo, 'frozen newContent review', {
+      initialContent: cleanPrompt,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const f3Frozen = await freezeDraft(repo, f3.draft_id, { env })
+    expect(f3Frozen.ok).toBe(true)
+    if (f3Frozen.ok) {
+      const reviewPath = join(repo, 'rev-f3.json')
+      const rev: ExternalReviewRecord = {
+        review_id: 'rev-f3',
+        draft_id: f3.draft_id,
+        target_state: 'FROZEN',
+        prompt_sha256: f3Frozen.state.frozen_export_sha256!,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'SUPERSEDE_AND_REVISE',
+        findings: [],
+      }
+      await writeFile(reviewPath, JSON.stringify(rev, null, 2), 'utf8')
+      const supRev = await resumeDraft(repo, f3.draft_id, {
+        instruction: 'rev-f3.json',
+        newContent: `${cleanPrompt}\n- rev-new\n`,
+        env,
+      })
+      expect(supRev.ok).toBe(true)
+    }
+  })
+
+  it('BUG_REPRO (e): next-commands.ts expands concrete copy-pasteable commands with explicit session ownership and zero bracket placeholders across all three roles', async () => {
+    const { formatNextExecutableCommands, getNextExecutableCommands } = await import('../src/next-commands.ts')
+    const draftId = '2026-12-08_2104_demo_draft'
+    const scenarios = [
+      'foreman_idle',
+      'foreman_draft_ready',
+      'foreman_frozen',
+      'audit_ready',
+      'audit_read_only_fix',
+      'audit_escalated',
+      'audit_frozen_blocked',
+      'impl_pass',
+      'impl_local_pass_only',
+      'impl_human_decision',
+      'impl_post_rework_closed',
+    ] as const
+
+    for (const scenario of scenarios) {
+      const itemsEn = getNextExecutableCommands(scenario, { draftId, includeReview: true })
+      expect(itemsEn.length, `scenario ${scenario} must emit at least one command`).toBeGreaterThan(0)
+      const renderedEn = formatNextExecutableCommands(scenario, { draftId, includeReview: true })
+      const renderedZh = formatNextExecutableCommands(scenario, { draftId, locale: 'zh', includeReview: true })
+
+      for (const rendered of [renderedEn, renderedZh]) {
+        expect(rendered).toContain('```text')
+        expect(rendered).not.toContain('[--read-only]')
+        expect(rendered).not.toContain('[--max-rounds')
+      }
+      expect(renderedEn).toMatch(/\[(?:Current session|Separate new session)\]/u)
+      expect(renderedZh).toMatch(/\[(?:当前会话|独立新会话)\]/u)
+    }
+
+    const foremanReady = formatNextExecutableCommands('foreman_draft_ready', {
+      draftId,
+      includeReview: true,
+      maxRounds: 2,
+    })
+    expect(foremanReady).toContain(`/ve run audit ${draftId}\n`)
+    expect(foremanReady).toContain(`/ve run audit ${draftId} --read-only\n`)
+    expect(foremanReady).toContain(`/ve run audit ${draftId} --max-rounds 2\n`)
+    expect(foremanReady).toContain(`/ve check ${draftId}`)
+    expect(foremanReady).toContain(`/ve resume ${draftId}`)
+    expect(foremanReady).toContain(`/ve freeze ${draftId}`)
+    expect(foremanReady).toContain('/ve review')
+
+    const auditReady = formatNextExecutableCommands('audit_ready', { draftId })
+    expect(auditReady).toContain('[Current session]')
+    expect(auditReady).toContain(`/ve freeze ${draftId}`)
+    expect(auditReady).toContain('[Separate new session]')
+    expect(auditReady).toContain(`/ve run impl ${draftId}`)
+  })
+
+  it('BUG_REPRO (f) & (g): Gate 3 enforces --max-rounds batch invariants while never letting historical v001 OPEN P1 or v002 READY block a new v003 draft', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'gate3 v3 semantics', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const draftDir = getDraftDir(repo, draft.draft_id)
+    const v1Hash = draft.current_version_sha256
+
+    // Round 1 on v001: revisable intermediate FIX_BEFORE_FREEZE with OPEN P1 (is_final_handoff: false)
+    const r1: ExternalReviewRecord = {
+      review_id: 'rev-b1-r1',
+      draft_id: draft.draft_id,
+      target_state: 'DRAFT',
+      prompt_sha256: v1Hash,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      audit_batch_id: 'batch-1',
+      audit_mode: 'revisable',
+      round: 1,
+      max_rounds: 3,
+      review_kind: 'initial_dual',
+      is_final_handoff: false,
+      findings: [{
+        finding_id: 'F-01',
+        severity: 'P1',
+        location: 'versions/v001.md:10',
+        summary: 'Missing detail',
+        evidence: 'code',
+        suggestion: 'Add detail',
+        status: 'OPEN',
+        fixed_in_version: null,
+        rationale: '',
+      }],
+    }
+    await writeFile(join(draftDir, 'reviews', `${r1.review_id}.json`), JSON.stringify(r1, null, 2))
+
+    // Revise to v002: historical v001 OPEN P1 + intermediate round must NOT deadlock v002
+    const v2 = await resumeDraft(repo, draft.draft_id, {
+      instruction: 'fix F-01',
+      newContent: `${CLEAN_PROMPT}\n<!-- v2 -->\n`,
+    })
+    expect(v2.ok).toBe(true)
+    if (!v2.ok) return
+    const v2Hash = v2.state.current_version_sha256
+
+    const checkV2BeforeFresh = await checkDraftGates(repo, draft.draft_id, { env })
+    expect(checkV2BeforeFresh.ok).toBe(true)
+
+    // Round 2 on v002: fresh_pair READY converges cleanly
+    const r2: ExternalReviewRecord = {
+      review_id: 'rev-b1-r2',
+      draft_id: draft.draft_id,
+      target_state: 'DRAFT',
+      prompt_sha256: v2Hash,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-1',
+      audit_mode: 'revisable',
+      round: 2,
+      max_rounds: 3,
+      review_kind: 'fresh_pair',
+      stop_reason: 'converged_zero_defects',
+      is_final_handoff: true,
+      findings: [],
+    }
+    await writeFile(join(draftDir, 'reviews', `${r2.review_id}.json`), JSON.stringify(r2, null, 2))
+    expect((await checkDraftGates(repo, draft.draft_id, { env })).ok).toBe(true)
+
+    // Minor tweak produces v003 -> Gate 3 & freezeDraft still pass without requiring a new READY on v003
+    const v3 = await resumeDraft(repo, draft.draft_id, {
+      instruction: 'minor typo polish',
+      newContent: `${CLEAN_PROMPT}\n<!-- v3 -->\n`,
+    })
+    expect(v3.ok).toBe(true)
+    if (!v3.ok) return
+    const v3Hash = v3.state.current_version_sha256
+    expect((await checkDraftGates(repo, draft.draft_id, { env })).ok).toBe(true)
+
+    // Anti-bypass: premature revisable FIX_BEFORE_FREEZE on current v003 omitting is_final_handoff MUST block
+    const prematureV3: ExternalReviewRecord = {
+      review_id: 'rev-b2-r1',
+      draft_id: draft.draft_id,
+      target_state: 'DRAFT',
+      prompt_sha256: v3Hash,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      audit_batch_id: 'batch-2',
+      audit_mode: 'revisable',
+      round: 1,
+      max_rounds: 3,
+      review_kind: 'initial_dual',
+      findings: [],
+    }
+    const normalizedV3 = await readFile(join(draftDir, v3.state.current_version_file), 'utf8')
+    const blockedPremature = evaluateFreezeGates(v3.state, normalizedV3, [r1, r2, prematureV3])
+    expect(blockedPremature.ok).toBe(false)
+    expect(blockedPremature.failures.some(f => f.includes('FIX_BEFORE_FREEZE at round 1 < max_rounds=3'))).toBe(true)
+
+    // Freezing v003 without the invalid premature review succeeds
+    const frozenV3 = await freezeDraft(repo, draft.draft_id, { env })
+    expect(frozenV3.ok).toBe(true)
+  })
+
+  it('BUG_REPRO (Stage 3 Fresh-Pair P1/P2): audit-lead /ve resume uses Separate new session, revisable Step 5 scopes Fresh-Pair to max_rounds >= 2, and loadFrozenDraftForRun rejects Windows drive-prefixed frozen_export_path', async () => {
+    const { getNextExecutableCommands } = await import('../src/next-commands.ts')
+    const draftId = '2026-12-08_2104_scope_check'
+    for (const scenario of ['audit_read_only_fix', 'audit_escalated', 'audit_frozen_blocked'] as const) {
+      const resumeCmd = getNextExecutableCommands(scenario, { draftId }).find(c => c.command.startsWith('/ve resume '))
+      expect(resumeCmd, `${scenario} must include /ve resume`).toBeDefined()
+      expect(resumeCmd?.sessionScope, `${scenario} /ve resume must use new session to avoid role conflict`).toBe('new')
+    }
+
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'stage3 rework prompt and drive check', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const auditPrompt = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 1 })
+    expect(auditPrompt.ok).toBe(true)
+    if (auditPrompt.ok) {
+      expect(auditPrompt.content).toContain('when `max_rounds >= 2`, Audit Lead MUST dispatch a brand-new Fresh-Pair')
+    }
+
+    // Tamper frozen_export_path with Windows drive prefix and verify loadFrozenDraftForRun rejects it
+    const frozen = await freezeDraft(repo, draft.draft_id, { env })
+    expect(frozen.ok).toBe(true)
+    if (!frozen.ok) return
+    const draftDir = getDraftDir(repo, draft.draft_id)
+    const tamperedState = { ...frozen.state, frozen_export_path: 'C:/Windows/System32/evil.md' }
+    await writeFile(join(draftDir, 'state.json'), JSON.stringify(tamperedState, null, 2), 'utf8')
+    const driveBlocked = await loadFrozenDraftForRun(repo, draft.draft_id)
+    expect(driveBlocked.ok).toBe(false)
+    if (!driveBlocked.ok) {
+      expect(driveBlocked.error).toContain('Absolute paths are forbidden')
+    }
   })
 })

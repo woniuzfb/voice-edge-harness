@@ -4,7 +4,7 @@
  * @module @deepseek-ai/dsh-command-ve/cli
  */
 
-import type { VeCliParseResult, VeDecisionKind, VeSubcommandName } from './types.ts'
+import type { VeCliParseResult, VeDecisionKind, VeRunMode, VeSubcommandName } from './types.ts'
 
 /** Canonical usage summary rendered for bare `/ve` and invalid invocations. */
 export const VE_USAGE = [
@@ -12,16 +12,18 @@ export const VE_USAGE = [
   '  /ve',
   '  /ve task [requirement]',
   '  /ve resume <draft_id> [instruction]',
-  '  /ve audit <draft_id> [--loop [--max-rounds N]]',
+  '  /ve audit <draft_id> [--max-rounds N] [--read-only]',
   '  /ve check <draft_id>',
   '  /ve freeze <draft_id>',
+  '  /ve run impl <draft_id>',
+  '  /ve run audit <draft_id> [--max-rounds N] [--read-only]',
   '  /ve review [--include-deferred]',
   '  /ve decide <prop_id> <merged_global|local_only|rejected|deferred> [--next-review-at <ISO>] [note]',
   '  /ve status',
 ].join('\n')
 
-/** Default maximum rounds for `/ve audit <draft_id> --loop`. */
-export const DEFAULT_AUDIT_LOOP_MAX_ROUNDS = 5
+/** Default maximum rounds for `/ve audit` and `/ve run audit`. */
+export const DEFAULT_AUDIT_MAX_ROUNDS = 5
 
 /** Result of resolving a CLI token against a controlled candidate list by unique prefix. */
 export type PrefixResolution<T extends string> =
@@ -38,6 +40,7 @@ const VE_SUBCOMMANDS: readonly VeSubcommandName[] = [
   'review',
   'decide',
   'status',
+  'run',
 ]
 
 const VE_DECISION_KINDS: readonly VeDecisionKind[] = [
@@ -46,6 +49,8 @@ const VE_DECISION_KINDS: readonly VeDecisionKind[] = [
   'rejected',
   'deferred',
 ]
+
+const VE_RUN_MODES: readonly VeRunMode[] = ['impl', 'audit']
 
 const ATTACHMENT_ALLOWED_COMMANDS: ReadonlySet<VeSubcommandName> = new Set(['task', 'resume'])
 const SAFE_DRAFT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/u
@@ -156,28 +161,41 @@ function splitFirstToken(text: string): [string, string] {
   return [text.slice(0, idx), text.slice(idx).trim()]
 }
 
+type ParsedAuditOptionsResult =
+  | { readonly ok: true; readonly draftId: string; readonly readOnly: boolean; readonly maxRounds: number }
+  | { readonly ok: false; readonly error: string }
+
 /**
- * Parse `/ve audit <draft_id> [--loop [--max-rounds N]]` arguments.
+ * Shared parser for `/ve audit <draft_id> [--max-rounds N] [--read-only]` and
+ * `/ve run audit <draft_id> [--max-rounds N] [--read-only]`.
  *
- * @param rest - Trimmed argument string after `audit`.
- * @returns Parsed audit command or error result.
+ * `--read-only` and `--max-rounds N` are orthogonal and valid in any order;
+ * the removed `--loop` flag is rejected deterministically.
  */
-function parseAuditArgs(rest: string): VeCliParseResult {
+function parseAuditOptions(
+  rest: string,
+  commandLabel: '/ve audit' | '/ve run audit',
+): ParsedAuditOptionsResult {
   if (rest.length === 0) {
-    return { ok: false, error: 'Missing <draft_id> for /ve audit.' }
+    return { ok: false, error: `Missing <draft_id> for ${commandLabel}.` }
   }
   const [draftId, ...flagTokens] = rest.split(/\s+/u) as [string, ...string[]]
   if (!isSafeDraftId(draftId)) {
     return { ok: false, error: `Invalid draft_id: ${draftId}` }
   }
-  let loop = false
-  let maxRounds = DEFAULT_AUDIT_LOOP_MAX_ROUNDS
-  let hasMaxRounds = false
+  let readOnly = false
+  let maxRounds = DEFAULT_AUDIT_MAX_ROUNDS
 
   for (let i = 0; i < flagTokens.length; i += 1) {
     const token = flagTokens[i]
     if (token === '--loop') {
-      loop = true
+      return {
+        ok: false,
+        error: `Unknown argument for ${commandLabel}: --loop (revisable multi-round audit is now the default; use --read-only for read-only audit).`,
+      }
+    }
+    if (token === '--read-only') {
+      readOnly = true
       continue
     }
     if (token === '--max-rounds') {
@@ -186,24 +204,89 @@ function parseAuditArgs(rest: string): VeCliParseResult {
         return { ok: false, error: 'Invalid --max-rounds value: expected a positive integer.' }
       }
       maxRounds = Number(value)
-      hasMaxRounds = true
       i += 1
       continue
     }
-    return { ok: false, error: `Unknown argument for /ve audit: ${String(token)}` }
-  }
-
-  if (hasMaxRounds && !loop) {
-    return { ok: false, error: '--max-rounds requires --loop.' }
+    return { ok: false, error: `Unknown argument for ${commandLabel}: ${String(token)}` }
   }
 
   return {
     ok: true,
+    draftId,
+    readOnly,
+    maxRounds,
+  }
+}
+
+/**
+ * Parse `/ve audit <draft_id> [--max-rounds N] [--read-only]` arguments.
+ *
+ * @param rest - Trimmed argument string after `audit`.
+ * @returns Parsed audit command or error result.
+ */
+function parseAuditArgs(rest: string): VeCliParseResult {
+  const parsed = parseAuditOptions(rest, '/ve audit')
+  if (!parsed.ok) {
+    return parsed
+  }
+  return {
+    ok: true,
     command: {
       kind: 'audit',
-      draftId,
-      loop,
-      maxRounds,
+      draftId: parsed.draftId,
+      readOnly: parsed.readOnly,
+      maxRounds: parsed.maxRounds,
+    },
+  }
+}
+
+/**
+ * Parse `/ve run <impl|audit> ...` arguments with unambiguous level-2 prefix shorthand.
+ *
+ * @param rest - Trimmed argument string after `run`.
+ * @returns Parsed run command or error result.
+ */
+function parseRunArgs(rest: string): VeCliParseResult {
+  if (rest.length === 0) {
+    return {
+      ok: false,
+      error: 'Missing target mode (impl|audit) and <draft_id> for /ve run.',
+    }
+  }
+  const [modeRaw, afterMode] = splitFirstToken(rest)
+  const resolvedMode = resolveControlledToken(
+    modeRaw,
+    VE_RUN_MODES,
+    '/ve run target',
+    `Unknown /ve run target "${modeRaw}": expected impl or audit.`,
+  )
+  if (!resolvedMode.ok) {
+    return resolvedMode
+  }
+  if (resolvedMode.value === 'impl') {
+    if (afterMode.length === 0 || /\s/u.test(afterMode)) {
+      return { ok: false, error: 'Expected exactly one <draft_id> for /ve run impl.' }
+    }
+    if (!isSafeDraftId(afterMode)) {
+      return { ok: false, error: `Invalid draft_id: ${afterMode}` }
+    }
+    return {
+      ok: true,
+      command: { kind: 'run', mode: 'impl', draftId: afterMode },
+    }
+  }
+  const parsedAudit = parseAuditOptions(afterMode, '/ve run audit')
+  if (!parsedAudit.ok) {
+    return parsedAudit
+  }
+  return {
+    ok: true,
+    command: {
+      kind: 'run',
+      mode: 'audit',
+      draftId: parsedAudit.draftId,
+      readOnly: parsedAudit.readOnly,
+      maxRounds: parsedAudit.maxRounds,
     },
   }
 }
@@ -272,7 +355,7 @@ function parseDecideArgs(rest: string): VeCliParseResult {
  * Parse a `/ve` slash command input string and enforce attachment gating.
  *
  * Only `task` and `resume` permit attachments. Bare `/ve`, `audit`, `check`,
- * `freeze`, `review`, `decide`, and `status` immediately reject attachments.
+ * `freeze`, `run`, `review`, `decide`, and `status` immediately reject attachments.
  * Reserved subcommand words inside `/ve task ...` (such as `/ve task review auth middleware`)
  * always route to `task`.
  *
@@ -358,6 +441,8 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
       }
       return { ok: true, command: { kind: 'freeze', draftId: rest } }
     }
+    case 'run':
+      return parseRunArgs(rest)
     case 'review': {
       if (rest.length === 0) {
         return { ok: true, command: { kind: 'review', includeDeferred: false } }

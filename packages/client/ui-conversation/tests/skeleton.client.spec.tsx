@@ -1076,4 +1076,25 @@ describe('ConversationRoot resident composer', () => {
     const b = mount(sessionSnapshotOf({ blank: true }))
     expect(b.view.container.querySelector('[data-width-handle]')).toBeNull()
   })
+
+  it('activates the shell, mounts ChatView, and keeps ConversationHeader intact when a blank session has active chat target', () => {
+    const b = mount(sessionSnapshotOf({ blank: true }), [{ ...workspace('one'), sessionIds: [SID] }], undefined, {
+      summaryBlank: true,
+    })
+    expect(b.view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe('hero')
+    expect(b.view.queryByTestId('view-chat')).toBeNull()
+
+    act(() => {
+      b.conversation.set({
+        ...EMPTY_CONVERSATION_SNAPSHOT,
+        activeTargets: new Set(['chat']),
+      })
+    })
+
+    expect(conversationPhase(b.session.getSnapshot(), b.conversation.getSnapshot())).toBe('active')
+    expect(b.view.container.querySelector('[data-phase]')?.getAttribute('data-phase')).toBe('active')
+    expect(b.view.getByTestId('view-chat')).toBeTruthy()
+    expect(b.view.container.querySelector('header')).not.toBeNull()
+    expect(b.slotCalls).toContain('conversation.session.header')
+  })
 })

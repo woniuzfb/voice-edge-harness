@@ -8,12 +8,15 @@ type CommandRowState = 'running' | 'ok' | 'error'
 
 const COMMAND_ICON = <IconApiOutlineRegular size={14} />
 const VE_COMMAND_NAME = 've'
-const VE_FREEZE_OUTCOME_PATTERN = /^Frozen draft [a-zA-Z0-9][a-zA-Z0-9._-]* -> (\.memory\/prompt\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.md)\.$/u
+const VE_FREEZE_OUTCOME_PATTERN = new RegExp(
+  '^Frozen draft [a-zA-Z0-9][a-zA-Z0-9._-]* -> (\\.memory/prompt/[a-zA-Z0-9][a-zA-Z0-9._-]*\\.md)\\.(?:\\s|$)',
+  'u',
+)
 const VE_AUDIT_OUTCOME_PATTERN = new RegExp(
   [
-    '^Generated (?:single-round|loop \\(max_rounds=[1-9]\\d*\\)) audit prompt at ',
+    '^Generated (?:single-round|loop \\(max_rounds=[1-9]\\d*\\)|(?:read-only|revisable)(?: \\(max_rounds=[1-9]\\d*\\))?) audit prompt at ',
     '(\\.memory/foreman/drafts/[a-zA-Z0-9][a-zA-Z0-9._-]*/reviews/audit(?:_loop)?_prompt_v\\d{3,}\\.md)',
-    ' \\(sha256: [0-9a-f]+\\)(?: \\(manual edit captured into new version\\))?\\.$',
+    ' \\(sha256: [0-9a-f]+\\)(?: \\(manual edit captured into new version\\))?\\.(?:\\s|$)',
   ].join(''),
   'u',
 )
@@ -65,10 +68,12 @@ export function extractVePromptArtifactPath(node: CommandRowOwnerProps['node']):
   if (node.name !== VE_COMMAND_NAME || node.outcome?.kind !== 'success' || typeof node.outcome.text !== 'string') {
     return null
   }
-  const subcommand = node.args?.trim().split(/\s+/u)[0]
-  const pattern = subcommand === 'freeze'
+  const subcommand = node.args?.trim().split(/\s+/u)[0]?.toLowerCase()
+  const isFreeze = subcommand !== undefined && subcommand.length > 0 && 'freeze'.startsWith(subcommand)
+  const isAudit = subcommand !== undefined && subcommand.length > 0 && 'audit'.startsWith(subcommand)
+  const pattern = isFreeze
     ? VE_FREEZE_OUTCOME_PATTERN
-    : (subcommand === 'audit' ? VE_AUDIT_OUTCOME_PATTERN : null)
+    : (isAudit ? VE_AUDIT_OUTCOME_PATTERN : null)
   if (pattern === null) return null
   const artifactPath = pattern.exec(node.outcome.text)?.[1]
   if (artifactPath === undefined || artifactPath.includes('..')) return null
@@ -80,7 +85,11 @@ function renderTextWithArtifactLink(
   artifactPath: string,
   openFile: NonNullable<GenericCommandCardProps['openFile']>,
 ): ReactNode {
-  const index = sourceText.lastIndexOf(artifactPath)
+  const outcomeOffset = sourceText.startsWith(`/${VE_COMMAND_NAME} `)
+    ? sourceText.indexOf('\n\n')
+    : -1
+  const searchFrom = outcomeOffset === -1 ? 0 : outcomeOffset + 2
+  const index = sourceText.indexOf(artifactPath, searchFrom)
   if (index === -1) return sourceText
   const before = sourceText.slice(0, index)
   const after = sourceText.slice(index + artifactPath.length)

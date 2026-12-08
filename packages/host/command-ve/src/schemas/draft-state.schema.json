@@ -42,6 +42,7 @@
       "minLength": 1
     },
     "status": {
+      "description": "Draft lifecycle status. READY_TO_FREEZE is retained strictly for historical read compatibility; resumeDraft writes EXTERNAL_REVIEW.",
       "enum": [
         "DRAFTING",
         "WAITING_USER",

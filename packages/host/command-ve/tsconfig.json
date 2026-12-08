@@ -24,10 +24,22 @@
       "path": "../../util/veh-home"
     },
     {
+      "path": "../../core/session"
+    },
+    {
+      "path": "../../core/agent"
+    },
+    {
+      "path": "../../core/system-prompt"
+    },
+    {
       "path": "../../interaction/commands"
     },
     {
       "path": "../../llm/llm"
+    },
+    {
+      "path": "../../session/session-projection"
     },
     {
       "path": "../../session/working-directory"

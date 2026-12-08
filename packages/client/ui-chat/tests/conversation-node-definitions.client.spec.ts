@@ -309,23 +309,137 @@ describe('built-in conversation node Definitions', () => {
     expect(systemMessageDefinition(inspectSystemPrompt).update({ state } as never, invalidStart)).toBe(state)
   })
 
-  it('keeps ordinary command-only history inactive for the Conversation shell', () => {
+  it.each([
+    { label: '/help', name: 'help', args: undefined, outcomeKind: 'success' as const, text: 'Help text' },
+    { label: '/ve', name: 've', args: undefined, outcomeKind: 'success' as const, text: 'VE help' },
+    { label: '/ve status', name: 've', args: 'status', outcomeKind: 'success' as const, text: 'VE Status (read-only)' },
+    { label: '/ve bogus', name: 've', args: 'bogus', outcomeKind: 'error' as const, text: 'Unknown /ve subcommand: bogus' },
+  ])('activates the Conversation shell for visible command-only history ($label)', ({ name, args, outcomeKind, text }) => {
     const value = assembler([
       at(1, 'command/run', {
         commandId: 'command-1',
-        name: 'help',
+        name,
+        ...(args === undefined ? {} : { args }),
         source: { kind: 'user' },
       }),
       at(2, 'command/done', {
         commandId: 'command-1',
-        kind: 'success',
+        kind: outcomeKind,
+        text,
       }),
     ])
     const current = snapshot(value)
 
     expect(current.order).toHaveLength(1)
     expect(current.nodes.get(current.order[0] ?? '')?.kind).toBe('command')
+    expect(chatViewDefinition.isActive?.(current)).toBe(true)
+  })
+
+  it.each([
+    { label: '/permission', name: 'permission', args: undefined },
+    { label: '/team on', name: 'team', args: 'on' },
+    { label: '/team off', name: 'team', args: 'off' },
+  ])('keeps hidden command-only history inactive for the Conversation shell ($label)', ({ name, args }) => {
+    const value = assembler([
+      at(1, 'command/run', {
+        commandId: 'command-hidden',
+        name,
+        ...(args === undefined ? {} : { args }),
+        source: { kind: 'user' },
+      }),
+      at(2, 'command/done', {
+        commandId: 'command-hidden',
+        kind: 'success',
+      }),
+    ])
+    const current = snapshot(value)
+
+    expect(current.order).toHaveLength(0)
     expect(chatViewDefinition.isActive?.(current)).toBe(false)
+  })
+
+  it('rebuilds order and activates chat immediately when a live /team toggle fails', () => {
+    const value = assembler([])
+    value.append(at(1, 'command/run', {
+      commandId: 'team-fail',
+      name: 'team',
+      args: 'on',
+      source: { kind: 'user' },
+    }))
+    value.flush()
+
+    const pending = snapshot(value)
+    expect(pending.order).toHaveLength(0)
+    expect(chatViewDefinition.isActive?.(pending)).toBe(false)
+
+    value.append(at(2, 'command/done', {
+      commandId: 'team-fail',
+      kind: 'error',
+      text: 'Agent Teams cannot be enabled here.',
+    }))
+    value.flush()
+
+    const failed = snapshot(value)
+    expect(failed.order).toHaveLength(1)
+    expect(failed.nodes.get(failed.order[0] ?? '')?.data).toMatchObject({
+      kind: 'command',
+      name: 'team',
+      args: 'on',
+      outcome: { kind: 'error', text: 'Agent Teams cannot be enabled here.' },
+    })
+    expect(chatViewDefinition.isActive?.(failed)).toBe(true)
+  })
+
+  it('marks command and manual-compaction nodes with groupTree turn so running turns do not fold them into process', () => {
+    const value = assembler([
+      at(1, 'turn/start', { turn: 1 }),
+      at(2, 'user/message', textMessage('user-1', 'keep going'), { surfaceOp: 'append' }),
+      at(3, 'step/start', { turn: 1, step: 1 }),
+      at(4, 'assistant/live-chunk', {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'reasoning-delta', index: 0, text: 'working' },
+      }),
+      at(5, 'command/run', {
+        commandId: 'cmd-in-turn',
+        name: 've',
+        args: 'status',
+        source: { kind: 'user' },
+      }),
+      at(6, 'command/done', {
+        commandId: 'cmd-in-turn',
+        kind: 'success',
+        text: 'VE Status (read-only)',
+      }),
+      at(7, 'command/run', {
+        commandId: 'compact-in-turn',
+        name: 'compact',
+        source: { kind: 'user' },
+      }),
+      at(8, 'command/done', {
+        commandId: 'compact-in-turn',
+        kind: 'success',
+      }),
+      at(9, 'assistant/message', {
+        turn: 1,
+        step: 1,
+        message: assistantMessage('ans-1', 'answer'),
+      }, { surfaceOp: 'append' }),
+      at(10, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+    ])
+    const current = snapshot(value)
+    const commandNode = node(current, 'command')
+    const compactionNode = node(current, 'manual-compaction')
+
+    expect(commandNode?.groupTree).toBe('turn')
+    expect(compactionNode?.groupTree).toBe('turn')
+    expect(current.order).toContain(commandNode?.key)
+    expect(current.order).toContain(compactionNode?.key)
+
+    const presentation = current.nodes.processSource(commandNode!.key).getSnapshot()
+    expect(presentation).toBeDefined()
+    expect(presentation?.hasExternalProcess).toBe(false)
+    expect(presentation?.hasNonReplyProcess).toBe(false)
   })
 
   it('keeps the Turn rail projection current when a chunk updates one node in place', () => {

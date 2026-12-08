@@ -11,18 +11,24 @@ import type {
   DecisionJournalEntry,
   DeferredProposalEntry,
   DraftState,
+  DualReviewMode,
+  DualReviewPhase,
   ExternalReviewRecord,
   FinalOutcome,
   ImplementationStatus,
   LessonOutcome,
   LessonStatsFile,
   ManifestAppliedLesson,
+  ManifestDualReviewRecord,
+  ManifestStageGateRecord,
   ProposalRecord,
   ReviewedProposalEntry,
   RunManifest,
   SeedMetaFile,
+  SmallScopeExemptionEvidence,
   ValidatedRunManifest,
   VerificationStatus,
+  WorkflowStageId,
   WorkspaceRegistryFile,
 } from './types.ts'
 
@@ -176,6 +182,90 @@ const MANIFEST_STATUS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'ci_verification',
   'comparison_status',
 ])
+/** Ordered canonical workflow stage identifiers enforced by `ve_check_artifacts`. */
+export const WORKFLOW_STAGE_IDS: readonly WorkflowStageId[] = [
+  'stage_0',
+  'stage_1_milestone_a',
+  'stage_2_milestone_b',
+  'stage_3_pre_pass',
+  'stage_4_compare',
+  'stage_5_rework',
+  'stage_6_finalize',
+] as const
+
+const VALID_WORKFLOW_STAGE_IDS: ReadonlySet<unknown> = new Set(WORKFLOW_STAGE_IDS)
+
+/**
+ * Type guard checking whether an unknown value is a valid `WorkflowStageId`.
+ *
+ * @param value - Unknown value to inspect.
+ * @returns `true` if `value` is one of the 7 canonical workflow stage identifiers.
+ */
+export function isWorkflowStageId(value: unknown): value is WorkflowStageId {
+  return VALID_WORKFLOW_STAGE_IDS.has(value)
+}
+
+const VALID_DUAL_REVIEW_PHASES: ReadonlySet<unknown> = new Set([
+  'milestone_a',
+  'stage_3_initial',
+  'stage_3_fresh_pair',
+  'stage_4_compare',
+  'stage_5_rework',
+  'post_finalize_rework',
+])
+const VALID_DUAL_REVIEW_MODES: ReadonlySet<unknown> = new Set([
+  'swapped_focus',
+  'small_scope_single_round',
+])
+const DUAL_REVIEW_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'review_round_id',
+  'phase',
+  'round',
+  'reviewer_a',
+  'reviewer_b',
+  'focus_a',
+  'focus_b',
+  'mode',
+  'swapped_focus_completed',
+  'small_scope_exemption',
+  'is_fresh_pair',
+  'p0_count',
+  'p1_count',
+  'p2_count',
+  'cross_exam_completed',
+  'report_ref',
+])
+const DUAL_REVIEW_REQUIRED_STRINGS = [
+  'review_round_id',
+  'reviewer_a',
+  'reviewer_b',
+  'focus_a',
+  'focus_b',
+  'report_ref',
+] as const
+const DUAL_REVIEW_REQUIRED_BOOLEANS = [
+  'swapped_focus_completed',
+  'is_fresh_pair',
+  'cross_exam_completed',
+] as const
+const DUAL_REVIEW_REQUIRED_COUNTS = ['p0_count', 'p1_count', 'p2_count'] as const
+const SMALL_SCOPE_EXEMPTION_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'kind',
+  'touches_arch_or_state_machine',
+  'touches_security_or_schema',
+  'changed_files',
+  'changed_lines',
+  'target_doc_total_lines',
+  'evidence_ref',
+])
+const STAGE_GATE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'stage',
+  'passed',
+  'checked_at',
+  'required_artifacts',
+  'dual_review_ids',
+])
+
 const MANIFEST_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'schema_version',
   'run_id',
@@ -201,6 +291,8 @@ const MANIFEST_ALLOWED_KEYS: ReadonlySet<string> = new Set([
   'verifications',
   'applied_lessons',
   'new_proposal_ids',
+  'dual_reviews',
+  'stage_gates',
 ])
 const JOURNAL_REQUIRED_STRINGS = ['decision_id', 'prop_id', 'expected_patch_sha256', 'target_file', 'timestamp'] as const
 const JOURNAL_OPTIONAL_STRINGS = ['next_review_at', 'note'] as const
@@ -406,6 +498,162 @@ function validateAppliedLessonEntry(
   }
 }
 
+function validateSmallScopeExemption(
+  raw: unknown,
+  prefix: string,
+  errors: string[],
+): SmallScopeExemptionEvidence | null {
+  if (raw === null) return null
+  if (!isPlainRecord(raw)) {
+    errors.push(`${prefix} must be an object or null.`)
+    return null
+  }
+  const startLen = errors.length
+  for (const key of Object.keys(raw)) {
+    if (!SMALL_SCOPE_EXEMPTION_ALLOWED_KEYS.has(key)) {
+      errors.push(`${prefix}: unexpected property "${key}".`)
+    }
+  }
+  if (raw.kind !== 'doc' && raw.kind !== 'code') {
+    errors.push(`${prefix}.kind must be doc | code.`)
+  }
+  if (typeof raw.touches_arch_or_state_machine !== 'boolean') {
+    errors.push(`${prefix}.touches_arch_or_state_machine must be a boolean.`)
+  }
+  if (typeof raw.touches_security_or_schema !== 'boolean') {
+    errors.push(`${prefix}.touches_security_or_schema must be a boolean.`)
+  }
+  if (raw.changed_files !== undefined && !isNonNegativeInt(raw.changed_files)) {
+    errors.push(`${prefix}.changed_files must be a non-negative integer when present.`)
+  }
+  if (raw.changed_lines !== undefined && !isNonNegativeInt(raw.changed_lines)) {
+    errors.push(`${prefix}.changed_lines must be a non-negative integer when present.`)
+  }
+  if (raw.target_doc_total_lines !== undefined && !isNonNegativeInt(raw.target_doc_total_lines)) {
+    errors.push(`${prefix}.target_doc_total_lines must be a non-negative integer when present.`)
+  }
+  if (raw.evidence_ref !== undefined && !isNonEmptyString(raw.evidence_ref)) {
+    errors.push(`${prefix}.evidence_ref must be a non-empty string when present.`)
+  }
+  if (errors.length > startLen) {
+    return null
+  }
+  return {
+    kind: raw.kind as 'doc' | 'code',
+    touches_arch_or_state_machine: raw.touches_arch_or_state_machine as boolean,
+    touches_security_or_schema: raw.touches_security_or_schema as boolean,
+    ...(typeof raw.changed_files === 'number' ? { changed_files: raw.changed_files } : {}),
+    ...(typeof raw.changed_lines === 'number' ? { changed_lines: raw.changed_lines } : {}),
+    ...(typeof raw.target_doc_total_lines === 'number' ? { target_doc_total_lines: raw.target_doc_total_lines } : {}),
+    ...(typeof raw.evidence_ref === 'string' ? { evidence_ref: raw.evidence_ref } : {}),
+  }
+}
+
+function validateDualReviewEntry(
+  item: unknown,
+  prefix: string,
+  errors: string[],
+): ManifestDualReviewRecord | null {
+  if (!isPlainRecord(item)) {
+    errors.push(`${prefix} must be an object.`)
+    return null
+  }
+  const startLen = errors.length
+  for (const key of Object.keys(item)) {
+    if (!DUAL_REVIEW_ALLOWED_KEYS.has(key)) {
+      errors.push(`${prefix}: unexpected property "${key}".`)
+    }
+  }
+  checkNonEmptyStrings(item, DUAL_REVIEW_REQUIRED_STRINGS, prefix, errors)
+  if (!VALID_DUAL_REVIEW_PHASES.has(item.phase)) {
+    errors.push(`${prefix}: field "phase" must be a valid dual review phase.`)
+  }
+  if (!isPositiveInt(item.round)) {
+    errors.push(`${prefix}: field "round" must be a positive integer.`)
+  }
+  if (!VALID_DUAL_REVIEW_MODES.has(item.mode)) {
+    errors.push(`${prefix}: field "mode" must be swapped_focus | small_scope_single_round.`)
+  }
+  for (const field of DUAL_REVIEW_REQUIRED_BOOLEANS) {
+    if (typeof item[field] !== 'boolean') {
+      errors.push(`${prefix}: field "${field}" must be a boolean.`)
+    }
+  }
+  for (const field of DUAL_REVIEW_REQUIRED_COUNTS) {
+    if (!isNonNegativeInt(item[field])) {
+      errors.push(`${prefix}: field "${field}" must be a non-negative integer.`)
+    }
+  }
+  const exemption = validateSmallScopeExemption(
+    item.small_scope_exemption,
+    `${prefix}.small_scope_exemption`,
+    errors,
+  )
+  if (errors.length > startLen) {
+    return null
+  }
+  return {
+    review_round_id: item.review_round_id as string,
+    phase: item.phase as DualReviewPhase,
+    round: item.round as number,
+    reviewer_a: item.reviewer_a as string,
+    reviewer_b: item.reviewer_b as string,
+    focus_a: item.focus_a as string,
+    focus_b: item.focus_b as string,
+    mode: item.mode as DualReviewMode,
+    swapped_focus_completed: item.swapped_focus_completed as boolean,
+    small_scope_exemption: exemption,
+    is_fresh_pair: item.is_fresh_pair as boolean,
+    p0_count: item.p0_count as number,
+    p1_count: item.p1_count as number,
+    p2_count: item.p2_count as number,
+    cross_exam_completed: item.cross_exam_completed as boolean,
+    report_ref: item.report_ref as string,
+  }
+}
+
+function validateStageGateEntry(
+  item: unknown,
+  prefix: string,
+  errors: string[],
+): ManifestStageGateRecord | null {
+  if (!isPlainRecord(item)) {
+    errors.push(`${prefix} must be an object.`)
+    return null
+  }
+  const startLen = errors.length
+  for (const key of Object.keys(item)) {
+    if (!STAGE_GATE_ALLOWED_KEYS.has(key)) {
+      errors.push(`${prefix}: unexpected property "${key}".`)
+    }
+  }
+  if (!isWorkflowStageId(item.stage)) {
+    errors.push(`${prefix}: field "stage" must be a valid WorkflowStageId.`)
+  }
+  if (typeof item.passed !== 'boolean') {
+    errors.push(`${prefix}: field "passed" must be a boolean.`)
+  }
+  if (!isNonEmptyString(item.checked_at) || !Number.isFinite(Date.parse(item.checked_at))) {
+    errors.push(`${prefix}: field "checked_at" must be a valid ISO-8601 timestamp string.`)
+  }
+  if (!Array.isArray(item.required_artifacts) || !item.required_artifacts.every(isNonEmptyString)) {
+    errors.push(`${prefix}: field "required_artifacts" must be an array of non-empty strings.`)
+  }
+  if (!Array.isArray(item.dual_review_ids) || !item.dual_review_ids.every(isNonEmptyString)) {
+    errors.push(`${prefix}: field "dual_review_ids" must be an array of non-empty strings.`)
+  }
+  if (errors.length > startLen) {
+    return null
+  }
+  return {
+    stage: item.stage as WorkflowStageId,
+    passed: item.passed as boolean,
+    checked_at: item.checked_at as string,
+    required_artifacts: item.required_artifacts as readonly string[],
+    dual_review_ids: item.dual_review_ids as readonly string[],
+  }
+}
+
 /**
  * Validate a `manifest.json` payload for global lesson stats aggregation.
  *
@@ -575,6 +823,40 @@ export function validateRunManifest(
     errors.push(`${sourceLabel}: field "new_proposal_ids" must be an array of strings.`)
   }
 
+  let dualReviews: ManifestDualReviewRecord[] | undefined
+  if (raw.dual_reviews !== undefined) {
+    if (!Array.isArray(raw.dual_reviews)) {
+      errors.push(`${sourceLabel}: field "dual_reviews" must be an array when present.`)
+    } else {
+      dualReviews = []
+      for (let i = 0; i < raw.dual_reviews.length; i += 1) {
+        const entry = validateDualReviewEntry(
+          raw.dual_reviews[i],
+          `${sourceLabel}: dual_reviews[${i}]`,
+          errors,
+        )
+        if (entry !== null) dualReviews.push(entry)
+      }
+    }
+  }
+
+  let stageGates: ManifestStageGateRecord[] | undefined
+  if (raw.stage_gates !== undefined) {
+    if (!Array.isArray(raw.stage_gates)) {
+      errors.push(`${sourceLabel}: field "stage_gates" must be an array when present.`)
+    } else {
+      stageGates = []
+      for (let i = 0; i < raw.stage_gates.length; i += 1) {
+        const entry = validateStageGateEntry(
+          raw.stage_gates[i],
+          `${sourceLabel}: stage_gates[${i}]`,
+          errors,
+        )
+        if (entry !== null) stageGates.push(entry)
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors }
   }
@@ -613,6 +895,8 @@ export function validateRunManifest(
       verifications: raw.verifications as readonly unknown[],
       applied_lessons: appliedLessons,
       new_proposal_ids: raw.new_proposal_ids as readonly string[],
+      ...(dualReviews !== undefined ? { dual_reviews: dualReviews } : {}),
+      ...(stageGates !== undefined ? { stage_gates: stageGates } : {}),
     },
   }
 }
@@ -896,10 +1180,77 @@ export function validateSeedMetaFile(
     : { ok: true, value: raw as unknown as SeedMetaFile }
 }
 
+/** Structured batch-level violation emitted by `validateExternalReviewBatches`. */
+export interface ExternalReviewBatchViolation {
+  /** Source file or review label of the offending record. */
+  readonly sourceLabel: string
+  /** Machine-readable violation code. */
+  readonly code: string
+  /** Human-readable description of the cross-round violation. */
+  readonly message: string
+}
+
+/** Options for `validateExternalReviewBatches`. */
+export interface ValidateExternalReviewBatchesOptions {
+  /** Current draft version SHA-256 used to scope layered early-handoff enforcement. */
+  readonly currentVersionSha256?: string
+}
+
+const VALID_AUDIT_MODES: ReadonlySet<unknown> = new Set(['revisable', 'read_only'])
+const VALID_REVIEW_KINDS: ReadonlySet<unknown> = new Set([
+  'initial_dual',
+  'rework_recheck',
+  'fresh_pair',
+  'read_only_dual',
+])
+const VALID_STOP_REASONS: ReadonlySet<unknown> = new Set([
+  'converged_zero_defects',
+  'max_rounds_reached',
+  'human_architecture_decision',
+  'basis_stale',
+  'oscillation',
+  'read_only_report',
+])
+const VALID_REVISABLE_ESCALATION_STOP_REASONS: ReadonlySet<unknown> = new Set([
+  'max_rounds_reached',
+  'human_architecture_decision',
+  'basis_stale',
+  'oscillation',
+])
+const EXTERNAL_REVIEW_PROTOCOL_TRIGGER_KEYS = [
+  'audit_batch_id',
+  'audit_mode',
+  'max_rounds',
+  'review_kind',
+  'stop_reason',
+  'is_final_handoff',
+] as const
+const EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEYS: ReadonlySet<string> = new Set([
+  'review_id',
+  'draft_id',
+  'target_state',
+  'prompt_sha256',
+  'start_sha256_verified',
+  'end_sha256_verified',
+  'verdict',
+  'findings',
+  'audit_batch_id',
+  'audit_mode',
+  'round',
+  'max_rounds',
+  'review_kind',
+  'stop_reason',
+  'is_final_handoff',
+])
+
 /**
  * Validate an arbitrary parsed JSON value against the strict `ExternalReviewRecord` schema.
  *
  * Preserves the `{ ok: true, record } | { ok: false, errors }` return contract.
+ * Legacy records without any of the 6 new-protocol trigger keys remain 100% compatible
+ * (including historical files that carry a standalone `round` key). When any of the 6
+ * new-protocol keys is present, an allowed-keys whitelist and single-round invariants
+ * are enforced strictly.
  *
  * @param raw - Unknown parsed JSON payload.
  * @param sourceLabel - File or identifier label included in every validation error.
@@ -964,8 +1315,265 @@ export function validateExternalReviewRecord(
     }
   }
 
+  // Atomic new-protocol trigger: strictly the 6 new non-legacy keys (never standalone `round`).
+  const hasNewProtocolKey = EXTERNAL_REVIEW_PROTOCOL_TRIGGER_KEYS.some(key => raw[key] !== undefined)
+  if (hasNewProtocolKey) {
+    for (const key of Object.keys(raw)) {
+      if (!EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEYS.has(key)) {
+        errors.push(`${sourceLabel}: unexpected property "${key}" in new-protocol external review record.`)
+      }
+    }
+
+    if (!isNonEmptyString(raw.audit_batch_id)) {
+      errors.push(`${sourceLabel}: field "audit_batch_id" must be a non-empty string in new-protocol review records.`)
+    }
+    if (!VALID_AUDIT_MODES.has(raw.audit_mode)) {
+      errors.push(`${sourceLabel}: field "audit_mode" must be revisable | read_only in new-protocol review records.`)
+    }
+    if (!isPositiveInt(raw.round)) {
+      errors.push(`${sourceLabel}: field "round" must be a positive integer in new-protocol review records.`)
+    }
+    if (!isPositiveInt(raw.max_rounds)) {
+      errors.push(`${sourceLabel}: field "max_rounds" must be a positive integer in new-protocol review records.`)
+    }
+    if (!VALID_REVIEW_KINDS.has(raw.review_kind)) {
+      errors.push(`${sourceLabel}: field "review_kind" must be initial_dual | rework_recheck | fresh_pair | read_only_dual in new-protocol review records.`)
+    }
+    if (raw.stop_reason !== undefined && !VALID_STOP_REASONS.has(raw.stop_reason)) {
+      errors.push(`${sourceLabel}: field "stop_reason" must be a valid stop reason when present.`)
+    }
+    if (raw.is_final_handoff !== undefined && typeof raw.is_final_handoff !== 'boolean') {
+      errors.push(`${sourceLabel}: field "is_final_handoff" must be a boolean when present.`)
+    }
+
+    if (isPositiveInt(raw.round) && isPositiveInt(raw.max_rounds)) {
+      if (raw.round > raw.max_rounds) {
+        errors.push(`${sourceLabel}: field "round" (${raw.round}) must not exceed "max_rounds" (${raw.max_rounds}).`)
+      }
+      if (raw.round === 1 && raw.review_kind === 'fresh_pair') {
+        errors.push(`${sourceLabel}: round 1 cannot have review_kind "fresh_pair".`)
+      }
+      if (raw.max_rounds === 1 && raw.review_kind === 'fresh_pair') {
+        errors.push(`${sourceLabel}: max_rounds=1 forbids review_kind "fresh_pair".`)
+      }
+      if (raw.stop_reason === 'max_rounds_reached' && raw.round !== raw.max_rounds) {
+        errors.push(`${sourceLabel}: stop_reason "max_rounds_reached" requires round (${raw.round}) === max_rounds (${raw.max_rounds}).`)
+      }
+    }
+
+    if (raw.audit_mode === 'read_only') {
+      if (VALID_REVIEW_KINDS.has(raw.review_kind) && raw.review_kind !== 'read_only_dual') {
+        errors.push(`${sourceLabel}: audit_mode "read_only" requires review_kind "read_only_dual" (got "${String(raw.review_kind)}").`)
+      }
+      if (raw.stop_reason === 'oscillation') {
+        errors.push(`${sourceLabel}: audit_mode "read_only" forbids stop_reason "oscillation".`)
+      }
+    }
+
+    if (raw.audit_mode === 'revisable') {
+      if (raw.review_kind === 'read_only_dual') {
+        errors.push(`${sourceLabel}: audit_mode "revisable" forbids review_kind "read_only_dual".`)
+      }
+      if (raw.stop_reason === 'read_only_report') {
+        errors.push(`${sourceLabel}: audit_mode "revisable" forbids stop_reason "read_only_report".`)
+      }
+      if (raw.verdict === 'FIX_BEFORE_FREEZE' && raw.is_final_handoff === true) {
+        if (!VALID_REVISABLE_ESCALATION_STOP_REASONS.has(raw.stop_reason)) {
+          errors.push(
+            `${sourceLabel}: revisable final handoff with verdict FIX_BEFORE_FREEZE requires an escalation stop_reason (max_rounds_reached | human_architecture_decision | basis_stale | oscillation).`,
+          )
+        }
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors }
   }
   return { ok: true, record: raw as unknown as ExternalReviewRecord }
+}
+
+/**
+ * Validate cross-round `--max-rounds N` invariants across all new-protocol external
+ * review records sharing an `audit_batch_id`.
+ *
+ * Pure, lock-free validator shared by `drafts.ts:evaluateGate3` and
+ * `artifacts.ts:checkForemanDrafts`. Legacy records without `audit_batch_id` are
+ * skipped with zero warnings.
+ *
+ * @param reviews - Validated external review records with their source labels.
+ * @param options - Optional current draft version SHA-256 for layered early-handoff enforcement.
+ * @returns Array of cross-round batch violations (empty when valid).
+ */
+export function validateExternalReviewBatches(
+  reviews: readonly { readonly sourceLabel: string; readonly record: ExternalReviewRecord }[],
+  options?: ValidateExternalReviewBatchesOptions,
+): readonly ExternalReviewBatchViolation[] {
+  const violations: ExternalReviewBatchViolation[] = []
+  const batches = new Map<string, { readonly sourceLabel: string; readonly record: ExternalReviewRecord }[]>()
+
+  for (const item of reviews) {
+    const batchId = item.record.audit_batch_id
+    if (batchId === undefined) continue
+    const list = batches.get(batchId)
+    if (list === undefined) {
+      batches.set(batchId, [item])
+    } else {
+      list.push(item)
+    }
+  }
+
+  for (const [batchId, items] of batches.entries()) {
+    const first = items[0]
+    if (first === undefined) continue
+
+    const expectedMaxRounds = first.record.max_rounds
+    const expectedAuditMode = first.record.audit_mode
+    const seenRounds = new Set<number>()
+    let maxObservedRound = 0
+
+    // Rule 1 & 2: consistent max_rounds / audit_mode; unique rounds & total records / max round <= max_rounds
+    let consistentBatch = true
+    for (const item of items) {
+      const { record, sourceLabel } = item
+      if (record.max_rounds !== expectedMaxRounds) {
+        consistentBatch = false
+        violations.push({
+          sourceLabel,
+          code: 'audit_batch_inconsistent',
+          message: `audit_batch_id "${batchId}" has inconsistent max_rounds (${String(record.max_rounds)} vs ${String(expectedMaxRounds)}).`,
+        })
+      }
+      if (record.audit_mode !== expectedAuditMode) {
+        consistentBatch = false
+        violations.push({
+          sourceLabel,
+          code: 'audit_batch_inconsistent',
+          message: `audit_batch_id "${batchId}" has inconsistent audit_mode (${String(record.audit_mode)} vs ${String(expectedAuditMode)}).`,
+        })
+      }
+      if (typeof record.round === 'number') {
+        if (seenRounds.has(record.round)) {
+          violations.push({
+            sourceLabel,
+            code: 'audit_duplicate_round',
+            message: `audit_batch_id "${batchId}" has duplicate round ${record.round} (each round number must be unique within a batch).`,
+          })
+        } else {
+          seenRounds.add(record.round)
+        }
+        if (record.round > maxObservedRound) {
+          maxObservedRound = record.round
+        }
+      }
+    }
+
+    if (!consistentBatch || expectedMaxRounds === undefined || expectedAuditMode === undefined) {
+      continue
+    }
+
+    if (items.length > expectedMaxRounds || seenRounds.size > expectedMaxRounds || maxObservedRound > expectedMaxRounds) {
+      violations.push({
+        sourceLabel: first.sourceLabel,
+        code: 'audit_max_rounds_exceeded',
+        message: `audit_batch_id "${batchId}" exceeded max_rounds=${expectedMaxRounds} (records=${items.length}, distinct rounds=${seenRounds.size}, max round=${maxObservedRound}).`,
+      })
+    }
+
+    // Sort items by round ascending for cross-round temporal rules
+    const sorted = [...items].sort((a, b) => (a.record.round ?? 0) - (b.record.round ?? 0))
+
+    // Rule 3: Revisable mode with max_rounds >= 2: if any earlier round detected defects,
+    // any subsequent READY closure round MUST be review_kind === 'fresh_pair'.
+    if (expectedAuditMode === 'revisable' && expectedMaxRounds >= 2) {
+      let earliestDefectRound: number | null = null
+      for (const item of sorted) {
+        const round = item.record.round ?? 0
+        const hasDefect = item.record.verdict === 'FIX_BEFORE_FREEZE'
+          || item.record.findings.length > 0
+        if (hasDefect && (earliestDefectRound === null || round < earliestDefectRound)) {
+          earliestDefectRound = round
+        }
+      }
+
+      if (earliestDefectRound !== null) {
+        for (const item of sorted) {
+          const round = item.record.round ?? 0
+          if (round > earliestDefectRound && item.record.verdict === 'READY' && item.record.review_kind !== 'fresh_pair') {
+            violations.push({
+              sourceLabel: item.sourceLabel,
+              code: 'audit_fresh_pair_required',
+              message: `audit_batch_id "${batchId}" round ${round} closed READY after defects in round ${earliestDefectRound}, but review_kind is "${String(item.record.review_kind)}" instead of "fresh_pair".`,
+            })
+          }
+        }
+      }
+    }
+
+    // Rule 4: Early convergence interception — once a fresh_pair converges with 0 active P0/P1/P2 (verdict READY),
+    // no higher round may be dispatched in the same batch.
+    let earliestConvergedFreshPairRound: number | null = null
+    for (const item of sorted) {
+      const round = item.record.round ?? 0
+      const activeDefectCount = item.record.findings.filter(
+        f => f.status !== 'FIXED'
+          && f.status !== 'REJECTED'
+          && f.status !== 'DEFERRED',
+      ).length
+      if (
+        item.record.review_kind === 'fresh_pair'
+        && item.record.verdict === 'READY'
+        && activeDefectCount === 0
+      ) {
+        if (earliestConvergedFreshPairRound === null || round < earliestConvergedFreshPairRound) {
+          earliestConvergedFreshPairRound = round
+        }
+      }
+    }
+    if (earliestConvergedFreshPairRound !== null) {
+      for (const item of sorted) {
+        const round = item.record.round ?? 0
+        if (round > earliestConvergedFreshPairRound) {
+          violations.push({
+            sourceLabel: item.sourceLabel,
+            code: 'audit_post_convergence_round_forbidden',
+            message: `audit_batch_id "${batchId}" dispatched round ${round} after fresh_pair already converged with 0 P0/P1/P2 in round ${earliestConvergedFreshPairRound}.`,
+          })
+        }
+      }
+    }
+
+    // Rule 5: Layered early-handoff check for revisable mode when stopped at round < max_rounds
+    // with FIX_BEFORE_FREEZE (no higher round in batch). Never lets an intermediate historical-version
+    // round (is_final_handoff !== true) deadlock a newer draft version.
+    if (expectedAuditMode === 'revisable' && maxObservedRound < expectedMaxRounds) {
+      for (const item of sorted) {
+        if (item.record.round !== maxObservedRound) continue
+        if (item.record.verdict !== 'FIX_BEFORE_FREEZE') continue
+
+        const isExplicitFinalHandoff = item.record.is_final_handoff === true
+        const isCurrentVersionImplicitHandoff = options?.currentVersionSha256 !== undefined
+          && item.record.prompt_sha256 === options.currentVersionSha256
+          && item.record.is_final_handoff !== false
+
+        if (!isExplicitFinalHandoff && !isCurrentVersionImplicitHandoff) {
+          continue
+        }
+
+        const reason = item.record.stop_reason
+        const hasValidEarlyEscalation = reason === 'human_architecture_decision'
+          || reason === 'basis_stale'
+          || reason === 'oscillation'
+        if (!hasValidEarlyEscalation) {
+          violations.push({
+            sourceLabel: item.sourceLabel,
+            code: 'audit_premature_fix_before_freeze',
+            message: `audit_batch_id "${batchId}" stopped with FIX_BEFORE_FREEZE at round ${maxObservedRound} < max_rounds=${expectedMaxRounds} without a valid escalation stop_reason (human_architecture_decision | basis_stale | oscillation).`,
+          })
+        }
+      }
+    }
+  }
+
+  return violations
 }

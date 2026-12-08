@@ -1,5 +1,5 @@
 /**
- * Command execution handler wiring all 9 `/ve` entry points, `cwd` resolution,
+ * Command execution handler wiring all 11 `/ve` entry points, `cwd` resolution,
  * attachment gating, Broker/Draft/Seed operations, and `agent.followup` submission.
  *
  * @module @deepseek-ai/dsh-command-ve/handler
@@ -10,7 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import { checkRepoArtifacts } from './artifacts.ts'
+import { checkRepoArtifacts, partitionArtifactIssuesForRole } from './artifacts.ts'
 import {
   decideProposal,
   getGlobalVeDir,
@@ -27,11 +27,27 @@ import {
   freezeDraft,
   generateAuditPrompt,
   getDraftDir,
+  loadFrozenDraftForRun,
   resumeDraft,
 } from './drafts.ts'
+import { formatNextExecutableCommands } from './next-commands.ts'
 import { sha256Hex } from './path-safety.ts'
-import { ensureSeeds } from './seeds.ts'
-import type { ArtifactValidationIssue, DraftGateCheckResult, StatusSnapshot } from './types.ts'
+import {
+  ensureSeeds,
+  formatRoleLessonsSection,
+  inspectRepoLessonsHealth,
+  readRoleLessons,
+  tryEnsureRepoRoleLessons,
+  type Layer2RoleLessonsHealth,
+  type RepoLessonsHealthReport,
+} from './seeds.ts'
+import { assignVeSessionRole, getVeSessionRoleState } from './session-role.ts'
+import type {
+  ArtifactValidationIssue,
+  DraftGateCheckResult,
+  RoleLessonsReadResult,
+  StatusSnapshot,
+} from './types.ts'
 
 const MAX_INLINE_ARTIFACT_ISSUES = 5
 
@@ -110,11 +126,48 @@ function hashAttachments(invocation: CommandInvocation): string[] {
   return invocation.attachments.map(block => sha256Hex(JSON.stringify(block)))
 }
 
+function formatLayer2BudgetWarning(layer2: Layer2RoleLessonsHealth | undefined): string | null {
+  if (layer2 === undefined) return null
+  if (layer2.status === 'oversized' || layer2.truncated) {
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (exceeds the ${layer2.budgetBytes}-byte inline cap and was truncated). Read the full file now if needed, and before closure compact and archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` (with pre-write backup to \`.memory/ve/history/\`) so it stays <= ${layer2.warnBytes} bytes.`
+  }
+  if (layer2.nearBudget) {
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (nearing the ${layer2.budgetBytes}-byte inline cap, threshold ${layer2.warnBytes} bytes). Before closure, compact and archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` (with pre-write backup to \`.memory/ve/history/\`).`
+  }
+  return null
+}
+
+function formatForemanLessonsHealthLines(health: RepoLessonsHealthReport | undefined): string[] {
+  if (health === undefined) return []
+  const lines: string[] = []
+  const { layer1, layer2 } = health
+  if (layer1.status === 'ok') {
+    if (layer1.needsCuration) {
+      lines.push(
+        `- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes, ${layer1.entryCount} entry/entries — CURATION RECOMMENDED: review and absorb cross-role feedback, archive obsolete items to \`.memory/ve/ARCHIVE.md\` (back up to \`.memory/ve/history/\` first), and clean duplicate keys in \`.memory/ve/03-lessons.stats.json\`.`,
+      )
+    } else {
+      lines.push(`- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes, ${layer1.entryCount} entry/entries (healthy).`)
+    }
+  } else if (layer1.status === 'oversized') {
+    lines.push(
+      `- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes (exceeds 1 MiB safe inspection cap — CURATION REQUIRED): inspect selectively and archive obsolete items to \`.memory/ve/ARCHIVE.md\` (back up to \`.memory/ve/history/\` first).`,
+    )
+  } else if (layer1.status === 'unsafe') {
+    lines.push(`- Layer 1 lessons health (${layer1.path}): UNSAFE (${layer1.reason}). Run \`ve_check_artifacts\` to inspect path-safety issues.`)
+  }
+  const layer2Warning = formatLayer2BudgetWarning(layer2)
+  if (layer2Warning !== null) {
+    lines.push(`- ${layer2Warning}`)
+  }
+  return lines
+}
+
 /**
  * Build a self-contained Foreman wake-up prompt injected via `agent.followup`
  * for `/ve task` and `/ve resume` so fresh sessions immediately
- * receive Foreman redlines, global/repo weight paths, draft paths, and pending
- * proposal reminders.
+ * receive Foreman redlines, global/repo weight paths, draft paths, lessons health,
+ * and pending proposal reminders.
  *
  * @param params - Structured context for the Foreman wake-up message.
  * @returns Multiline prompt string submitted as the user follow-up message.
@@ -128,12 +181,15 @@ export function buildForemanFollowupPrompt(params: {
   readonly versionFile?: string
   readonly pendingProposalCount: number
   readonly repoArtifactIssues?: readonly ArtifactValidationIssue[]
+  readonly roleLessons?: RoleLessonsReadResult
+  readonly lessonsHealth?: RepoLessonsHealthReport
 }): string {
   const proposalLine = params.pendingProposalCount > 0
     ? `Pending unreviewed global backprop proposals: ${params.pendingProposalCount} (remind the user to run \`/ve review\` before finalizing).`
     : 'Pending unreviewed global backprop proposals: 0.'
 
   const hasDraft = params.draftId !== undefined && params.draftDir !== undefined && params.versionFile !== undefined
+  const lessonsHealthLines = formatForemanLessonsHealthLines(params.lessonsHealth)
 
   const draftLines = hasDraft
     ? [
@@ -148,29 +204,59 @@ export function buildForemanFollowupPrompt(params: {
         '(since `git commit` is forbidden, never rely on commit hooks as a fallback).',
       ].join(' '),
       `- ${proposalLine}`,
-      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, provide exact copy-pasteable commands: \`/ve check ${params.draftId}\`, \`/ve audit ${params.draftId}\`, \`/ve audit ${params.draftId} --loop --max-rounds 5\`, \`/ve resume ${params.draftId} [instruction]\`, or \`/ve freeze ${params.draftId}\`.`,
+      ...lessonsHealthLines,
+      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, present exact copy-pasteable commands in fenced code blocks with explicit session ownership (no optional bracket placeholders). After \`/ve freeze ${params.draftId}\`, remind the user to start a separate new session and run \`/ve run impl ${params.draftId}\` to launch Implementation Team Lead (NEVER run \`/ve run\` inside the current Foreman session).`,
+      '',
+      formatNextExecutableCommands('foreman_draft_ready', {
+        draftId: params.draftId,
+        includeReview: params.pendingProposalCount > 0,
+      }),
     ]
     : [
       '  - Active draft: none yet (standby intake mode; do NOT create an empty draft prematurely).',
       `- ${proposalLine}`,
-      '- Ask the user what bug/feature they want to plan (clarifying goals, non-goals, constraints, and acceptance criteria only), and once the requirement is clear provide an exact copy-pasteable `/ve task <refined_requirement>` command to initialize the draft.',
+      ...lessonsHealthLines,
+      '- Ask the user what bug/feature they want to plan (clarifying goals, non-goals, constraints, and acceptance criteria only), and once the requirement is clear provide an exact copy-pasteable `/ve task <refined_requirement>` command in a fenced code block to initialize the draft.',
+      '',
+      formatNextExecutableCommands('foreman_idle', {
+        includeReview: params.pendingProposalCount > 0,
+      }),
     ]
 
   const artifactIssues = params.repoArtifactIssues ?? []
-  const artifactLines = artifactIssues.length > 0
-    ? [
-      '',
-      '[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]',
-      `- Detected ${artifactIssues.length} unresolved repo-local VE artifact validation issue(s) under ${join(params.repoRoot, '.memory')}.`,
-      '- You are authorized and required to call read-only `ve_check_artifacts` and repair these repo-local VE artifacts in place under `.memory/` (e.g. `.memory/DEGRADED_REVIEW/*/manifest.json`, `.memory/ve/pending_global_backprop.jsonl`, `.memory/ve/03-lessons.stats.json`, `.memory/foreman/drafts/**`) until `ve_check_artifacts` returns `ok: true`, while strictly obeying all 7 Hard Redlines (NEVER touch production source/tests, `.memory/prompt/`, other repositories, `$VEH_HOME/ve/`, or `CONSTITUTION.md`).',
-      ...artifactIssues.slice(0, MAX_INLINE_ARTIFACT_ISSUES).map((issue) => {
-        const loc = issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file
-        return `  - [${issue.code}] ${loc}: ${issue.message}`
-      }),
-      ...(artifactIssues.length > MAX_INLINE_ARTIFACT_ISSUES
-        ? [`  - ... and ${artifactIssues.length - MAX_INLINE_ARTIFACT_ISSUES} more issue(s); call \`ve_check_artifacts\` to inspect the full list.`]
-        : []),
-    ]
+  const { actionable, deferredToOtherOwners } = partitionArtifactIssuesForRole(artifactIssues, 'foreman')
+  const artifactLines: string[] = []
+  if (actionable.length > 0 || deferredToOtherOwners.length > 0) {
+    artifactLines.push('', '[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
+    if (actionable.length > 0) {
+      artifactLines.push(
+        `- Detected ${actionable.length} Foreman-actionable repo-local VE artifact validation issue(s) under ${join(params.repoRoot, '.memory')}.`,
+        '- You are authorized and required to call read-only `ve_check_artifacts` and repair these Foreman-actionable repo-local VE artifacts in place under `.memory/` (`.memory/DEGRADED_REVIEW/*/manifest.json`, `.memory/ve/pending_global_backprop.jsonl`, `.memory/ve/03-lessons.stats.json`, `.memory/foreman/drafts/**`, top-level `.memory/ve/roles/` structure, and Foreman-owned `.memory/ve/roles/foreman/`) until Foreman-actionable issues are cleared to 0, while strictly obeying all 7 Hard Redlines (NEVER touch production source/tests, `.memory/prompt/`, other repositories, `$VEH_HOME/ve/`, or `CONSTITUTION.md`).',
+        ...actionable.slice(0, MAX_INLINE_ARTIFACT_ISSUES).map((issue) => {
+          const loc = issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file
+          return `  - [${issue.code}] ${loc}: ${issue.message}`
+        }),
+        ...(actionable.length > MAX_INLINE_ARTIFACT_ISSUES
+          ? [`  - ... and ${actionable.length - MAX_INLINE_ARTIFACT_ISSUES} more issue(s); call \`ve_check_artifacts\` to inspect the full list.`]
+          : []),
+      )
+    }
+    if (deferredToOtherOwners.length > 0) {
+      artifactLines.push(
+        `- Deferred to other owners (${deferredToOtherOwners.length} issue(s), non-blocking for Foreman): for \`role_lessons\` issues owned by other roles under \`.memory/ve/roles/impl-lead/\` or \`.memory/ve/roles/audit-lead/\`, hand off by \`issue.owner\` and NEVER overreach to edit, delete, or archive other roles' files; these deferred items do NOT block Foreman completion.`,
+        ...deferredToOtherOwners.slice(0, MAX_INLINE_ARTIFACT_ISSUES).map((issue) => {
+          const loc = issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file
+          return `  - [owner=${issue.owner}/${issue.code}] ${loc}: ${issue.message}`
+        }),
+        ...(deferredToOtherOwners.length > MAX_INLINE_ARTIFACT_ISSUES
+          ? [`  - ... and ${deferredToOtherOwners.length - MAX_INLINE_ARTIFACT_ISSUES} more deferred issue(s).`]
+          : []),
+      )
+    }
+  }
+
+  const roleLessonsLines = params.roleLessons !== undefined
+    ? ['', formatRoleLessonsSection(params.roleLessons)]
     : []
 
   return [
@@ -180,7 +266,7 @@ export function buildForemanFollowupPrompt(params: {
     `- You are acting as the VE Foreman for repo: ${params.repoRoot}.`,
     '- Allowed read-only scope: you MAY read relevant repository code (read-only) during task scoping, boundary discussion, and prompt drafting/finalization to accurately define write whitelists, impact boundaries, and acceptance contracts, along with:',
     `  - Global VE weights & templates: ${params.globalVeDir} (CONSTITUTION.md, 00-kickoff.md, 01-prompt-spec.md, 02-team-workflow.md, 03-lessons.md, 04-compare-backprop.md, templates/)`,
-    `  - Repo VE weights (if present): ${join(params.repoRoot, '.memory', 've')}`,
+    `  - Repo VE weights (if present): Layer 1 backprop lessons at ${join(params.repoRoot, '.memory', 've')} (\`03-lessons.md\`, \`ARCHIVE.md\`, \`03-lessons.stats.json\`, \`pending_global_backprop.jsonl\`) and Layer 2 role-autonomous lessons at ${join(params.repoRoot, '.memory', 've', 'roles')} (\`foreman/\`, \`impl-lead/\`, \`audit-lead/\`)`,
     `  - Repo instructions (if present): ${join(params.repoRoot, 'AGENTS.md')}`,
     '- Root-cause & user-question boundary (STRICT): read-only code inspection is ONLY for defining scope, write whitelists, and acceptance contracts; NEVER overstep to diagnose root causes or prescribe fix plans on behalf of the Team Lead, and pass 100% of the user\'s questions, doubts, and original requirements verbatim to the downstream Team Lead for independent root-cause investigation.',
     '- User-questioning discipline (STRICT): NEVER ask the user pointless/filler questions (不得向用户问废话) and NEVER ask the user obvious choices whose answer is self-evident from the repository or task context (不得提问任何显而易见的选择给用户); adopt sensible defaults directly and only escalate genuine architectural trade-offs or truly missing business requirements.',
@@ -197,17 +283,18 @@ export function buildForemanFollowupPrompt(params: {
     '  - Tier 2 (第二层 — No Unauthorized Repo File Modifications / 无用户明确授权严禁自行修改仓库文件): without explicit user authorization in the current turn (未经用户明确授权), NEVER modify any repository file (production source, tests, configs, docs, scripts, or any non-VE-governance file). This constraint persists across multi-turn conversations even when the user does not repeat `给我 task 命令` or repeat the reminder in subsequent turns (即使后续多轮对话中用户未重复说 `给我 task 命令` 或未再次提醒，本约束仍持续生效，严禁遗忘红线而越权改文件).',
     '  - Tier 3 (第三层 — VE-Authorized Repo-Local Governance Scope / VE 协议授权的本仓治理范围):',
     '    - Active draft directory `.memory/foreman/drafts/<draft_id>/` (immutable `versions/v(NNN+1).md`, `state.json`, `decisions.jsonl`) and in-place repair of repo-local `.memory/` VE artifacts flagged by `ve_check_artifacts`;',
-    '    - Full Foreman autonomy over repo-local `.memory/ve/03-lessons.md`, `.memory/ve/ARCHIVE.md`, and `.memory/ve/03-lessons.stats.json` (back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md` before editing): autonomously absorb, revise, merge, prune/delete, or archive obsolete repo-local lessons without blocking for user confirmation (repo-local lessons have no `<= 15` / `<= 400B` cap);',
+    '    - Two-layer repo-local lessons governance (strictly separated): (a) Layer 1 backprop lessons — full Foreman autonomy over repo-local `.memory/ve/03-lessons.md`, `.memory/ve/ARCHIVE.md`, and `.memory/ve/03-lessons.stats.json` (back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md` before editing): autonomously absorb, revise, merge, prune/delete, or archive obsolete repo-local lessons without blocking for user confirmation (repo-local lessons have no `<= 15` / `<= 400B` cap); (b) Layer 2 role-autonomous lessons — full Foreman autonomy over `.memory/ve/roles/foreman/lessons.md` and `.memory/ve/roles/foreman/ARCHIVE.md` (back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_foreman_<file>` before editing: absorb, revise, merge, prune/delete, and archive without waiting for other roles), while Implementation Team Lead owns `.memory/ve/roles/impl-lead/` and Audit Team Lead owns `.memory/ve/roles/audit-lead/` independently. Cross-role feedback MUST flow through Layer 1 `.memory/ve/03-lessons.md` or reports; NEVER overreach to edit, delete, or archive existing lessons under `.memory/ve/roles/impl-lead/` or `.memory/ve/roles/audit-lead/`;',
     '    - Props submission & user disclosure (`.memory/ve/pending_global_backprop.jsonl`): ONLY escalate genuinely hard-to-decide, high-value cross-repo proposals to `.memory/ve/pending_global_backprop.jsonl` (when no implementation `run_id` exists, use `draft:<draft_id>` or `foreman:<YYYY-MM-DD_HHMM>`; append only single-line `status: "unreviewed"` records and NEVER rewrite historical lines containing `decision_id`; run `ve_check_artifacts` after writing; and clearly disclose each prop\'s `prop_id`, `target_file`, core change summary, high-value rationale, and explicit `merged_global` vs `local_only` recommendation with rationale to the user);',
     '    - Syncing long `/ve task` commands to `/tmp/` temporary files.',
     '- Long `/ve task` command delivery: whenever providing a long `/ve task <refined_requirement>` command to the user, in addition to providing the full command text in your reply, also write the full command to a local temporary file under `/tmp/` (e.g. `.md`) wrapped inside a Markdown fenced code block (dynamically increasing the outer backtick count if the command itself contains backticks) for one-click copy, and include a clickable file path link in your reply.',
     ...draftLines,
+    ...roleLessonsLines,
     ...artifactLines,
   ].join('\n')
 }
 
 /**
- * Execute one `/ve` slash command invocation across all 9 entry points.
+ * Execute one `/ve` slash command invocation across all 11 entry points.
  *
  * @param ctx - Active Cordis context.
  * @param invocation - Command invocation payload from `@deepseek-ai/dsh-commands`.
@@ -224,11 +311,44 @@ export async function executeVeCommand(
     return { kind: 'error', text: parsed.error }
   }
 
+  const { command } = parsed
+
+  // Three-way symmetrical zero-write role conflict guard (placed before ensureSeeds and all disk writes).
+  const currentRoleState = getVeSessionRoleState(ctx, invocation.agent.session)
+  if (
+    command.kind === 'run'
+    && command.mode === 'impl'
+    && (currentRoleState.role === 'foreman' || currentRoleState.role === 'audit-lead')
+  ) {
+    return {
+      kind: 'error',
+      text: `Cannot execute /ve run impl in a session already bound to the ${currentRoleState.role} role. Start a separate session to run Implementation Team Lead.`,
+    }
+  }
+  if (
+    command.kind === 'run'
+    && command.mode === 'audit'
+    && (currentRoleState.role === 'foreman' || currentRoleState.role === 'impl-lead')
+  ) {
+    return {
+      kind: 'error',
+      text: `Cannot execute /ve run audit in a session already bound to the ${currentRoleState.role} role. Start a separate session to run Audit Team Lead.`,
+    }
+  }
+  if (
+    (command.kind === 'task' || command.kind === 'resume')
+    && (currentRoleState.role === 'impl-lead' || currentRoleState.role === 'audit-lead')
+  ) {
+    return {
+      kind: 'error',
+      text: `Cannot execute /ve ${command.kind} in a session already bound to the ${currentRoleState.role} role. Start a separate session for Foreman drafting.`,
+    }
+  }
+
   const globalVeDir = getGlobalVeDir(env)
   await ensureSeeds(globalVeDir)
 
   const cwd = resolveInvocationCwd(ctx, invocation)
-  const { command } = parsed
 
   switch (command.kind) {
     case 'bare': {
@@ -246,9 +366,15 @@ export async function executeVeCommand(
       const repoRoot = await resolveRepoRoot(cwd, env)
       await reconcileDecisionJournal(env)
       await registerWorkspace(repoRoot, env)
+      await tryEnsureRepoRoleLessons(repoRoot)
+      const roleLessons = await readRoleLessons(repoRoot, 'foreman')
+      const lessonsHealth = await inspectRepoLessonsHealth(repoRoot, 'foreman')
       if (command.requirement === undefined) {
         const status = await getVeStatus(repoRoot, env)
         const artifactCheck = await checkRepoArtifacts(repoRoot)
+        if (currentRoleState.role === null) {
+          assignVeSessionRole(invocation.agent.session, 'foreman')
+        }
         invocation.agent.followup(createUserMessage({
           content: [
             ...invocation.attachments,
@@ -260,6 +386,8 @@ export async function executeVeCommand(
                 globalVeDir,
                 pendingProposalCount: status.pendingProposalCount,
                 repoArtifactIssues: artifactCheck.issues,
+                roleLessons,
+                lessonsHealth,
               }),
             },
           ],
@@ -276,6 +404,9 @@ export async function executeVeCommand(
       })
       const status = await getVeStatus(repoRoot, env)
       const artifactCheck = await checkRepoArtifacts(repoRoot)
+      if (currentRoleState.role !== 'foreman' || currentRoleState.draftId !== draft.draft_id) {
+        assignVeSessionRole(invocation.agent.session, 'foreman', draft.draft_id)
+      }
       invocation.agent.followup(createUserMessage({
         content: [
           ...invocation.attachments,
@@ -290,6 +421,8 @@ export async function executeVeCommand(
               versionFile: draft.current_version_file,
               pendingProposalCount: status.pendingProposalCount,
               repoArtifactIssues: artifactCheck.issues,
+              roleLessons,
+              lessonsHealth,
             }),
           },
         ],
@@ -310,6 +443,9 @@ export async function executeVeCommand(
       if (!resumed.ok) {
         return { kind: 'error', text: resumed.error }
       }
+      await tryEnsureRepoRoleLessons(repoRoot)
+      const roleLessons = await readRoleLessons(repoRoot, 'foreman')
+      const lessonsHealth = await inspectRepoLessonsHealth(repoRoot, 'foreman')
       const editText = resumed.capturedManualEdit ? ' (manual edit captured into new version)' : ''
       const summary = resumed.supersededFrom !== undefined
         ? `Superseded ${resumed.supersededFrom} -> new draft ${resumed.state.draft_id} (archived ${resumed.archivedExportPath}).`
@@ -325,6 +461,9 @@ export async function executeVeCommand(
             : `${summary} No revision instruction was provided yet; proactively ask the user concisely what they want to revise or supplement, and wait for their reply before modifying the draft.`
       const status = await getVeStatus(repoRoot, env)
       const artifactCheck = await checkRepoArtifacts(repoRoot)
+      if (currentRoleState.role !== 'foreman' || currentRoleState.draftId !== resumed.state.draft_id) {
+        assignVeSessionRole(invocation.agent.session, 'foreman', resumed.state.draft_id)
+      }
       invocation.agent.followup(createUserMessage({
         content: [
           ...invocation.attachments,
@@ -339,6 +478,8 @@ export async function executeVeCommand(
               versionFile: resumed.state.current_version_file,
               pendingProposalCount: status.pendingProposalCount,
               repoArtifactIssues: artifactCheck.issues,
+              roleLessons,
+              lessonsHealth,
             }),
           },
         ],
@@ -346,16 +487,76 @@ export async function executeVeCommand(
       }))
       return { kind: 'success', text: summary }
     }
-    case 'audit': {
+    case 'run': {
       const repoRoot = await resolveRepoRoot(cwd, env)
+      if (command.mode === 'impl') {
+        const loaded = await loadFrozenDraftForRun(repoRoot, command.draftId)
+        if (!loaded.ok) {
+          return { kind: 'error', text: loaded.error }
+        }
+        await tryEnsureRepoRoleLessons(repoRoot)
+        const implLessons = await readRoleLessons(repoRoot, 'impl-lead')
+        const implHealth = await inspectRepoLessonsHealth(repoRoot, 'impl-lead')
+        const implBudgetWarning = formatLayer2BudgetWarning(implHealth.layer2)
+        if (currentRoleState.role !== 'impl-lead' || currentRoleState.draftId !== loaded.state.draft_id) {
+          assignVeSessionRole(invocation.agent.session, 'impl-lead', loaded.state.draft_id)
+        }
+        const promptWithLessons = [
+          loaded.rawExport.trimEnd(),
+          '',
+          formatRoleLessonsSection(implLessons),
+          ...(implBudgetWarning !== null ? ['', implBudgetWarning] : []),
+        ].join('\n')
+        invocation.agent.followup(createUserMessage({
+          content: [{ type: 'text', text: promptWithLessons }],
+          source: { kind: 'user' },
+        }))
+        return {
+          kind: 'success',
+          text: `Started impl-lead execution for frozen draft ${loaded.state.draft_id} (${loaded.exportRelPath}).`,
+        }
+      }
+
       const audit = await generateAuditPrompt(repoRoot, command.draftId, {
-        loop: command.loop,
+        readOnly: command.readOnly,
         maxRounds: command.maxRounds,
       })
       if (!audit.ok) {
         return { kind: 'error', text: audit.error }
       }
-      const modeLabel = audit.mode === 'loop' ? `loop (max_rounds=${audit.maxRounds})` : 'single-round'
+      const auditHealth = await inspectRepoLessonsHealth(repoRoot, 'audit-lead')
+      const auditBudgetWarning = formatLayer2BudgetWarning(auditHealth.layer2)
+      const auditFollowupText = auditBudgetWarning !== null
+        ? `${audit.content.trimEnd()}\n\n${auditBudgetWarning}`
+        : audit.content
+      if (currentRoleState.role !== 'audit-lead' || currentRoleState.draftId !== command.draftId) {
+        assignVeSessionRole(invocation.agent.session, 'audit-lead', command.draftId)
+      }
+      invocation.agent.followup(createUserMessage({
+        content: [{ type: 'text', text: auditFollowupText }],
+        source: { kind: 'user' },
+      }))
+      const modeLabel = audit.readOnly
+        ? `read-only, max_rounds=${audit.maxRounds}`
+        : `revisable, max_rounds=${audit.maxRounds}`
+      const editText = audit.capturedManualEdit ? ' (manual edit captured into new version)' : ''
+      return {
+        kind: 'success',
+        text: `Started audit-lead (${modeLabel}) execution for draft ${command.draftId} (${audit.promptPath})${editText}.`,
+      }
+    }
+    case 'audit': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const audit = await generateAuditPrompt(repoRoot, command.draftId, {
+        readOnly: command.readOnly,
+        maxRounds: command.maxRounds,
+      })
+      if (!audit.ok) {
+        return { kind: 'error', text: audit.error }
+      }
+      const modeLabel = audit.readOnly
+        ? `read-only (max_rounds=${audit.maxRounds})`
+        : `revisable (max_rounds=${audit.maxRounds})`
       const editText = audit.capturedManualEdit ? ' (manual edit captured into new version)' : ''
       return {
         kind: 'success',
@@ -381,7 +582,11 @@ export async function executeVeCommand(
       }
       return {
         kind: 'success',
-        text: `Frozen draft ${frozen.state.draft_id} -> ${frozen.exportPath}.`,
+        text: [
+          `Frozen draft ${frozen.state.draft_id} -> ${frozen.exportPath}.`,
+          '',
+          formatNextExecutableCommands('foreman_frozen', { draftId: frozen.state.draft_id }),
+        ].join('\n'),
       }
     }
     case 'review': {

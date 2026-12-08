@@ -597,4 +597,283 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     }, 'p')
     expect(emptyRunId.ok).toBe(false)
   })
+
+  it('BUG_REPRO (a): validateRunManifest accepts valid dual_reviews/stage_gates, enforces additionalProperties:false, and preserves historical v2 manifests', async () => {
+    const { isWorkflowStageId, WORKFLOW_STAGE_IDS } = await import('../src/schemas.ts')
+    expect(WORKFLOW_STAGE_IDS).toEqual([
+      'stage_0',
+      'stage_1_milestone_a',
+      'stage_2_milestone_b',
+      'stage_3_pre_pass',
+      'stage_4_compare',
+      'stage_5_rework',
+      'stage_6_finalize',
+    ])
+    expect(isWorkflowStageId('stage_3_pre_pass')).toBe(true)
+    expect(isWorkflowStageId('stage_99')).toBe(false)
+
+    const baseManifest = {
+      schema_version: 2,
+      run_id: '2026-12-08_2104_demo',
+      repo_root: '/tmp/demo',
+      draft_id: '2026-12-08_2104_draft',
+      task_prompt: '.memory/prompt/2026-12-08_2104_draft.md',
+      task_prompt_sha256: SHA,
+      lifecycle_state: 'active',
+      status: {
+        implementation_status: 'IN_PROGRESS',
+        runtime_verification: 'NOT_REQUESTED',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      final_outcome: 'PASS',
+      selected_candidate: 'PENDING',
+      selected_attempt_id: null,
+      base_head: 'deadbeef',
+      stage0_tmp_dir: '/tmp/stage0',
+      base_tree_hash_algorithm: 'sha256-sorted-relpath-type-mode-hash',
+      base_a_tree_manifest_sha256: SHA,
+      base_b_tree_manifest_sha256: null,
+      frozen_contracts: {},
+      runtime_meta: { agents: [] },
+      attempts: [],
+      comparisons: [],
+      verifications: [],
+      applied_lessons: [],
+      new_proposal_ids: [],
+    }
+
+    // Historical v2 manifest without dual_reviews / stage_gates passes 100%
+    expect(validateRunManifest(baseManifest, 'legacy-m').ok).toBe(true)
+
+    const validWithStages = {
+      ...baseManifest,
+      dual_reviews: [
+        {
+          review_round_id: 'dr-m1-r1',
+          phase: 'milestone_a',
+          round: 1,
+          reviewer_a: 'rev-a',
+          reviewer_b: 'rev-b',
+          focus_a: 'arch',
+          focus_b: 'security',
+          mode: 'swapped_focus',
+          swapped_focus_completed: true,
+          small_scope_exemption: null,
+          is_fresh_pair: false,
+          p0_count: 0,
+          p1_count: 0,
+          p2_count: 0,
+          cross_exam_completed: false,
+          report_ref: '.memory/report/2026-12-08_2104_demo/01_milestone_a_design.md',
+        },
+      ],
+      stage_gates: [
+        {
+          stage: 'stage_1_milestone_a',
+          passed: true,
+          checked_at: '2026-12-08T21:04:00Z',
+          required_artifacts: ['.memory/report/2026-12-08_2104_demo/01_milestone_a_design.md'],
+          dual_review_ids: ['dr-m1-r1'],
+        },
+      ],
+    }
+    const okStages = validateRunManifest(validWithStages, 'stages-m')
+    expect(okStages.ok).toBe(true)
+
+    // additionalProperties: false rejected on dual_reviews, small_scope_exemption, and stage_gates
+    const badExtra = validateRunManifest({
+      ...baseManifest,
+      dual_reviews: [{
+        ...validWithStages.dual_reviews[0],
+        extra_dr_key: true,
+        small_scope_exemption: {
+          kind: 'doc',
+          touches_arch_or_state_machine: false,
+          touches_security_or_schema: false,
+          extra_ex_key: 1,
+        },
+      }],
+      stage_gates: [{
+        ...validWithStages.stage_gates[0],
+        extra_sg_key: 'bad',
+      }],
+    }, 'bad-extra-m')
+    expect(badExtra.ok).toBe(false)
+    if (!badExtra.ok) {
+      expect(badExtra.errors.some(e => e.includes('extra_dr_key'))).toBe(true)
+      expect(badExtra.errors.some(e => e.includes('extra_ex_key'))).toBe(true)
+      expect(badExtra.errors.some(e => e.includes('extra_sg_key'))).toBe(true)
+    }
+  })
+
+  it('BUG_REPRO (f) & PRESERVATION: ExternalReviewRecord preserves legacy round/extra keys and enforces --max-rounds N single & cross-round invariants', async () => {
+    const { validateExternalReviewBatches } = await import('../src/schemas.ts')
+
+    // PRESERVATION: legacy historical record with standalone "round" and extra legacy keys passes 100%
+    const legacyWithRound = validateExternalReviewRecord({
+      review_id: 'rev-20261128-legacy',
+      draft_id: 'd-legacy',
+      target_state: 'DRAFT',
+      prompt_sha256: SHA,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      findings: [],
+      round: 1,
+      legacy_reviewer_notes: 'old schema field must not fail',
+    }, 'legacy.json')
+    expect(legacyWithRound.ok).toBe(true)
+
+    // New-protocol single-record checks
+    const baseNew = {
+      review_id: 'rev-new-r1',
+      draft_id: 'd-1',
+      target_state: 'DRAFT' as const,
+      prompt_sha256: SHA,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY' as const,
+      findings: [],
+      audit_batch_id: 'batch-1',
+      audit_mode: 'revisable' as const,
+      round: 1,
+      max_rounds: 2,
+      review_kind: 'initial_dual' as const,
+    }
+    expect(validateExternalReviewRecord(baseNew, 'ok-new.json').ok).toBe(true)
+
+    // Unknown key in new-protocol record is rejected (anti-typo bypass)
+    expect(validateExternalReviewRecord({ ...baseNew, max_round: 2 }, 'typo.json').ok).toBe(false)
+    // N=1 forbids fresh_pair; round=1 forbids fresh_pair; round > max_rounds rejected
+    expect(validateExternalReviewRecord({ ...baseNew, max_rounds: 1, review_kind: 'fresh_pair' }, 'n1-fp.json').ok).toBe(false)
+    expect(validateExternalReviewRecord({ ...baseNew, round: 1, review_kind: 'fresh_pair' }, 'r1-fp.json').ok).toBe(false)
+    expect(validateExternalReviewRecord({ ...baseNew, round: 3, max_rounds: 2 }, 'over.json').ok).toBe(false)
+    // stop_reason max_rounds_reached requires round === max_rounds
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      verdict: 'FIX_BEFORE_FREEZE',
+      stop_reason: 'max_rounds_reached',
+      is_final_handoff: true,
+    }, 'early-max.json').ok).toBe(false)
+    // Revisable final handoff FIX_BEFORE_FREEZE requires valid escalation stop_reason
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      verdict: 'FIX_BEFORE_FREEZE',
+      is_final_handoff: true,
+    }, 'no-reason.json').ok).toBe(false)
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      verdict: 'FIX_BEFORE_FREEZE',
+      stop_reason: 'human_architecture_decision',
+      is_final_handoff: true,
+    }, 'valid-esc.json').ok).toBe(true)
+
+    // Cross-round batch rules (1)-(5)
+    const shaV2 = 'b'.repeat(64)
+    const r1Defect = {
+      sourceLabel: 'r1.json',
+      record: {
+        ...baseNew,
+        verdict: 'FIX_BEFORE_FREEZE' as const,
+        max_rounds: 3,
+        is_final_handoff: false,
+        findings: [{
+          finding_id: 'F-1',
+          severity: 'P1' as const,
+          location: 'v001.md:1',
+          summary: 'bug',
+          evidence: 'ev',
+          suggestion: 'fix',
+          status: 'OPEN' as const,
+          fixed_in_version: null,
+          rationale: '',
+        }],
+      },
+    }
+
+    // Rule 1: inconsistent max_rounds / audit_mode
+    const r2Inconsistent = {
+      sourceLabel: 'r2.json',
+      record: { ...baseNew, review_id: 'rev-r2', round: 2, max_rounds: 4, audit_mode: 'read_only' as const, review_kind: 'read_only_dual' as const },
+    }
+    const v1 = validateExternalReviewBatches([r1Defect, r2Inconsistent])
+    expect(v1.filter(x => x.code === 'audit_batch_inconsistent').length).toBe(2)
+
+    // Rule 3: N>=2 defect in r1 then READY in r2 without fresh_pair -> blocked
+    const r2NoFresh = {
+      sourceLabel: 'r2-nofresh.json',
+      record: { ...baseNew, review_id: 'rev-r2', prompt_sha256: shaV2, round: 2, max_rounds: 3, review_kind: 'rework_recheck' as const, verdict: 'READY' as const },
+    }
+    const v3 = validateExternalReviewBatches([r1Defect, r2NoFresh])
+    expect(v3.some(x => x.code === 'audit_fresh_pair_required')).toBe(true)
+
+    // Rule 3 pass + Rule 4: N=3 round 2 fresh_pair converges, then round 3 dispatched -> blocked
+    const r2Fresh = {
+      sourceLabel: 'r2-fresh.json',
+      record: { ...baseNew, review_id: 'rev-r2', prompt_sha256: shaV2, round: 2, max_rounds: 3, review_kind: 'fresh_pair' as const, verdict: 'READY' as const },
+    }
+    expect(validateExternalReviewBatches([r1Defect, r2Fresh])).toEqual([])
+    const r3Extra = {
+      sourceLabel: 'r3-extra.json',
+      record: { ...baseNew, review_id: 'rev-r3', prompt_sha256: shaV2, round: 3, max_rounds: 3, review_kind: 'fresh_pair' as const, verdict: 'READY' as const },
+    }
+    const v4 = validateExternalReviewBatches([r1Defect, r2Fresh, r3Extra])
+    expect(v4.some(x => x.code === 'audit_post_convergence_round_forbidden')).toBe(true)
+
+    // Rule 5: intermediate r1 (is_final_handoff: false) on old version does NOT block newer shaV2,
+    // while omitting is_final_handoff on currentVersionSha256 DOES block.
+    expect(validateExternalReviewBatches([r1Defect], { currentVersionSha256: shaV2 })).toEqual([])
+    const r1OmittedFlag = {
+      sourceLabel: 'r1-omit.json',
+      record: { ...baseNew, prompt_sha256: shaV2, verdict: 'FIX_BEFORE_FREEZE' as const, max_rounds: 3 },
+    }
+    const v5 = validateExternalReviewBatches([r1OmittedFlag], { currentVersionSha256: shaV2 })
+    expect(v5.some(x => x.code === 'audit_premature_fix_before_freeze')).toBe(true)
+
+    // Stage 3 Fresh-Pair P1: audit_mode <-> review_kind / stop_reason mutual exclusion
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      audit_mode: 'read_only',
+      review_kind: 'initial_dual',
+    }, 'ro-bad-kind.json').ok).toBe(false)
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      audit_mode: 'read_only',
+      review_kind: 'read_only_dual',
+      stop_reason: 'oscillation',
+    }, 'ro-bad-stop.json').ok).toBe(false)
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      audit_mode: 'revisable',
+      review_kind: 'read_only_dual',
+    }, 'rev-bad-kind.json').ok).toBe(false)
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      audit_mode: 'revisable',
+      review_kind: 'initial_dual',
+      stop_reason: 'read_only_report',
+    }, 'rev-bad-stop.json').ok).toBe(false)
+    expect(validateExternalReviewRecord({
+      ...baseNew,
+      audit_mode: 'read_only',
+      review_kind: 'read_only_dual',
+      verdict: 'FIX_BEFORE_FREEZE',
+      stop_reason: 'read_only_report',
+      is_final_handoff: true,
+    }, 'ro-valid.json').ok).toBe(true)
+
+    // Stage 3 Fresh-Pair P1: duplicate round in same audit_batch_id & record count > max_rounds
+    const dupR1A = {
+      sourceLabel: 'dup-a.json',
+      record: { ...baseNew, review_id: 'rev-dup-a', audit_batch_id: 'batch-dup', round: 1, max_rounds: 1 },
+    }
+    const dupR1B = {
+      sourceLabel: 'dup-b.json',
+      record: { ...baseNew, review_id: 'rev-dup-b', audit_batch_id: 'batch-dup', round: 1, max_rounds: 1 },
+    }
+    const vDup = validateExternalReviewBatches([dupR1A, dupR1B])
+    expect(vDup.some(x => x.code === 'audit_duplicate_round')).toBe(true)
+    expect(vDup.some(x => x.code === 'audit_max_rounds_exceeded')).toBe(true)
+  })
 })

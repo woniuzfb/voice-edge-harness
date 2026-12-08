@@ -25,7 +25,7 @@ English | [中文](README.zh.md)
 <a id="use-this-package"></a>
 ## Use this package
 
-Compose `@deepseek-ai/dsh-command-ve` alongside `@deepseek-ai/dsh-commands`. The plugin exports `name = 'command-ve'`, declares `inject = ['commands']`, and defines an empty `Config` schema (`Schema.object({})`). It resolves optional `workingDirectory` and `tools` services when present.
+Compose `@deepseek-ai/dsh-command-ve` alongside `@deepseek-ai/dsh-commands`. The plugin exports `name = 'command-ve'`, declares `inject = ['commands']`, and defines an empty `Config` schema (`Schema.object({})`). It resolves optional `workingDirectory`, `tools`, `systemPrompt`, and `sessionProjections` services when present (falling back to a private `SessionProjectionRegistry` when `sessionProjections` is omitted).
 
 ```yaml
 - id: commands
@@ -36,35 +36,37 @@ Compose `@deepseek-ai/dsh-command-ve` alongside `@deepseek-ai/dsh-commands`. The
 
 ### Command reference
 
-All 9 entry points resolve the target repository root from the session working directory (`workingDirectory` service, then `session.header.cwd`, then `process.cwd()`), locate global VE weights under `getVehHome()` (`$VEH_HOME/ve` or `~/.veh/ve`), and synchronize unmodified global seeds via `ensureSeeds` before dispatching any valid command (invalid commands and attachment-rejected calls return immediately with zero disk writes).
+All 11 entry points resolve the target repository root from the session working directory (`workingDirectory` service, then `session.header.cwd`, then `process.cwd()`), locate global VE weights under `getVehHome()` (`$VEH_HOME/ve` or `~/.veh/ve`), and synchronize unmodified global seeds via `ensureSeeds` before dispatching any valid command (invalid commands, role-conflict rejections, and attachment-rejected calls return immediately with zero disk writes).
 
 | Input | Result |
 |---|---|
 | `/ve` | Synchronizes unmodified global seeds on entry, then returns the status snapshot followed by usage text (never writes `.memory/`, registers workspaces, acquires draft locks, or invokes a model) |
 | `/ve status` | Synchronizes unmodified global seeds on entry, then returns the status snapshot (VEH home, repo root, seed version, active drafts, pending journal entries, and proposal counts) without writing `.memory/`, registering workspaces, acquiring draft locks, or invoking a model |
-| `/ve task [requirement]` | Reconciles the decision journal, registers the workspace, optionally creates a new draft under `.memory/foreman/drafts/<draft_id>/`, inspects repository-local VE artifacts read-only, and submits a Foreman wake-up followup to the agent |
-| `/ve resume <draft_id> [instruction]` | Resumes a mutable draft, captures any manual edit into a new immutable version, and applies optional natural-language instructions, any local review file (format-agnostic), or attachments (or directly supersedes a `FROZEN` draft by archiving the prior export and deriving a new mutable draft without running `/ve audit` first; when `instruction` is omitted, wakes the Foreman to ask the user for details), inspects repository-local VE artifacts read-only, and always submits a Foreman wake-up followup |
-| `/ve audit <draft_id> [--loop [--max-rounds N]]` | Mutable drafts only (rejects `FROZEN` drafts and directs to `/ve resume <draft_id> [instruction]`): generates a single-round or multi-round external audit prompt (default `--max-rounds` is `5`) |
-| `/ve check <draft_id>` | Synchronizes unmodified global seeds on entry, then runs a lock-free check of all 7 freeze checks and the Draft Execution Guard without writing `.memory/`, registering workspaces, or invoking a model (the underlying `checkDraftGates` function and `ve_check_draft` tool remain strictly zero-write) |
-| `/ve freeze <draft_id>` | Validates all freeze checks and exports the frozen prompt into `.memory/prompt/` |
+| `/ve task [requirement]` | Rejects in-place switching from an `impl-lead` or `audit-lead` session, reconciles the decision journal, registers the workspace, idempotently initializes Layer 2 role lessons, optionally creates a new draft under `.memory/foreman/drafts/<draft_id>/`, inspects repository-local VE artifacts and lessons health read-only, records persistent `ve/role-assigned` (`foreman`), and submits a Foreman wake-up followup with Layer 2 `foreman/lessons.md`, lessons health warnings, and fenced copy-pasteable next commands to the agent |
+| `/ve resume <draft_id> [instruction]` | Rejects in-place switching from an `impl-lead` or `audit-lead` session, resumes a mutable draft (capturing any manual edit into a new immutable version and applying optional natural-language instructions, any local review file, or attachments; or directly superseding a `FROZEN` draft by archiving the prior export and deriving a new mutable draft without running `/ve audit` first; when `instruction` is omitted, wakes the Foreman to ask the user for details), idempotently initializes Layer 2 role lessons, inspects repository-local VE artifacts and lessons health read-only, records persistent `ve/role-assigned` (`foreman`), and always submits a Foreman wake-up followup with Layer 2 `foreman/lessons.md` and fenced copy-pasteable next commands |
+| `/ve audit <draft_id> [--max-rounds N] [--read-only]` | Mutable drafts only (rejects `FROZEN` drafts and directs to `/ve resume <draft_id> [instruction]`): idempotently initializes Layer 2 role lessons and exports a copyable external audit prompt with Layer 2 `audit-lead/lessons.md` under `reviews/audit_prompt_vNNN.md` without binding a session role or invoking a model (defaults to iterative mutable audit with `--max-rounds` exact dual-review cap default `5`; `--read-only` keeps draft versions, `state.json`, and `decisions.jsonl` strictly read-only and combines orthogonally with `--max-rounds N`) |
+| `/ve check <draft_id>` | Synchronizes unmodified global seeds on entry, then runs a lock-free check of all 7 freeze checks (with Gate 3 blocking only on current-version issues and cross-round `--max-rounds` batch compliance) and the Draft Execution Guard without writing `.memory/`, registering workspaces, or invoking a model (the underlying `checkDraftGates` function and `ve_check_draft` tool remain strictly zero-write) |
+| `/ve freeze <draft_id>` | Validates all 7 freeze checks (historical `OPEN` / `NEEDS_RECONFIRM` on older versions never block a newer draft version) and exports the copyable frozen prompt into `.memory/prompt/` with fenced copy-pasteable next commands without binding a session role or invoking a model |
+| `/ve run impl <draft_id>` | Rejects in-place switching from a `foreman` or `audit-lead` session, validates that `<draft_id>` is `FROZEN` with intact export and `FROZEN_PROOF` hashes, idempotently initializes Layer 2 role lessons, records persistent `ve/role-assigned` (`impl-lead`), and submits the full frozen prompt with Layer 2 `impl-lead/lessons.md` and 4 KiB budget warnings (when approaching or exceeding 4096 B) appended via `agent.followup` (with `impl-lead` redlines injected into the System Prompt) |
+| `/ve run audit <draft_id> [--max-rounds N] [--read-only]` | Mutable drafts only; rejects in-place switching from a `foreman` or `impl-lead` session, idempotently initializes Layer 2 role lessons, generates the external audit prompt (default iterative mutable audit with `--max-rounds` exact dual-review cap default `5`, orthogonal `--read-only`), records persistent `ve/role-assigned` (`audit-lead`), and submits the full audit prompt with Layer 2 4 KiB budget warnings (when applicable) via `agent.followup` (with `audit-lead` redlines injected into the System Prompt) |
 | `/ve review [--include-deferred]` | Scans registered repositories and aggregates pending (and optionally deferred) backpropagation proposals; suppresses non-user-caused validation warnings from user-facing output while keeping files lossless and preserving `reviewProposals().warnings` for Host Broker diagnostics |
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | Records a durable proposal decision; `deferred` requires `--next-review-at <ISO>` |
 
 **Prefix shorthand rules:**
-- Top-level subcommands and `/ve decide` decision values accept case-insensitive, unambiguous prefixes (for example, `/ve d` or `/ve de` resolves to `/ve decide`, `/ve rev` resolves uniquely to `/ve review`, `/ve res` resolves uniquely to `/ve resume`, and `m`, `me`, or `merge` resolves to `merged_global`).
-- Ambiguous prefixes matching multiple candidates (such as `r` or `re`, matching `resume` and `review`) are rejected immediately with the list of conflicting candidates.
-- All `--` long option flags (`--loop`, `--max-rounds`, `--include-deferred`, `--next-review-at`) and dynamic arguments (`draft_id`, `prop_id`, etc.) require exact matching.
+- Top-level subcommands, `/ve run` targets (`i` resolves to `impl`, `a` resolves to `audit`), and `/ve decide` decision values accept case-insensitive, unambiguous prefixes (for example, `/ve d` or `/ve de` resolves to `/ve decide`, `/ve rev` resolves uniquely to `/ve review`, `/ve res` resolves uniquely to `/ve resume`, `/ve ru i <draft_id>` resolves to `/ve run impl <draft_id>`, and `m`, `me`, or `merge` resolves to `merged_global`).
+- Ambiguous prefixes matching multiple candidates (such as `r` matching `resume`, `review`, and `run`, or `re` matching `resume` and `review`) are rejected immediately with the list of conflicting candidates.
+- All `--` long option flags (`--max-rounds`, `--read-only`, `--include-deferred`, `--next-review-at`) and dynamic arguments (`draft_id`, `prop_id`, etc.) require exact matching; legacy `--loop` is rejected as an unknown flag.
 - Attachment validation applies to the resolved canonical subcommand, so ambiguous or restricted shorthands carrying attachments are always rejected.
 
 ### Attachment validation
 
-`/ve` declares `input.attachments = true`, and `parseVeCommand` admits attachments only for `/ve task` and `/ve resume`. Bare `/ve`, `audit`, `check`, `freeze`, `review`, `decide`, and `status` reject attachments immediately before syncing seeds or mutating state.
+`/ve` declares `input.attachments = true`, and `parseVeCommand` admits attachments only for `/ve task` and `/ve resume`. Bare `/ve`, `audit`, `check`, `freeze`, `run`, `review`, `decide`, and `status` reject attachments immediately before syncing seeds or mutating state.
 
 ### Optional `ve_check_draft` and `ve_check_artifacts` tools
 
 When `ctx.inject(['tools'])` is satisfied, the plugin registers two read-only, lock-free, concurrency-safe tools:
 - **`ve_check_draft`** (`{ draft_id: string, cwd?: string }`): shares `checkDraftGates` with `/ve check` and `/ve freeze`, returning `{ ok, draft_id, status?, revision?, current_version_file?, current_version_sha256?, failures }` and rendering a concise pass or failure summary.
-- **`ve_check_artifacts`** (`{ run_id?: string, cwd?: string }`): runs `checkRepoArtifacts` strictly inside the current repository root (never acquiring locks, writing files, crossing repositories, or accessing `$VEH_HOME/ve/`). It validates `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` (detecting missing or misplaced manifests, Schema v2 errors, and finalized state-machine inconsistencies), `.memory/ve/pending_global_backprop.jsonl` (including relative-path safety and case-insensitive `CONSTITUTION.md` protection), `.memory/ve/03-lessons.stats.json`, and `.memory/foreman/drafts/**` (`state.json` and `reviews/*.json`), returning a structured pass/failure report with owner roles and in-place repair guidance.
+- **`ve_check_artifacts`** (`{ run_id?: string, stage?: WorkflowStageId, cwd?: string }`): runs `checkRepoArtifacts` strictly inside the current repository root (never acquiring locks, writing files, crossing repositories, or accessing `$VEH_HOME/ve/`). It validates `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` (detecting missing or misplaced manifests, Schema v2 errors, optional `dual_reviews[]` swapped-focus / verified Fail-Closed small-scope invariants, `stage_gates[]` progression, and finalized state-machine inconsistencies; passing `stage` requires `run_id` and enforces the requested stage gate from `stage_0` through `stage_6_finalize`), `.memory/ve/pending_global_backprop.jsonl` (including relative-path safety and case-insensitive `CONSTITUTION.md` protection), `.memory/ve/03-lessons.stats.json`, stray `.bak` files in `.memory/ve/` (`repo_lessons`, owner `foreman`), Layer 2 role-autonomous lesson directories under `.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md}` (read-only path-safety and file-whitelist checks while keeping legacy repositories without `roles/` valid; `.memory/ve/roles/` top-level structure and unknown role directories belong to the Foreman, while files and symlinks inside known role subdirectories belong to each respective `owner` role), and `.memory/foreman/drafts/**` (`state.json` and `reviews/*.json` including cross-round `--max-rounds` batch validation), returning a structured pass/failure report with owner roles and in-place repair guidance so each role clears its own `actionable` issues and hands off other-owner issues without overreaching or blocking completion.
 
 -----
 
@@ -78,17 +80,19 @@ When `ctx.inject(['tools'])` is satisfied, the plugin registers two read-only, l
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Cordis plugin entry registering `/ve` on `ctx.commands` and optional `ve_check_draft` / `ve_check_artifacts` on `ctx.tools` |
-| [`src/cli.ts`](src/cli.ts) | Deterministic subcommand parser, `draft_id` validation, and attachment check |
-| [`src/handler.ts`](src/handler.ts) | Command dispatcher, zero-leakage `/ve review` formatter, Foreman wake-up prompt builder with internal artifact inspection, and status/check formatters |
-| [`src/artifacts.ts`](src/artifacts.ts) | Read-only, lock-free repository VE artifact validator (`checkRepoArtifacts`) and report formatter |
-| [`src/drafts.ts`](src/drafts.ts) | Immutable draft lifecycle, audit prompt generation, and freeze checks |
+| [`src/index.ts`](src/index.ts) | Cordis plugin entry registering `/ve` on `ctx.commands`, optional `ve_check_draft` / `ve_check_artifacts` (with optional `stage` gate) on `ctx.tools`, optional `sessionProjections` (with private fallback registry), and optional `systemPrompt` three-role redline section |
+| [`src/session-role.ts`](src/session-role.ts) | Persistent `ve/role-assigned` session event declaration (`foreman` / `audit-lead` / `impl-lead`), role projection reducer, and expanded three-role System Prompt redline builder |
+| [`src/cli.ts`](src/cli.ts) | Deterministic subcommand parser (including `/ve run impl\|audit` and orthogonal `--max-rounds` / `--read-only`), `draft_id` validation, and attachment check |
+| [`src/handler.ts`](src/handler.ts) | Command dispatcher across all 11 `/ve` entry points, three-way zero-write role-conflict guards, zero-leakage `/ve review` formatter, Foreman and `/ve run impl\|audit` wake-up prompt builders with lessons health warnings, next-command blocks, and internal artifact inspection |
+| [`src/next-commands.ts`](src/next-commands.ts) | Single-source-of-truth formatter generating copy-pasteable fenced "Next Executable Commands" blocks with explicit session ownership across all three VE roles |
+| [`src/artifacts.ts`](src/artifacts.ts) | Read-only, lock-free repository VE artifact validator (`checkRepoArtifacts` with stage-level gates, `dual_reviews` verification, and `.memory/ve/*.bak` detection), role-scoped issue partitioner (`partitionArtifactIssuesForRole`), and report formatter |
+| [`src/drafts.ts`](src/drafts.ts) | Immutable draft lifecycle, mutable/read-only audit prompt generation with `--max-rounds` rules, current-version Gate 3 freeze checks, and fail-closed frozen draft loader for `/ve run impl` |
 | [`src/broker.ts`](src/broker.ts) | Repository registration, status snapshots, proposal aggregation, and decision journal reconciliation |
-| [`src/seeds.ts`](src/seeds.ts) | Global VE seed installation under `getVehHome()` |
+| [`src/seeds.ts`](src/seeds.ts) | Global VE seed installation under `getVehHome()`, repository-local Layer 2 role-autonomous lesson initialization (`ensureRepoRoleLessons`), safe read-only lesson loader (`readRoleLessons`), and bounded read-only health inspector (`inspectRepoLessonsHealth`) |
 | [`src/state-machine.ts`](src/state-machine.ts) | Run manifest state evaluation and deterministic terminal outcomes |
-| [`src/schemas.ts`](src/schemas.ts) | Schema validation for draft state, full run manifests, lesson stats, and proposal queues |
+| [`src/schemas.ts`](src/schemas.ts) | Schema validation for draft state, full run manifests (`stage_gates` / `dual_reviews`), cross-round external review batches, lesson stats, and proposal queues |
 | [`src/path-safety.ts`](src/path-safety.ts) | Path containment, symlink rejection, and SHA-256 helpers |
-| [`src/types.ts`](src/types.ts) | Shared TypeScript interfaces for commands, drafts, run manifests, and artifact checks |
+| [`src/types.ts`](src/types.ts) | Shared TypeScript interfaces for commands, drafts, run manifests, stage gates, and artifact checks |
 
 </details>
 
@@ -109,21 +113,78 @@ When `ctx.inject(['tools'])` is satisfied, the plugin registers two read-only, l
 
 #### What the model sees
 
-When a user runs `/ve task` or `/ve resume`, the handler runs read-only `checkRepoArtifacts(repoRoot)` and calls `invocation.agent.followup` with one user message containing any admitted attachments followed by the text built by `buildForemanFollowupPrompt`. That text states the repository root, global and repository VE weight paths, the 7 Foreman redlines and three-tier write boundary (permanently forbidden actions, a multi-turn persistent prohibition against modifying any repository file without explicit user authorization even when reminders are not repeated, and VE-authorized repository-local governance including autonomous curation of `.memory/ve/03-lessons.md` / `ARCHIVE.md` and Foreman-owned submission of `.memory/ve/pending_global_backprop.jsonl` proposals with per-prop `merged_global` / `local_only` advice), the Foreman questioning constraint (never ask the user pointless questions or obvious choices), the active draft directory and version file when a draft exists, and the pending proposal count. Bundled seeds also separate dual-scope lessons (unbounded detailed repo-local lessons with document links curated autonomously by the Foreman vs. Host Broker-exclusive global `$VEH_HOME/ve/`), whitelist Audit and Implementation Team Leads to append repo-local lessons to `.memory/ve/03-lessons.md` while forbidding direct writes to `pending_global_backprop.jsonl`, define post-completion and post-finalize rework workflows, and enforce Fresh-Pair zero-edit-history-leak blind review with Fail-Closed single-round thresholds for small changes. When missed repository-local VE artifact issues exist, an internal summary (up to 5 issues plus a truncation hint directing the Foreman to call `ve_check_artifacts`) is appended exclusively to `agent.followup`—never shown in the user-facing `CommandResult.text`—authorizing the Foreman to repair those repository-local VE artifacts in place while obeying all 7 redlines. Administrative and repository-read-only subcommands (`/ve`, `status`, `audit`, `check`, `freeze`, `review`, `decide`) return direct command output to the UI without submitting a model message, and `/ve review` hides non-user-caused validation warnings from user-facing output.
+When a user runs `/ve task` or `/ve resume`, the handler initializes Layer 2 role lessons, runs read-only `checkRepoArtifacts(repoRoot)`, records persistent `ve/role-assigned` (`foreman`), and calls `invocation.agent.followup` with one user message containing any admitted attachments followed by the text built by `buildForemanFollowupPrompt`. That text states the repository root, global and repository VE weight paths, Layer 2 `.memory/ve/roles/foreman/lessons.md`, the 7 Foreman redlines and three-tier write boundary (permanently forbidden actions, a multi-turn persistent prohibition against modifying any repository file without explicit user authorization even when reminders are not repeated, and VE-authorized repository-local governance including autonomous curation of `.memory/ve/03-lessons.md` / `ARCHIVE.md` and Foreman-owned submission of `.memory/ve/pending_global_backprop.jsonl` proposals with per-prop `merged_global` / `local_only` advice), the Foreman questioning constraint (never ask the user pointless questions or obvious choices), the active draft directory and version file when a draft exists, and the pending proposal count. Bundled seeds also establish a two-layer lessons architecture—keeping Layer 1 backprop lessons (unbounded detailed repo-local `.memory/ve/03-lessons.md` curated autonomously by the Foreman vs. Host Broker-exclusive global `$VEH_HOME/ve/`) intact while adding Layer 2 role-autonomous lessons under `.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md}` with full per-role autonomy and a strict ban on modifying another role's existing lessons—whitelist Audit and Implementation Team Leads to append cross-role feedback to `.memory/ve/03-lessons.md` while forbidding direct writes to `pending_global_backprop.jsonl`, separate review subagents from implementation subagents, enforce Implementation Team Lead iron rules (never self-diagnose rework root causes; never edit source or tests, strictly aligned with `CONSTITUTION.md` rule 5 permanent read-only with no exceptions, with all source/test edits performed by scoped workers and Stage 3 allowlist diff and dual review mandatory), define pre-rework vs. post-rework differences and 5-step post-completion/post-finalize rework closure (questioning original passing reviewers first without spawning replacement reviewers, routing fixes back to the original worker, and requiring full design blueprint and context for any fresh subagent), and enforce Fresh-Pair zero-edit-history-leak blind review with Fail-Closed single-round thresholds for small changes. When missed repository-local VE artifact issues exist, an internal summary partitioned by `partitionArtifactIssuesForRole` (up to 5 issues plus a truncation hint directing the Foreman to call `ve_check_artifacts`) is appended exclusively to `agent.followup`—never shown in the user-facing `CommandResult.text`—authorizing the Foreman to repair Foreman-owned `actionable` issues (`.memory/ve/roles/` top-level structure, unknown role directories, and `foreman/` own directory) in place until Foreman-owned `actionable` issues reach zero while handing off issues owned by other roles (`impl-lead/` and `audit-lead/` internal files and symlinks) without overreaching or blocking completion. Administrative and repository-read-only subcommands (`/ve`, `status`, `audit`, `check`, `freeze`, `review`, `decide`) return direct command output to the UI without submitting a model message, and `/ve review` hides non-user-caused validation warnings from user-facing output.
 
 #### Token effect
 
-Each `/ve task` or `/ve resume` invocation adds one user message to session history containing the wake-up prompt text (plus a bounded internal summary of up to 5 repository-local artifact issues when present) and any attached image or file blocks. All other `/ve` subcommands and rejected invocations add zero model tokens.
+Each `/ve task` or `/ve resume` invocation adds one user message to session history containing the wake-up prompt text (plus Layer 2 `foreman/lessons.md` up to 4 KiB and a bounded internal summary of up to 5 repository-local artifact issues when present) and any attached image or file blocks. Administrative and rejected invocations add zero model tokens.
 
 #### KV Cache effect
 
 Appending a wake-up followup extends the session message history at the end of the conversation, preserving prior cached prefixes while invalidating nothing earlier in the transcript.
 
+### Three-role System Prompt redline injection via `systemPrompt`
+
+#### What the model sees
+
+When `systemPrompt` is mounted, `@deepseek-ai/dsh-command-ve` registers a synchronous `command-ve:role-redline` section ordered right after `TEAM_POLICY` (`getSectionOrder('TEAM_POLICY') + 50`, `interpolate: false`). For top-level sessions bound to `foreman` (`/ve task` or `/ve resume`), `audit-lead` (`/ve run audit`), or `impl-lead` (`/ve run impl`), the section injects that role's static identity and hard redlines directly into the **System Prompt** across every turn, tool continuation, compaction, and `Session.fromRestore`—with zero user-message pollution. `/ve run impl <draft_id>` submits the complete frozen contract plus bounded Layer 2 `impl-lead/lessons.md` via `agent.followup`, and `/ve run audit <draft_id> [--max-rounds N] [--read-only]` submits the complete external audit prompt (with embedded Layer 2 `audit-lead/lessons.md`) via `agent.followup`. Unassigned sessions and all `subagent` / `subagent_fork` child sessions (`session.header.origin === 'subagent'`) receive an empty string (`''`, zero injection).
+
+##### Foreman role redlines (`foreman`)
+
+```markdown
+[VE Foreman Runtime Redlines]
+- Read-only scoping & drafting only: inspect repository code solely to define boundaries, write whitelists, and acceptance contracts.
+- Foreman is strictly read-only on production source, tests, and non-VE repository files across all turns.
+- NEVER modify production source or test code, and NEVER run tests or reproduction commands.
+- NEVER diagnose root causes on behalf of the Team Lead, prescribe code implementations or fix plans, or spawn/start Team Lead.
+- NEVER write directly to `.memory/prompt/`, global `~/.veh/ve/`, or `CONSTITUTION.md`, and NEVER run Git write operations.
+- NEVER overwrite existing `versions/vNNN.md` in place; increment to `versions/v(NNN+1).md` and run read-only `ve_check_draft` before replying.
+- Curate Layer 1 `.memory/ve/03-lessons.md` (archiving obsolete items to `ARCHIVE.md`), keep Layer 2 `.memory/ve/roles/foreman/lessons.md` within 4 KiB (archiving to `roles/foreman/ARCHIVE.md`), remind the user to run `/ve review` whenever `pending_global_backprop.jsonl` has unreviewed proposals, and NEVER edit other roles' Layer 2 lessons.
+- At every handoff or closure, present copy-pasteable next executable commands in fenced code blocks with explicit session ownership (`[Current session]` / `[Separate new session]`), explicitly expanding both `/ve run audit <draft_id>` and `/ve run audit <draft_id> --read-only` (no optional bracket placeholders).
+```
+
+##### Audit Team Lead role redlines (`audit-lead`)
+
+```markdown
+[VE Audit Team Lead Runtime Redlines]
+- Audit only (anti-recursion): NEVER execute the audited task or implement fixes in production source or test files.
+- NEVER modify production source/tests, `.memory/prompt/`, global `~/.veh/ve/`, `CONSTITUTION.md`, or `.memory/ve/pending_global_backprop.jsonl`.
+- Write ONLY to whitelisted draft review outputs (`.memory/foreman/drafts/<draft_id>/reviews/`, plus mutable draft versions/state when not `--read-only`), Layer 2 `.memory/ve/roles/audit-lead/`, and Layer 1 `.memory/ve/03-lessons.md` (with pre-write backup to `.memory/ve/history/`).
+- Strictly enforce 2-reviewer swapped-focus blind review, cross-examination, original-2-reviewer re-review, and zero-prior-findings Fresh-Pair 0 P0/P1/P2 closure; NEVER overreach into other roles' Layer 2 lessons.
+- Honor `--max-rounds N` as the absolute dual-review round cap (never run round `N+1`; `N=1` forbids Fresh-Pair, `N>=2` requires Fresh-Pair after any defect, `N>=3` stops immediately once Fresh-Pair reaches 0 P0/P1/P2). In default revisable mode, NEVER hand back `FIX_BEFORE_FREEZE` while `round < max_rounds` unless escalating `max_rounds_reached` (at `round === max_rounds`), `human_architecture_decision`, `basis_stale`, or `oscillation`.
+- NEVER overwrite immutable `versions/vNNN.md` or completed historical `reviews/*.json`; run read-only `ve_check_draft` after each draft update and before final closure.
+- Apply Layer 2 `.memory/ve/roles/audit-lead/lessons.md` on startup (read full file if truncated); before closure, append cross-role defect lessons to Layer 1 `.memory/ve/03-lessons.md` and keep Layer 2 `.memory/ve/roles/audit-lead/lessons.md` within 4 KiB (archiving older items to `roles/audit-lead/ARCHIVE.md`).
+- At every closure or escalation, output copy-pasteable next executable commands in fenced code blocks with explicit session ownership (no optional bracket placeholders).
+```
+
+##### Implementation Team Lead role redlines (`impl-lead`)
+
+```markdown
+[VE Implementation Team Lead Runtime Redlines]
+- Permanently read-only on production source and test files (no authorization exception).
+- Only scoped Worker subagents may edit production source and test files within the frozen write whitelist.
+- Stage 3 whitelist diff audit and independent dual review are mandatory and non-waivable.
+- Never self-diagnose rework root causes; interrogate the original reviewers first before dispatching rework.
+- NEVER modify global `~/.veh/ve/`, `CONSTITUTION.md`, or run unauthorized Git write operations.
+- Before advancing past each workflow stage, update `manifest.json` (`stage_gates` and `dual_reviews` with swapped-focus or verified Fail-Closed small-scope evidence) and pass read-only `ve_check_artifacts(run_id, stage)`; NEVER fabricate small-scope exemptions or skip swapped-focus blind review.
+- NEVER overwrite frozen snapshots (`02_team_pre_pass.md`, `03_team_final_pass.md`, `05_fusion_c_pass.md`, `06_finalize.md`); post-finalize rework uses incremental `07_post_finalize_rework_r<k>.md` and chained `attempt_id`.
+- Apply Layer 2 `.memory/ve/roles/impl-lead/lessons.md` after Stage 0.0 Preflight (read full file if truncated); in Stage 6A and post-finalize rework, back up and append cross-role lessons to Layer 1 `.memory/ve/03-lessons.md`, update `03-lessons.stats.json`, keep Layer 2 `.memory/ve/roles/impl-lead/lessons.md` within 4 KiB (archiving to `roles/impl-lead/ARCHIVE.md`), and NEVER write new proposals to `.memory/ve/pending_global_backprop.jsonl` (keep `new_proposal_ids: []`).
+- At Stage 6B or post-finalize rework closure, output copy-pasteable next executable commands in fenced code blocks with explicit session ownership (including `/ve review` when candidate proposals exist).
+```
+
+#### Token effect
+
+`/ve run impl` and `/ve run audit` each add one user message containing the complete task or audit prompt (including bounded Layer 2 role lessons up to 4 KiB and, when approaching or exceeding 4096 B, a concise compaction warning). The System Prompt section adds a compact static role redline block only to role-bound top-level sessions, and zero tokens to unassigned or subagent sessions.
+
+#### KV Cache effect
+
+Unassigned and subagent sessions return `''` so their System Prompt prefix never changes. Once a top-level session binds a role (`foreman`, `audit-lead`, or `impl-lead`), the injected redline text is static across all subsequent turns and tool continuations, avoiding System Prompt churn and preserving KV cache prefixes.
+
 ### Read-only `ve_check_draft` and `ve_check_artifacts` tools
 
 #### What the model sees
 
-When the `tools` service is mounted, the model receives two static tool definitions: `ve_check_draft` (`draft_id` required, `cwd` optional) and `ve_check_artifacts` (`run_id` optional, `cwd` optional). Each call returns the formatted pass message or structured failure list produced by `formatDraftGateCheckResult` or `formatRepoArtifactsReport`.
+When the `tools` service is mounted, the model receives two static tool definitions: `ve_check_draft` (`draft_id` required, `cwd` optional) and `ve_check_artifacts` (`run_id` optional, `stage` optional, `cwd` optional). Each call returns the formatted pass message or structured failure list produced by `formatDraftGateCheckResult` or `formatRepoArtifactsReport`.
 
 #### Token effect
 

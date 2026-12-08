@@ -5,14 +5,27 @@
  * @module @deepseek-ai/dsh-command-ve
  */
 
-import type { Context } from '@deepseek-ai/cordis'
+import { Context, type FiberState } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-agent'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import Schema from '@deepseek-ai/schemastery'
 import { checkRepoArtifacts, formatRepoArtifactsReport } from './artifacts.ts'
 import { resolveRepoRoot } from './broker.ts'
 import { checkDraftGates } from './drafts.ts'
 import { executeVeCommand, formatDraftGateCheckResult } from './handler.ts'
-import type { DraftGateCheckResult, RepoArtifactsCheckResult } from './types.ts'
+import { WORKFLOW_STAGE_IDS } from './schemas.ts'
+import {
+  buildVeRoleSystemPromptSection,
+  getVeSessionRoleState,
+  recordFallbackVeSessionRoleEvent,
+  registerFallbackVeRoleProjectionHandle,
+  registerVeRoleProjectionHandle,
+  veRoleProjectionDefinition,
+} from './session-role.ts'
+import type { DraftGateCheckResult, RepoArtifactsCheckResult, WorkflowStageId } from './types.ts'
 
 /** Cordis plugin name for `@deepseek-ai/dsh-command-ve`. */
 export const name = 'command-ve'
@@ -84,13 +97,23 @@ function resolveToolCwd(
   return process.cwd()
 }
 
+const FIBER_STATE_LOADING: FiberState.LOADING = 1
+const FIBER_STATE_ACTIVE: FiberState.ACTIVE = 2
+
+function isFiberLoadingOrActive(state: FiberState): boolean {
+  return state === FIBER_STATE_LOADING || state === FIBER_STATE_ACTIVE
+}
+
 /**
- * Register the `/ve` slash command on the Host command plane and optionally
- * expose the read-only `ve_check_draft` tool when the `tools` service is mounted.
+ * Register the `/ve` slash command on the Host command plane, mount the
+ * optional `veRole` session projection and `systemPrompt` role-redline section
+ * (with an isolated minimal-host fallback projection), and optionally expose
+ * read-only `ve_check_draft` and `ve_check_artifacts` tools when the `tools`
+ * service is mounted.
  *
  * @param ctx - Active Cordis plugin context.
  */
-export function apply(ctx: Context): void {
+export async function apply(ctx: Context): Promise<void> {
   ctx.commands.register({
     definitionId: CommandDefinitionId('@deepseek-ai/dsh-command-ve:ve'),
     name: 've',
@@ -99,11 +122,46 @@ export function apply(ctx: Context): void {
     handler: invocation => executeVeCommand(ctx, invocation),
   })
 
+  // Optional sessionProjections mount: native restore/seed/fork/compaction support
+  // while keeping `inject = ['commands']` unchanged for minimal hosts.
+  ctx.inject(['sessionProjections'], async (subCtx) => {
+    try {
+      const handle = await subCtx.sessionProjections.register(veRoleProjectionDefinition)
+      subCtx.effect(() => registerVeRoleProjectionHandle(ctx, handle))
+    } catch (error) {
+      if (isFiberLoadingOrActive(subCtx.fiber.state)) {
+        throw error
+      }
+    }
+  })
+
+  // Optional systemPrompt mount: injects role-specific runtime redlines into the
+  // System Prompt for bound top-level VE sessions while keeping subagents isolated.
+  ctx.inject(['systemPrompt'], (subCtx) => {
+    subCtx.systemPrompt.section({
+      name: 'command-ve:role-redline',
+      order: subCtx.systemPrompt.getSectionOrder('TEAM_POLICY') + 50,
+      interpolate: false,
+      text: (context) => {
+        const session = context.agent?.session
+        if (session === undefined || session.header.origin === 'subagent') {
+          return ''
+        }
+        const state = getVeSessionRoleState(ctx, session)
+        return state.role === null ? '' : buildVeRoleSystemPromptSection(state.role)
+      },
+    })
+  })
+
+  // Module-level fallback event folding for direct invocations without a projection context.
+  ctx.on('session/event', (session: Session, event: SessionEvent) => {
+    recordFallbackVeSessionRoleEvent(session, event)
+  })
+
   // Optional Cordis service mount: keeps `inject = ['commands']` unchanged so
   // minimal hosts without `tools` compose cleanly without extra dependencies.
   ctx.inject(['tools'] as never, (inner: Context) => {
-    const toolsService = (inner as unknown as { readonly tools?: MinimalToolsService }).tools
-      ?? (inner.get('tools') as MinimalToolsService | undefined)
+    const toolsService = inner.get('tools') as MinimalToolsService | undefined
     if (toolsService === undefined || typeof toolsService.register !== 'function') {
       return
     }
@@ -181,13 +239,18 @@ export function apply(ctx: Context): void {
 
     const disposeArtifacts = toolsService.register({
       name: 've_check_artifacts',
-      description: 'Read-only, lock-free validator for repo-local VE artifacts (run manifests, proposal queue, lesson stats, and foreman draft states/reviews).',
+      description: 'Read-only, lock-free validator for repo-local VE artifacts (run manifests, proposal queue, lesson stats, role-autonomous lessons, and foreman draft states/reviews).',
       parameters: {
         type: 'object',
         properties: {
           run_id: {
             type: 'string',
             description: 'Optional single-segment run ID under .memory/DEGRADED_REVIEW/<run_id>/ to scope the check.',
+          },
+          stage: {
+            type: 'string',
+            enum: [...WORKFLOW_STAGE_IDS],
+            description: 'Optional workflow stage gate to enforce (requires run_id).',
           },
           cwd: {
             type: 'string',
@@ -203,6 +266,11 @@ export function apply(ctx: Context): void {
             ok: { type: 'boolean', description: 'Whether all inspected repo-local VE artifacts passed validation.' },
             repoRoot: { type: 'string', description: 'Resolved repository root path.' },
             runId: { type: 'string', description: 'Scoped run identifier when run_id was provided.' },
+            stage: {
+              type: 'string',
+              enum: [...WORKFLOW_STAGE_IDS],
+              description: 'Validated workflow stage gate identifier when stage was provided and valid.',
+            },
             checkedCount: { type: 'integer', description: 'Total number of repo-local artifacts inspected.' },
             issues: {
               type: 'array',
@@ -235,9 +303,16 @@ export function apply(ctx: Context): void {
         if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
           throw new Error('ve_check_artifacts requires an object argument when provided.')
         }
-        const raw = (args ?? {}) as { readonly run_id?: unknown; readonly cwd?: unknown }
+        const raw = (args ?? {}) as {
+          readonly run_id?: unknown
+          readonly stage?: unknown
+          readonly cwd?: unknown
+        }
         if (raw.run_id !== undefined && typeof raw.run_id !== 'string') {
           throw new Error('ve_check_artifacts "run_id" must be a string when provided.')
+        }
+        if (raw.stage !== undefined && typeof raw.stage !== 'string') {
+          throw new Error('ve_check_artifacts "stage" must be a string when provided.')
         }
         if (raw.cwd !== undefined && typeof raw.cwd !== 'string') {
           throw new Error('ve_check_artifacts "cwd" must be a string when provided.')
@@ -245,10 +320,13 @@ export function apply(ctx: Context): void {
 
         const effectiveCwd = resolveToolCwd(inner, raw.cwd?.trim(), exec)
         const repoRoot = await resolveRepoRoot(effectiveCwd)
-        return checkRepoArtifacts(
-          repoRoot,
-          raw.run_id !== undefined ? { runId: raw.run_id } : undefined,
-        )
+        const options = raw.run_id !== undefined || raw.stage !== undefined
+          ? {
+            ...(raw.run_id !== undefined ? { runId: raw.run_id } : {}),
+            ...(raw.stage !== undefined ? { stage: raw.stage as WorkflowStageId } : {}),
+          }
+          : undefined
+        return checkRepoArtifacts(repoRoot, options)
       },
     })
 
@@ -257,4 +335,33 @@ export function apply(ctx: Context): void {
       disposeArtifacts()
     })
   })
+
+  // Isolated private fallback projection so minimal hosts without `sessionProjections`
+  // still fold restored and seeded-fork sessions accurately without deprecated Session APIs.
+  const privateCtx = new Context()
+  ctx.effect(() => () => privateCtx.fiber.dispose())
+  const fallbackRegistry = new SessionProjectionRegistry(privateCtx)
+  try {
+    const fallbackHandle = await fallbackRegistry.register(veRoleProjectionDefinition)
+    ctx.effect(() => registerFallbackVeRoleProjectionHandle(ctx, fallbackHandle))
+  } catch (error) {
+    if (isFiberLoadingOrActive(ctx.fiber.state)) {
+      throw error
+    }
+  }
 }
+
+/** Persistent VE session role types re-exported for callers. */
+export type {
+  VeSessionRole,
+  VeSessionRoleState,
+} from './session-role.ts'
+
+/** Layer 2 repo-local role lessons, artifact partition, and `/ve run` domain types re-exported for callers. */
+export type {
+  ArtifactIssuesPartition,
+  FrozenDraftForRunResult,
+  RepoRoleLessonsReport,
+  RoleLessonRole,
+  RoleLessonsReadResult,
+} from './types.ts'

@@ -59,10 +59,13 @@
 
 ---
 
-### 2. 团队角色、真单模型隔离与四层路径/Symlink 安全校验
+### 2. 团队角色、子代理边界、真单模型隔离与四层路径/Symlink 安全校验
 
 - **Team Lead（对源码/测试永久只读，兼 Degraded Collector）**：阶段 0 Preflight、完整工作树冻结、并行调度、按排除清单与 `lstat` 安全规则生成 `attempts[candidate="B"].changes[]` 采集校验 B、本地门禁、阶段 4 对比主持、阶段 5 裁决执行、阶段 6A/6B 收口；**派发子代理、Worker、对比审员或双审员后，只要仍有运行中的子代理未完成，必须调用 `wait_agent` 持续等待，严禁主动退出当前轮次或中断对话**。
-- **并行只读诊断组**、`worker-<scope>`（`write_scopes` 为建议性路径前缀，最终由阶段 3 白名单 Diff 终审兜底）、**并行独立双审员**。
+  - **实施 Team Lead 两条硬红线**：① **禁止实施 Team Lead 自行排查返工根因**（必须先通过质问原双审子代理与原实施子代理协作溯源）；② **禁止实施 Team Lead 自行修改源码或测试代码**：严格对齐 `CONSTITUTION.md` 第 5 条「Lead 对源码/测试永久只读」，无任何授权例外，所有源码/测试修改均由受限 Worker 完成，阶段 3 全量白名单 Diff 与双审门禁不可豁免。
+- **子代理角色边界（严禁混用）**：
+  - **审查子代理（Reviewer / Auditor / Comparator）**：全程严格只读、禁止修改源码/测试/草稿、禁止再派生子代理；严格区分「原 2 位审员（复审修复闭环 / 返工质问溯源）」与「全新 Fresh-Pair 盲审员（零历史问题与零修正历史脉络泄漏，除 Focus 划分本身外严禁额外限制审查重点）」。
+  - **实施子代理（`worker-<scope>` / 诊断与实施子代理）**：负责按实施工程蓝图与建议性 `write_scopes`（最终由阶段 3 白名单 Diff 终审兜底）执行代码/测试/文档实施、修复与本地门禁实跑；返工时默认绑定此前疏漏或做错的原归属实施子代理。
 - **真单模型对照组 `degraded-solo`**：
   - **严格读写边界**：仅允许写入 `$DEGRADED_SANDBOX/` 内部，仅允许读取 `$DEGRADED_SANDBOX/`（含 `.ve_input/task_contract.frozen.md`）及显式授权只读目录 `$STAGE0_DIR/evidence/`；**严禁读取或写入真实仓库任何路径（含 `.memory/`）**；
   - **强制工具白名单**：显式禁用 `subagent`、`subagent_fork`、`workflow`、`team_task_*`、`send_message`、`wait_agent`（违规派生子代理直接判 `DEGRADED_PROTOCOL_VIOLATION`）；
@@ -92,12 +95,12 @@
 #### 阶段 0：Preflight、工作区准备、全量基线与输入冻结、并行拉起 `degraded-solo`
 1. **阶段 0.0 Preflight（早期停机，不建 run 目录）**：在创建任何目录与 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 之前依次核验：① **定稿冻结校验**：若 Prompt 顶部含 `DRAFT_ONLY / NOT_FROZEN` 标记直接报 `DRAFT_NOT_FROZEN` 停机；否则核验头部 `FROZEN_PROOF`（含 `draft_id`、`task_slug`、`final_prompt_path`、`final_prompt_sha256`、`frozen_at`）对应的 `drafts/{draft_id}/state.json` 为 `status: "FROZEN"`，且 `.memory/prompt/{draft_id}.md` 存在、其整文件 SHA-256 等于 `state.json.frozen_export_sha256`、且剥离外层定稿代码块围栏（如有）与 `FROZEN_PROOF` 块后的无自引用规范正文 SHA-256（含围栏外可选尾部 `> 本版 Prompt 设计要点摘要` 拆出后的围栏内可执行正文）等于 `FROZEN_PROOF.final_prompt_sha256`（任一不符即报 `PROMPT_NOT_FROZEN` 停机）；② **Team mode 工具校验**：核验 `team_task_*`、`subagent`、`send_message`、`wait_agent` 可用（不可用即报 `TEAM_MODE_REQUIRED` 停机）。任一未过均**不建空 run 目录、不写 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 与 `06_finalize.md`**，严禁隐式降级。
 2. **确立唯一 `run_id` 与目录**：沿用 `FROZEN_PROOF.task_slug` 生成 `run_id = YYYY-MM-DD_HHMM_{task_slug}`（冲突加 `_a2` 绝不覆写），对齐 `drafts/{draft_id}/`、`prompt/{draft_id}.md`、`report/{run_ts}_{task_slug}/` 命名体系，建 `.memory/report/<run_id>/`、`.memory/DEGRADED_REVIEW/<run_id>/files/` 与 `.memory/ve/history/`。
-3. **落盘 `00_workflow_patch.md`**：将本 Prompt §0 物化的 `effective_lessons` 原样落盘至 `.memory/report/<run_id>/00_workflow_patch.md`。
+3. **落盘 `00_workflow_patch.md` 并读取第二层角色 Lessons**：将本 Prompt §0 物化的 `effective_lessons` 原样落盘至 `.memory/report/<run_id>/00_workflow_patch.md`；同时读取并筛选应用本角色专属第二层 `.memory/ve/roles/impl-lead/lessons.md`（若经 `/ve run impl <draft_id>` 启动已附带于消息尾部则直接核对筛选），并在阶段 6B 结项报告与汇报中记录采用情况（不写入 `manifest.json -> applied_lessons[]` 或 `03-lessons.stats.json`）。
 4. **在任何 Worker 启动前一次性冻结**：
    - 在 `STAGE0_DIR=$(mktemp -d /tmp/ve_${RUN_ID}_stage0_XXXXXX)` 冻结完整工作树 `repo_snapshot/`（排除 `.git/` 与 `.memory/`），按 `sha256-sorted-relpath-type-mode-hash` 计算 `base_a_tree_manifest_sha256`；冻结只读证据至 `$STAGE0_DIR/evidence/`；
    - 冻结对称任务契约至 `.memory/DEGRADED_REVIEW/<run_id>/task_contract.frozen.md`；
    - 冻结当前生效对比模版至 `.memory/DEGRADED_REVIEW/<run_id>/compare_protocol.frozen.md`；
-   - 原子初始化 **`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`**（除阶段 0.0 早停外绝对必需，**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`，严禁 `"2.0"`；`status` 必须为嵌套对象，显式包含必填 `"applied_lessons": []` 与 `"new_proposal_ids": []` 数组），并立即调用只读无锁工具 `ve_check_artifacts` 验证本轮初始化产物及顺带清查修复本仓历史遗漏项直至 `ok: true`。
+   - 原子初始化 **`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`**（除阶段 0.0 早停外绝对必需，**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`，严禁 `"2.0"`；`status` 必须为嵌套对象，显式包含必填 `"applied_lessons": []` 与 `"new_proposal_ids": []` 数组），并立即调用只读无锁工具 `ve_check_artifacts` 验证本轮初始化产物及顺带清查修复归属当前角色职责内的历史遗漏项，直至归属当前角色职责内的 `actionable` 问题清零（仅剩归属他角色 `owner` 的问题时按 `owner` 转交，不越权修改且不阻塞收口；`.memory/ve/roles/` 顶层结构与未知角色目录归 Foreman，已知角色子目录内部文件与 symlink 归对应 `owner` 角色）。
 5. **并行拉起真单模型 `degraded-solo`**：从 `repo_snapshot/` 拷贝 `$DEGRADED_SANDBOX`，独立计算并记录 `base_b_tree_manifest_sha256`（确认等于 `base_a_tree_manifest_sha256`），并将 `task_contract.frozen.md` 复制入 `$DEGRADED_SANDBOX/.ve_input/task_contract.frozen.md`；仅传入 `$DEGRADED_SANDBOX` 与只读 `$STAGE0_DIR/evidence/`，禁用全部派生代理与 Team 工具。
 
 #### 阶段 1–2：里程碑 A（`01_milestone_a_design.md`）与里程碑 B（Worker 实施 + 三态测试 + 5 步强闭环双审）
@@ -122,32 +125,41 @@
 - **`evidence_gap: true`（`EVIDENCE_UNAVAILABLE`）特别规则**：若任务依赖冻结事故证据，**严禁静默记 `PASS`**；必须由用户补齐/重新冻结证据复核，或在授权真机/CI 端到端实测通过后显式签核豁免（记 `PASS_WITH_EVIDENCE_WAIVER` / `FUSION_C_PASS_WITH_EVIDENCE_WAIVER`），否则停机记 `HUMAN_DECISION_REQUIRED`。
 - *若 `runtime` 与 `ci` 均为 `NOT_REQUESTED`*：本地 `LOCAL_PASS` 即满足终验条件；若任一请求项为 `PENDING` 则停在 `LOCAL_PASS_ONLY` 进入阶段 6。
 
-#### 阶段 6A（Finalize — 本仓详细 Lessons 反传与统计分离，禁直写 Props，绝不阻塞阶段 6B）
+#### 阶段 6A（Finalize — 两层 Lessons 治理：第一层反向传播 + 第二层角色自治与 4 KiB 预算归档，禁直写 Props，绝不阻塞阶段 6B）
 1. 按 `00~04` 与 `templates/*` 逐环归因写入 `.memory/DEGRADED_REVIEW/<run_id>/lesson_candidates.md`。
-2. **本仓详细 Lessons 反传与统计分离更新（写前备份 + 串行追加）**：
-   - 自动更新本仓 `.memory/ve/03-lessons.stats.json`（严格满足 Schema v2：整数 `"schema_version": 2`、`"aggregated_run_ids": string[]` 与 `"lessons"` 每项 4 必填字段 `hits`、`last_used`、`ineffective_streak`、`retirement_candidate`；四态复盘：`NOT_APPLICABLE` 不计淘汰、`EFFECTIVE` 归零连败、连续 5 次 `INEFFECTIVE` 或单次 `HARMFUL` 标 `retirement_candidate: true`）并在 `00_workflow_patch.md` 补齐复盘（全局 `$VEH_HOME/ve/03-lessons.stats.json` 归属 `Host Broker` 独占，Lead 严禁触碰）；
-   - 本仓 `.memory/ve/03-lessons.md` 定位为 Team Lead 与包工头之间的协作反馈桥梁，**彻底取消 `≤ 15 条`、`单条 ≤ 400B` 与“宁缺毋滥”限制**，要求完整详细记录背景上下文、问题由来、具体改进动作及 `.memory/report/<run_id>/...` 等文档链接；写前备份旧版至 `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md` 并串行追加写入，后续吸收、修订、合并、清理/删除或归档至本仓 `ARCHIVE.md` 由**包工头完全自治处置**（绝不挂起阻塞阶段 6B）；严禁修改 `~/.veh/ve/` 与 `CONSTITUTION.md`。
+2. **两层 Lessons 隔离更新（写前备份 + 串行追加 + 4 KiB 预算归档）**：
+   - **第二层（角色自治层）**：实施团队 Lead 对专属目录 `.memory/ve/roles/impl-lead/lessons.md` 与 `.memory/ve/roles/impl-lead/ARCHIVE.md` 拥有完整自治管理权（写前备份至 `.memory/ve/history/`、吸收、修订、合并、清理/删除与归档，无需等待他方角色审批；不写入 `manifest.json -> applied_lessons[]`、`03-lessons.stats.json` 或 `pending_global_backprop.jsonl`）；收口前须自检精简自有 `lessons.md`（保持 ≤ 4 KiB，旧项归档至 `roles/impl-lead/ARCHIVE.md`）；严禁越权删改 `.memory/ve/roles/foreman/` 与 `.memory/ve/roles/audit-lead/` 下他角色的既有 lessons；
+   - **第一层（反向传播层，100% 保持原样）**：自动更新本仓 `.memory/ve/03-lessons.stats.json`（严格满足 Schema v2：整数 `"schema_version": 2`、`"aggregated_run_ids": string[]` 与 `"lessons"` 每项 4 必填字段 `hits`、`last_used`、`ineffective_streak`、`retirement_candidate`；四态复盘：`NOT_APPLICABLE` 不计淘汰、`EFFECTIVE` 归零连败、连续 5 次 `INEFFECTIVE` 或单次 `HARMFUL` 标 `retirement_candidate: true`）并在 `00_workflow_patch.md` 补齐复盘（全局 `$VEH_HOME/ve/03-lessons.stats.json` 归属 `Host Broker` 独占，Lead 严禁触碰）；
+   - 本仓 `.memory/ve/03-lessons.md` 定位为 Team Lead 与包工头之间的跨角色协作反馈桥梁，**彻底取消 `≤ 15 条`、`单条 ≤ 400B` 与“宁缺毋滥”限制**，要求完整详细记录背景上下文、问题由来、具体改进动作及 `.memory/report/<run_id>/...` 等文档链接；写前备份旧版至 `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md` 并串行追加写入，后续吸收、修订、合并、清理/删除或归档至本仓 `ARCHIVE.md` 由**包工头完全自治处置**（绝不挂起阻塞阶段 6B）；严禁修改 `~/.veh/ve/` 与 `CONSTITUTION.md`。
 3. **Props 禁直写边界与包工头专属提交说明**：**实施 Team Lead（阶段 6A）严禁直写新增提案至 `.memory/ve/pending_global_backprop.jsonl`**（若阶段 6B `ve_check_artifacts` 报出本仓既有历史 `pending_global_backprop.jsonl` 的 JSONL/Schema 合法性异常，仅允许就地修复合法性而绝不新增任何提案），新实施 run 在 `manifest.json` 中固定写入 `"new_proposal_ids": []`；若发现疑似难以定夺、需用户通过 `/ve review` / `/ve decide` 裁决的跨仓通用提案或高争议规则变更，仅在本仓 lesson 及阶段 6B 结项汇报中标记交由**包工头（Foreman）**评估提交（`.memory/ve/pending_global_backprop.jsonl` 仅限包工头单行原子追加 `status: "unreviewed"` 新行，严禁修改既有含 `decision_id` 的历史行，Host Broker `/ve decide` 仅原地回写既有 `prop_id`；遵守 6 必填键 `prop_id`、`run_id`、`target_file`、`summary`、`patch`、`status`——无实施 `run_id` 时使用 `draft:<draft_id>` 或 `foreman:<YYYY-MM-DD_HHMM>`，严禁使用 `source_run_id` 替代 `run_id` 或省略 `summary`——以及 ≤ 600B，零源码/隐私/真实路径、负面清单〔具体代码实现细节、一次性局部琐事、很容易避免/发现的低价值内容〕、正向准入门槛〔提高效率、避坑、节省时间或容易忽视的高价值跨仓通用经验〕、允许且应当不提交任何 prop、绝不强行凑单，并由包工头向用户逐条清晰解释每个 prop 内容含核心改动摘要、高价值依据及建议合入全局 `merged_global` 还是仅保留本地 `local_only` 及理由，未提交时简明说明无符合准入标准的高价值提案提交）。
 
 #### 阶段 6B（Finalize — 必写中性 `06_finalize.md`；仅真终验通过时才写 `03`/`05`）
-1. **必写中性结项报告**：无论最终结局为何（已建 run 的全部终态），一律落盘 **`.memory/report/<run_id>/06_finalize.md`**（含四维正交状态、`final_outcome`、`selected_attempt_id`、`verifications[]` 摘要、阶段 6A 本仓 lessons 反传摘要与 `00_workflow_patch.md` 复盘）。
+1. **必写中性结项报告**：无论最终结局为何（已建 run 的全部终态），一律落盘 **`.memory/report/<run_id>/06_finalize.md`**（含四维正交状态、`final_outcome`、`selected_attempt_id`、`verifications[]` 摘要、本轮第二层 `.memory/ve/roles/impl-lead/lessons.md` 启动读取与采用情况记录、阶段 6A 两层本仓 lessons 沉淀与反传摘要及 `00_workflow_patch.md` 复盘）。
 2. **仅真终验通过时额外落盘 PASS 报告**：
    - `final_outcome` 为 `PASS` / `PASS_WITHOUT_DEGRADED` / `PASS_WITH_BASE_MISMATCH` / `PASS_WITH_EVIDENCE_WAIVER`（非 C）：额外落盘 **`.memory/report/<run_id>/03_team_final_pass.md`**；
    - `final_outcome` 为 `FUSION_C_PASS` / `FUSION_C_PASS_WITH_EVIDENCE_WAIVER`：额外落盘 **`.memory/report/<run_id>/05_fusion_c_pass.md`**；
    - `BLOCKED` / `LOCAL_PASS_ONLY` / `HUMAN_DECISION_REQUIRED` **绝不生成 `03` 或 `05` 文件**。
-3. 原子更新 **`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`**（**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`，严禁 `"2.0"`；`status` 必须为嵌套对象；`lifecycle_state: "finalized"`，新实施 run 固定 `"new_proposal_ids": []`，必填 `"applied_lessons": []`，每项含 `namespaced_id`/`ring`/`origin_sha256`/`outcome` 4 字段及合法 4 枚举）、`.memory/report/INDEX.md` 与 `.memory/YYYY-MM-DD.md`（严禁暂存或提交 `.memory/`）。
-4. **收口前强制同源校验（`ve_check_artifacts`）与用户侧零泄漏边界**：完成上述写入后、结束本次任务前，Team Lead **必须**调用只读无锁工具 `ve_check_artifacts` 验证本轮 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`、`.memory/ve/pending_global_backprop.jsonl` 与 `.memory/ve/03-lessons.stats.json`，并顺带清查修复本仓内任何历史遗漏的 VE 产物校验问题直至返回全绿（`ok: true`；对既有历史 `.memory/ve/pending_global_backprop.jsonl` 的 JSONL/Schema 合法性异常仅允许就地修复合法性，绝不新增任何提案）；非用户自己改动造成的 Validation error/warning 不向用户展示，若仍有遗漏留待下次由归属仓包工头或 Team Lead 发现并当场修复（全局 `$VEH_HOME/ve/` 归属 `Host Broker` 独占，单仓代理严禁读取或修改）。
-5. **结项回复正文的 Lessons 汇报与升级候选提示**：在阶段 6B 结项向用户回复的正文中，汇报本轮反传至 `.memory/ve/03-lessons.md` 的详细 lessons 摘要（含文档链接），并列出建议包工头评估是否升级为 props 的候选项（若无则简明说明）。
+3. 原子更新 **`.memory/DEGRADED_REVIEW/<run_id>/manifest.json`**（**严禁误放至 `.memory/report/<run_id>/manifest.json`**；`"schema_version": 2` 必须为整数 `2`，严禁 `"2.0"`；`status` 必须为嵌套对象；`lifecycle_state: "finalized"`，同步写齐 `stage_gates[]` 与 `dual_reviews[]`，新实施 run 固定 `"new_proposal_ids": []`，必填 `"applied_lessons": []`，每项含 `namespaced_id`/`ring`/`origin_sha256`/`outcome` 4 字段及合法 4 枚举）、`.memory/report/INDEX.md` 与 `.memory/YYYY-MM-DD.md`（严禁暂存或提交 `.memory/`）。
+4. **每阶段推进前与收口前强制同源校验（`ve_check_artifacts(run_id, stage)`）与用户侧零泄漏边界**：每阶段推进前须更新 `stage_gates[]`/`dual_reviews[]` 并调用 `ve_check_artifacts(run_id, stage)` 通过后方可进入下一阶段；完成阶段 6 写入后、结束本次任务前，Team Lead **必须**调用只读无锁工具 `ve_check_artifacts`（传入 `run_id` 与 `stage: "stage_6_finalize"`）验证本轮 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`、`.memory/ve/pending_global_backprop.jsonl`、`.memory/ve/03-lessons.stats.json` 与第二层 `.memory/ve/roles/` 合法性，并顺带清查修复归属当前角色职责内的历史遗漏 VE 产物校验问题，直至归属当前角色职责内的 `actionable` 问题清零（仅剩归属他角色 `owner` 的问题时按 `owner` 转交，不越权修改且不阻塞收口；对既有历史 `.memory/ve/pending_global_backprop.jsonl` 的 JSONL/Schema 合法性异常仅允许就地修复合法性，绝不新增任何提案；`.memory/ve/roles/` 顶层结构与未知角色目录归 Foreman，已知角色子目录内部文件与 symlink 归对应 `owner` 角色，严禁越权删改 `.memory/ve/roles/foreman/` 与 `.memory/ve/roles/audit-lead/` 下他角色的既有 lessons、额外文件或 symlink）；非用户自己改动造成的 Validation error/warning 不向用户展示，若仍有遗漏留待下次由归属仓包工头或 Team Lead 发现并当场修复（全局 `$VEH_HOME/ve/` 归属 `Host Broker` 独占，单仓代理严禁读取或修改）。
+5. **结项回复正文的 Lessons 汇报、升级候选提示与「下一步可执行命令」**：在阶段 6B 结项向用户回复的正文中，汇报本轮对第二层 `.memory/ve/roles/impl-lead/lessons.md` 的启动读取与采用情况、新沉淀至 `.memory/ve/roles/impl-lead/lessons.md` 及反传至第一层 `.memory/ve/03-lessons.md` 的详细 lessons 摘要（含文档链接），列出建议包工头评估是否升级为 props 的候选项（若无则简明说明），并以统一围栏代码块格式标注 `[当前会话]` / `[独立新会话]` 给出可直接复制的「下一步可执行命令」（存在待审提案或候选项时显式给出 `/ve review`）。
 
-#### 结项后返工流程（Post-Finalize Rework — 外部渠道反馈核实与强制 Lesson 回传）
+#### 结项后返工流程（Post-Finalize Rework — 返工前 vs 返工后对比 + 返工后 5 步硬闭环）
+- **返工前（常规阶段 1–6）vs 返工后（结项后 / 外部反馈返工）核心区别**：
+  - **触发时机**：返工前为常规里程碑 A/B 与阶段 5 首次推进；返工后由结项后外部渠道评审/反馈或回归问题触发。
+  - **审查员调度**：返工前按常规 5 步强闭环推进；返工后确认问题后必须**先质问此前通过审查的原双审子代理排查漏检根因（禁止此步新开审查子代理替代质问）**，修复后再走原 2 位审员复审 + 全新零历史修正/问题泄漏 Fresh-Pair 双盲审。
+  - **实施子代理复用**：返工前按设计分工新派 Worker；返工后**禁止随意新开 fresh 实施/返工实施子代理**，默认回到此前疏漏或做错的原归属实施子代理继续返工修复，确需新开 fresh 必须附带完整实施工程蓝图与完整上下文。
+  - **不可变快照与状态机**：返工前生成 `02`/`03`/`05`/`06` 正式快照；返工后严禁覆写已冻结报告，采用独立返工熔断（≤ 2 轮）、`manifest.json` 链式新 `attempt_id` 与增量报告 `07_post_finalize_rework_r<k>.md`。
+  - **Lesson 归属**：返工前常规沉淀；返工后除强制收集原双审漏检原因与原实施子代理做错原因沉淀至本角色第二层 `.memory/ve/roles/impl-lead/lessons.md` 外，涉及包工头草稿/契约或跨角色协作的反馈同步追加至第一层 `.memory/ve/03-lessons.md`。
 1. **步骤 1 — 独立核实外部反馈真伪（区分 `False Positive` 与 `Confirmed`）**：若结项后用户从其他渠道审出问题要求核实，Team Lead 严禁盲信，必须对照当前工作树、阶段 0 冻结证据与任务契约独立复核；**全 `False Positive` 分支**：严禁改码、**不得**将 `manifest.json` 切回 `active` 或追加无意义 `attempt_id`，仅落盘核实结论报告 `.memory/report/<run_id>/07_post_finalize_rework_r<k>.md` 并按需沉淀教训。
-2. **步骤 2 — `Confirmed` 修复（严守 Lead 只读、不可变快照、熔断与状态机兼容）**：
-   - 严守 `CONSTITUTION.md` 第 5 条（Lead 对源码/测试永久只读，必须派发受限 Worker 在原写入白名单内修改）与不可变快照规则（**严禁覆写**已冻结的 `02_team_pre_pass.md`、`03_team_final_pass.md`、`05_fusion_c_pass.md`、`06_finalize.md`）；
-   - 结项后返工设独立熔断上限 **≤ 2 轮**（超限即同步将 `status.implementation_status` 与 `final_outcome` 均置为 `"HUMAN_DECISION_REQUIRED"` 并恢复 `lifecycle_state: "finalized"`）；
+2. **步骤 2 — 强制先质问此前通过审查的原双审子代理排查漏检根因（禁止此步新开审查子代理）**：确认问题后，实施 Team Lead **严禁自行排查返工根因**，必须先质问此前通过审查的原双审子代理排查漏检根因；本步骤**严禁新开审查子代理替代质问**（仅当原审员会话不可恢复或已销毁等不可抗力时允许 Fail-Closed 兜底并记录无法复用理由，且须按步骤 4 Fresh 准入条件注入完整实施工程蓝图与完整上下文）；查明根因后，由原双审子代理提交遗漏原因给实施 Team Lead 总结沉淀为 lesson。
+3. **步骤 3 — 优先回到原归属实施子代理返工修复（禁止随意新开 fresh）**：严守 `CONSTITUTION.md` 第 5 条（实施 Team Lead 对源码/测试永久只读，禁止自行修改源码或测试代码，无任何授权例外，所有源码/测试修改均由受限 Worker 完成，阶段 3 全量白名单 Diff 与双审门禁不可豁免），**禁止随意新开 fresh 实施/返工实施子代理**；此前哪个实施子代理疏漏或做错的，必须默认回到该原归属实施子代理在原写入白名单内继续返工修复，并由该原实施子代理提交做错/疏漏原因给实施 Team Lead 总结沉淀为 lesson。
+4. **步骤 4 — Fresh 子代理强制上下文准入（兜底例外）**：若因原代理不可用、会话已销毁或跨归属模块等确需新开 fresh 实施、返工实施或返工查根因子代理，**必须提供完整的实施工程蓝图与完整上下文**（含任务契约、设计账本、涉及文件与白名单边界、历史修改脉络、根因质问结论与验收门禁）并记录无法复用原代理的理由，严禁裸开仅含碎片化指令的 fresh 子代理。
+5. **步骤 5 — 闭环验收、不可变快照、状态机兼容与两层 Lesson 沉淀**：
+   - 严守不可变快照规则（**严禁覆写**已冻结的 `02_team_pre_pass.md`、`03_team_final_pass.md`、`05_fusion_c_pass.md`、`06_finalize.md`）与结项后返工独立熔断上限 **≤ 2 轮**（超限即同步将 `status.implementation_status` 与 `final_outcome` 均置为 `"HUMAN_DECISION_REQUIRED"` 并恢复 `lifecycle_state: "finalized"`）；
    - 返工期间将 `manifest.json` 置为 `lifecycle_state: "active"`，在 `attempts[]` 追加独立返工 `attempt_id`（`parent_attempt_id` 链式回指 + 新 `tree_sha256`，**严禁新增 `manifest.schema.json` 未定义的顶层键**）；
    - **`state-machine.ts` 终局兼容与终验签核失效约束**：更新 `selected_candidate` 与 `selected_attempt_id` 时必须保持与既有 `comparison_status` 和 `final_outcome` 状态机映射合法（`DEGRADED_FAILED` / `DEGRADED_PROTOCOL_VIOLATION` 时 `selected_candidate` **必须保持 `"A"`**；`BASE_MISMATCH` 禁止 `"B"` / `"C"`）；凡原 run 请求了 `runtime_verification` 或 `ci_verification`（非 `NOT_REQUESTED`）的任意候选产物改码后，旧 `attempt_id` 的终验签核均失效，须重申授权终验并在 `verifications[]` 绑定新 `attempt_id`（等待期间置 `PENDING` + `final_outcome: "LOCAL_PASS_ONLY"`）；若原选定产物为融合产物 `C`，严守 `CONSTITUTION.md` 第 8 条（**融合产物 C 零继承**）；
-   - 重跑全量本地门禁（单测 + 类型检查 + 只读 Linter / pre-commit 等效静态检查 + 白名单 Diff）与全新 **Fresh-Pair** 双盲审（遵循上述 Fresh-Pair 纪律，零修正历史泄漏）达到 `0 P0/P1/P2`；落盘增量返工报告 `.memory/report/<run_id>/07_post_finalize_rework_r<k>.md`，更新 `verifications[]` / `selected_attempt_id` / `lifecycle_state: "finalized"`（新 run 固定 `"new_proposal_ids": []`；历史已含旧 `PROP-*` 的 run 返工时保留既有 `new_proposal_ids` 不新增也不清空），运行 `ve_check_artifacts` 至 `ok: true`。
-3. **步骤 3 — 强制返工后 Lesson 回传**：返工闭环结束后，强制将本次结项后才暴露的遗漏教训（含背景上下文、问题由来、具体改进措施及 `.memory/report/<run_id>/07_post_finalize_rework_r<k>.md` 与 `06_finalize.md` 链接）写前备份旧版至 `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md` 并追加写入 `.memory/ve/03-lessons.md` 反传给包工头。
+   - 重跑全量本地门禁（单测 + 类型检查 + 只读 Linter / pre-commit 等效静态检查 + 白名单 Diff）→ 调用**原 2 位 reviewer** 复审确认修复闭环 → 派发全新零历史修正/问题泄漏的 **Fresh-Pair** 双盲审（遵循上述 Fresh-Pair 纪律）达到 `0 P0/P1/P2`；落盘增量返工报告 `.memory/report/<run_id>/07_post_finalize_rework_r<k>.md`，更新 `verifications[]` / `selected_attempt_id` / `lifecycle_state: "finalized"`（新 run 固定 `"new_proposal_ids": []`；历史已含旧 `PROP-*` 的 run 返工时保留既有 `new_proposal_ids` 不新增也不清空），运行 `ve_check_artifacts` 直至归属当前角色职责内的 `actionable` 问题清零（仅剩归属他角色 `owner` 的问题时按 `owner` 转交，不越权修改且不阻塞收口）；
+   - **返工后两层 Lesson 沉淀与回传**：将本次原双审漏检与原实施子代理做错根因及改进措施沉淀至本角色专属第二层 `.memory/ve/roles/impl-lead/lessons.md`（写前备份至 `.memory/ve/history/`），同时将涉及包工头草稿/契约或跨角色协作的教训（含背景上下文、问题由来、具体改进措施及 `.memory/report/<run_id>/07_post_finalize_rework_r<k>.md` 与 `06_finalize.md` 链接）写前备份旧版至 `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md` 并追加写入第一层 `.memory/ve/03-lessons.md` 反传给包工头。
 
 ---
 

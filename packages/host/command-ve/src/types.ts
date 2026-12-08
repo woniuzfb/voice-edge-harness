@@ -14,11 +14,15 @@ export type VeSubcommandName =
   | 'review'
   | 'decide'
   | 'status'
+  | 'run'
 
 /** Allowed proposal decision kinds for `/ve decide`. */
 export type VeDecisionKind = 'merged_global' | 'local_only' | 'rejected' | 'deferred'
 
-/** Parsed representation of any `/ve` invocation (bare + 8 named subcommands). */
+/** Allowed target modes for `/ve run <impl|audit>`. */
+export type VeRunMode = 'impl' | 'audit'
+
+/** Parsed representation of any `/ve` invocation (bare + 9 named subcommands). */
 export type ParsedVeCommand =
   | { readonly kind: 'bare' }
   | { readonly kind: 'task'; readonly requirement?: string }
@@ -26,11 +30,19 @@ export type ParsedVeCommand =
   | {
     readonly kind: 'audit'
     readonly draftId: string
-    readonly loop: boolean
+    readonly readOnly: boolean
     readonly maxRounds: number
   }
   | { readonly kind: 'check'; readonly draftId: string }
   | { readonly kind: 'freeze'; readonly draftId: string }
+  | { readonly kind: 'run'; readonly mode: 'impl'; readonly draftId: string }
+  | {
+    readonly kind: 'run'
+    readonly mode: 'audit'
+    readonly draftId: string
+    readonly readOnly: boolean
+    readonly maxRounds: number
+  }
   | { readonly kind: 'review'; readonly includeDeferred: boolean }
   | {
     readonly kind: 'decide'
@@ -192,6 +204,96 @@ export interface ManifestAppliedLesson {
   readonly outcome: LessonOutcome
 }
 
+/** Workflow stage identifier enforced by stage-level artifact gates. */
+export type WorkflowStageId =
+  | 'stage_0'
+  | 'stage_1_milestone_a'
+  | 'stage_2_milestone_b'
+  | 'stage_3_pre_pass'
+  | 'stage_4_compare'
+  | 'stage_5_rework'
+  | 'stage_6_finalize'
+
+/** Dual-review phase recorded in `manifest.json -> dual_reviews[]`. */
+export type DualReviewPhase =
+  | 'milestone_a'
+  | 'stage_3_initial'
+  | 'stage_3_fresh_pair'
+  | 'stage_4_compare'
+  | 'stage_5_rework'
+  | 'post_finalize_rework'
+
+/** Dual-review execution mode recorded in `manifest.json -> dual_reviews[]`. */
+export type DualReviewMode = 'swapped_focus' | 'small_scope_single_round'
+
+/** Quantitative Fail-Closed exemption evidence for `small_scope_single_round` dual reviews. */
+export interface SmallScopeExemptionEvidence {
+  /** Scope kind (`'doc'` for document phases, `'code'` for code phases). */
+  readonly kind: 'doc' | 'code'
+  /** Whether the change touches architecture or state machines (must be `false`). */
+  readonly touches_arch_or_state_machine: boolean
+  /** Whether the change touches security or schema contracts (must be `false`). */
+  readonly touches_security_or_schema: boolean
+  /** Changed file count when `kind === 'code'` (must be `<= 3`). */
+  readonly changed_files?: number
+  /** Changed line count when `kind === 'code'` (must be `<= 150`). */
+  readonly changed_lines?: number
+  /** Target document total line count when `kind === 'doc'` (must be `<= 120`). */
+  readonly target_doc_total_lines?: number
+  /** Repository-relative path to the target document when `kind === 'doc'`. */
+  readonly evidence_ref?: string
+}
+
+/** One dual-review round record in `manifest.json -> dual_reviews[]`. */
+export interface ManifestDualReviewRecord {
+  /** Unique identifier for this dual-review round. */
+  readonly review_round_id: string
+  /** Workflow phase audited in this round. */
+  readonly phase: DualReviewPhase
+  /** Positive 1-based round number within this phase. */
+  readonly round: number
+  /** Identifier of reviewer A (must differ from `reviewer_b`). */
+  readonly reviewer_a: string
+  /** Identifier of reviewer B (must differ from `reviewer_a`). */
+  readonly reviewer_b: string
+  /** Primary focus of reviewer A (must differ from `focus_b`). */
+  readonly focus_a: string
+  /** Primary focus of reviewer B (must differ from `focus_a`). */
+  readonly focus_b: string
+  /** Review mode (`'swapped_focus'` or `'small_scope_single_round'`). */
+  readonly mode: DualReviewMode
+  /** Whether mandatory swapped-focus blind review completed. */
+  readonly swapped_focus_completed: boolean
+  /** Quantitative exemption evidence when `mode === 'small_scope_single_round'`, else `null`. */
+  readonly small_scope_exemption: SmallScopeExemptionEvidence | null
+  /** Whether this round used a zero-prior-findings fresh reviewer pair. */
+  readonly is_fresh_pair: boolean
+  /** Count of confirmed P0 findings in this round. */
+  readonly p0_count: number
+  /** Count of confirmed P1 findings in this round. */
+  readonly p1_count: number
+  /** Count of confirmed P2 findings in this round. */
+  readonly p2_count: number
+  /** Whether cross-examination completed (mandatory when `p0 + p1 + p2 > 0`). */
+  readonly cross_exam_completed: boolean
+  /** Relative path to the non-empty review report under `.memory/report/<run_id>/` or `.memory/DEGRADED_REVIEW/<run_id>/`. */
+  readonly report_ref: string
+}
+
+/** One stage gate record in `manifest.json -> stage_gates[]`. */
+export interface ManifestStageGateRecord {
+  /** Unique workflow stage identifier. */
+  readonly stage: WorkflowStageId
+  /** Whether this stage gate passed. */
+  readonly passed: boolean
+  /** ISO-8601 timestamp when the gate was checked. */
+  readonly checked_at: string
+  /** Relative paths to required stage artifacts under `.memory/report/<run_id>/` or `.memory/DEGRADED_REVIEW/<run_id>/`. */
+  readonly required_artifacts: readonly string[]
+  /** Dual-review round IDs (`dual_reviews[].review_round_id`) associated with this stage. */
+  readonly dual_review_ids: readonly string[]
+}
+
 /** Full Schema v2 run manifest structure. */
 export interface RunManifest {
   /** Manifest schema version (fixed at 2). */
@@ -276,6 +378,10 @@ export interface RunManifest {
   readonly applied_lessons: readonly ManifestAppliedLesson[]
   /** Proposal identifiers emitted during Stage 6A. */
   readonly new_proposal_ids: readonly string[]
+  /** Optional dual-review round records enforcing swapped-focus / Fail-Closed exemption rules. */
+  readonly dual_reviews?: readonly ManifestDualReviewRecord[]
+  /** Optional stage-level gate records enforcing sequential workflow progression. */
+  readonly stage_gates?: readonly ManifestStageGateRecord[]
 }
 
 /** Validated Schema v2 run manifest structure matching `manifest.schema.json` granularity. */
@@ -337,6 +443,10 @@ export interface ValidatedRunManifest {
   readonly applied_lessons: readonly ManifestAppliedLesson[]
   /** Proposal identifiers emitted during Stage 6A. */
   readonly new_proposal_ids: readonly string[]
+  /** Optional dual-review round records enforcing swapped-focus / Fail-Closed exemption rules. */
+  readonly dual_reviews?: readonly ManifestDualReviewRecord[]
+  /** Optional stage-level gate records enforcing sequential workflow progression. */
+  readonly stage_gates?: readonly ManifestStageGateRecord[]
 }
 
 /** Minimal structural manifest subset required by `validateManifestTransition`. */
@@ -410,7 +520,12 @@ export interface SeedUpgradeReport {
   readonly sidecars: readonly string[]
 }
 
-/** Lifecycle status of a durable foreman draft. */
+/**
+ * Lifecycle status of a durable foreman draft.
+ *
+ * Note: `'READY_TO_FREEZE'` is retained strictly for historical read compatibility;
+ * new `resumeDraft` review imports always write `'EXTERNAL_REVIEW'`.
+ */
 export type DraftStatus =
   | 'DRAFTING'
   | 'WAITING_USER'
@@ -548,6 +663,21 @@ export interface ReviewFinding {
   readonly rationale: string
 }
 
+/** External audit execution mode recorded on new-protocol `ExternalReviewRecord` entries. */
+export type ExternalReviewAuditMode = 'revisable' | 'read_only'
+
+/** Review round kind recorded on new-protocol `ExternalReviewRecord` entries. */
+export type ExternalReviewKind = 'initial_dual' | 'rework_recheck' | 'fresh_pair' | 'read_only_dual'
+
+/** Allowed stop reason recorded when an external audit batch terminates or hands off. */
+export type ExternalReviewStopReason =
+  | 'converged_zero_defects'
+  | 'max_rounds_reached'
+  | 'human_architecture_decision'
+  | 'basis_stale'
+  | 'oscillation'
+  | 'read_only_report'
+
 /** Structured external review report (`reviews/<review_id>.json`). */
 export interface ExternalReviewRecord {
   /** Unique review identifier. */
@@ -566,6 +696,20 @@ export interface ExternalReviewRecord {
   readonly verdict: ReviewVerdict
   /** Structured findings list. */
   readonly findings: readonly ReviewFinding[]
+  /** Optional batch identifier grouping rounds of one `/ve run audit` execution. */
+  readonly audit_batch_id?: string
+  /** Optional audit mode (`'revisable'` or `'read_only'`). */
+  readonly audit_mode?: ExternalReviewAuditMode
+  /** Optional 1-based dual-review round index within the audit batch. */
+  readonly round?: number
+  /** Optional `--max-rounds N` hard round cap for the audit batch. */
+  readonly max_rounds?: number
+  /** Optional dual-review kind for this round. */
+  readonly review_kind?: ExternalReviewKind
+  /** Optional stop reason when the audit batch hands off or terminates. */
+  readonly stop_reason?: ExternalReviewStopReason
+  /** Optional flag indicating whether this round is the final handoff to the user. */
+  readonly is_final_handoff?: boolean
 }
 
 /** Result of evaluating all 7 freeze gates on a draft. */
@@ -612,14 +756,15 @@ export interface DraftGateCheckResult {
   readonly failures: readonly string[]
 }
 
-/** Result of generating an external audit prompt (`/ve audit`). */
+/** Result of generating an external audit prompt (`/ve audit` or `/ve run audit`). */
 export type DraftAuditResult =
   | {
     readonly ok: true
     readonly promptPath: string
-    readonly mode: 'single' | 'loop'
+    readonly readOnly: boolean
     readonly maxRounds: number
     readonly promptSha256: string
+    readonly content: string
     readonly capturedManualEdit?: boolean
   }
   | {
@@ -652,6 +797,20 @@ export type DraftFreezeResult =
   | {
     readonly ok: false
     readonly failures: readonly string[]
+  }
+
+/** Result of strictly validating and loading a `FROZEN` draft export for `/ve run`. */
+export type FrozenDraftForRunResult =
+  | {
+    readonly ok: true
+    readonly state: DraftState
+    readonly exportRelPath: string
+    readonly rawExport: string
+    readonly canonicalBody: string
+  }
+  | {
+    readonly ok: false
+    readonly error: string
   }
 
 /** Per-lesson runtime statistics entry with strictly fixed 4 fields. */
@@ -830,11 +989,48 @@ export interface StatusSnapshot {
   readonly deferredProposalCount: number
 }
 
+/** Role identifier for Layer 2 repo-local autonomous lessons under `.memory/ve/roles/<role>/`. */
+export type RoleLessonRole = 'foreman' | 'impl-lead' | 'audit-lead'
+
+/** Result of safely reading a Layer 2 role lessons file without following symlinks. */
+export type RoleLessonsReadResult =
+  | {
+    readonly status: 'ok'
+    readonly role: RoleLessonRole
+    readonly path: string
+    readonly content: string
+    readonly truncated: boolean
+    readonly totalBytes: number
+  }
+  | {
+    readonly status: 'missing'
+    readonly role: RoleLessonRole
+    readonly path: string
+  }
+  | {
+    readonly status: 'unsafe'
+    readonly role: RoleLessonRole
+    readonly path: string
+    readonly reason: string
+  }
+
+/** Summary report returned by `ensureRepoRoleLessons`. */
+export interface RepoRoleLessonsReport {
+  /** Resolved repository root path. */
+  readonly repoRoot: string
+  /** Target roles directory (`<repoRoot>/.memory/ve/roles`). */
+  readonly targetDir: string
+  /** Per-file initialization actions keyed by `ROLE_LESSON_SEED_FILES` relative paths. */
+  readonly actions: Readonly<Record<string, 'created' | 'unchanged'>>
+}
+
 /** Category of a repo-local VE artifact checked by `checkRepoArtifacts`. */
 export type ArtifactKind =
   | 'run_manifest'
   | 'proposal_queue'
   | 'lesson_stats'
+  | 'role_lessons'
+  | 'repo_lessons'
   | 'draft_state'
   | 'external_review'
 
@@ -859,10 +1055,20 @@ export interface ArtifactValidationIssue {
   readonly hint?: string
 }
 
+/** Partition of repo-local VE artifact issues into actor-actionable vs deferred to other owners. */
+export interface ArtifactIssuesPartition {
+  /** Issues the acting role is authorized and required to remediate. */
+  readonly actionable: readonly ArtifactValidationIssue[]
+  /** Issues owned by other roles that must be handed off without overreach or blocking. */
+  readonly deferredToOtherOwners: readonly ArtifactValidationIssue[]
+}
+
 /** Options for strictly read-only, lock-free repo-local artifact validation. */
 export interface CheckRepoArtifactsOptions {
   /** Optional single-segment run ID under `.memory/DEGRADED_REVIEW/<runId>/` to scope the check. */
   readonly runId?: string
+  /** Optional workflow stage gate to enforce (requires `runId`). */
+  readonly stage?: WorkflowStageId
   /** When `runId` is specified, also include `.memory/ve/pending_global_backprop.jsonl`. */
   readonly includeProposals?: boolean
 }
@@ -875,6 +1081,8 @@ export interface RepoArtifactsCheckResult {
   readonly repoRoot: string
   /** Scoped run identifier when `options.runId` was provided. */
   readonly runId?: string
+  /** Validated workflow stage gate identifier when `options.stage` was provided and valid. */
+  readonly stage?: WorkflowStageId
   /** Total number of repo-local artifacts inspected. */
   readonly checkedCount: number
   /** Structured validation issues (empty when `ok === true`). */

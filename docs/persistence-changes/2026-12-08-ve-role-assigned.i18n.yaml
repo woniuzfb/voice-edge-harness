@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-12-08-ve-role-assigned.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/persistence-changes/2026-12-08-ve-role-assigned.md
+/:
+  en: 3d5a424ae7d7e46b
+  zh: c22a8e4a62d8cc1a
+/2026-12-08-ve-role-assigned:
+  en: 0f3d116da8aac1c8
+  zh: 34a418d9474c9c79
+/2026-12-08-ve-role-assigned/summary:
+  en: 95dd2880c4dc9705
+  zh: 7b8c2325a04a8e92
+/2026-12-08-ve-role-assigned/table-of-contents:
+  en: 6cf314a069ceb451
+  zh: 9adff678e9ecab3b
+/2026-12-08-ve-role-assigned/declaration:
+  en: 6907136f28e48c90
+  zh: 02f8298485f3d8e7
+/2026-12-08-ve-role-assigned/compatibility:
+  en: dfabb7d2d18ec351
+  zh: a875cc96ddd161f4
+/2026-12-08-ve-role-assigned/verification:
+  en: b2b6ac7f2daf183d
+  zh: ffb9430d7f3d5d62
+/2026-12-08-ve-role-assigned/dev-note:
+  en: b75c8458928b72b9
+  zh: 003ba4e17b4b5269

@@ -159,7 +159,7 @@ describe('web e2e: /ve command status', () => {
     await input.fill('/ve status')
     await input.press('Enter')
     await page.getByText(/VE Status \(read-only\)/).waitFor({ timeout: 10_000 })
-    await page.getByText(/Seed Version: 2\.10\.0/).waitFor({ timeout: 10_000 })
+    await page.getByText(/Seed Version: 2\.14\.0/).waitFor({ timeout: 10_000 })
     expect(existsSync(join(vehHomeDir, 've', 'meta.json'))).toBe(true)
     expect(existsSync(join(vehHomeDir, 've', 'workspaces.json'))).toBe(false)
     expect(existsSync(join(scaffold.workspaceCwd, '.memory'))).toBe(false)
@@ -185,4 +185,124 @@ describe('web e2e: /ve command status', () => {
       'session.v3.jsonl', 've-status.expected.md',
     ])
   })
+})
+
+describe.skipIf(MODE === 'record')('web e2e: /ve commands on blank sessions', () => {
+  let scaffold: WebScaffoldHandle
+  let browser: Browser
+  let page: Page
+  let tripwire: ConsoleTripwire
+  let isolatedRoot: string
+  let vehHomeDir: string
+  let previousVehHome: string | undefined
+  let previousGitCeiling: string | undefined
+
+  beforeAll(async () => {
+    isolatedRoot = mkdtempSync(join(tmpdir(), 've-command-blank-e2e-'))
+    vehHomeDir = join(isolatedRoot, 'veh-home')
+    previousVehHome = process.env.VEH_HOME
+    previousGitCeiling = process.env.GIT_CEILING_DIRECTORIES
+    process.env.VEH_HOME = vehHomeDir
+    const ceilings = [
+      tmpdir(),
+      realpathSync(tmpdir()),
+      isolatedRoot,
+      realpathSync(isolatedRoot),
+      previousGitCeiling,
+    ].filter((value): value is string => Boolean(value))
+    process.env.GIT_CEILING_DIRECTORIES = [...new Set(ceilings)].join(delimiter)
+
+    scaffold = await launchWebScaffold({
+      compareReplaySession: false,
+      replayFixture: FIXTURE,
+      paceMs: 5,
+    })
+    vehHomeDir = join(scaffold.harnessHome, 'veh-home')
+    process.env.VEH_HOME = vehHomeDir
+    browser = await chromium.launch()
+    page = await newEnglishPage(browser)
+    tripwire = watchConsole(page)
+    await page.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+    await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+    await connectFreshWorkspace(page, scaffold.workspaceCwd)
+  }, 120_000)
+
+  afterAll(async () => {
+    await browser?.close()
+    await scaffold?.close()
+    if (previousVehHome === undefined) {
+      delete process.env.VEH_HOME
+    } else {
+      process.env.VEH_HOME = previousVehHome
+    }
+    if (previousGitCeiling === undefined) {
+      delete process.env.GIT_CEILING_DIRECTORIES
+    } else {
+      process.env.GIT_CEILING_DIRECTORIES = previousGitCeiling
+    }
+    if (isolatedRoot) {
+      rmSync(isolatedRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('renders /ve status on a blank session, survives reload, stays read-only, and continues into a normal turn', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-ve-blank-status'))
+    await page.locator('[data-phase="hero"]').first().waitFor({ timeout: 10_000 })
+
+    const input = page.locator('[data-composer-input]').first()
+    await input.waitFor({ timeout: 10_000 })
+    await input.fill('/ve status')
+    await input.press('Enter')
+
+    await page.locator('[data-phase="active"]').first().waitFor({ timeout: 10_000 })
+    await page.getByText(/VE Status \(read-only\)/).waitFor({ timeout: 10_000 })
+    await page.getByText(/Seed Version:/).waitFor({ timeout: 10_000 })
+    expect(existsSync(join(vehHomeDir, 've', 'workspaces.json'))).toBe(false)
+    expect(existsSync(join(scaffold.workspaceCwd, '.memory'))).toBe(false)
+
+    await page.reload({ waitUntil: 'load' })
+    await page.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+    await page.locator('[data-phase="active"]').first().waitFor({ timeout: 10_000 })
+    await page.getByText(/VE Status \(read-only\)/).waitFor({ timeout: 10_000 })
+    await page.getByText(/Seed Version:/).waitFor({ timeout: 10_000 })
+
+    const reloadedInput = page.locator('[data-composer-input]').first()
+    await reloadedInput.waitFor({ timeout: 10_000 })
+    const settled = scaffold.whenTurnSettled()
+    await reloadedInput.fill(PROMPT)
+    await reloadedInput.press('Enter')
+    await settled
+    await page.getByText('LIGHTHOUSE', { exact: true }).waitFor({ timeout: 15_000 })
+
+    expect(tripwire.pageErrors).toEqual([])
+  }, 60_000)
+
+  it('renders bare /ve help and /ve bogus error on blank sessions', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-ve-blank-help-error'))
+    await page.getByRole('button', { name: 'New session', exact: true }).last().click()
+    await page.locator('[data-phase="hero"]').first().waitFor({ timeout: 10_000 })
+
+    const helpInput = page.locator('[data-composer-input]').first()
+    await helpInput.waitFor({ timeout: 10_000 })
+    await helpInput.fill('/ve')
+    await helpInput.press('Escape')
+    await helpInput.press('Enter')
+    await page.locator('[data-phase="active"]').first().waitFor({ timeout: 10_000 })
+    await page.getByText(/\/ve status/).first().waitFor({ timeout: 10_000 })
+
+    const secondWorkspace = mkdtempSync(join(isolatedRoot, 'blank-error-ws-'))
+    await connectFreshWorkspace(page, secondWorkspace)
+    await page.locator('[data-phase="hero"]').first().waitFor({ timeout: 10_000 })
+
+    const errorInput = page.locator('[data-composer-input]').first()
+    await errorInput.waitFor({ timeout: 10_000 })
+    await errorInput.fill('/ve bogus')
+    await errorInput.press('Enter')
+    await page.locator('[data-phase="active"]').first().waitFor({ timeout: 10_000 })
+    const errorCard = page.locator('[data-state="error"]').first()
+    await errorCard.waitFor({ timeout: 10_000 })
+    await expect.poll(() => errorCard.textContent(), { timeout: 10_000 }).toMatch(/Unknown \/ve subcommand "bogus"/)
+
+    expect(tripwire.pageErrors).toEqual([])
+  }, 60_000)
 })

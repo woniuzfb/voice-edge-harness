@@ -2,8 +2,9 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { checkRepoArtifacts, formatRepoArtifactsReport } from '../src/artifacts.ts'
+import { checkRepoArtifacts, formatRepoArtifactsReport, partitionArtifactIssuesForRole } from '../src/artifacts.ts'
 import { validateRunManifest } from '../src/schemas.ts'
+import type { ArtifactValidationIssue } from '../src/types.ts'
 
 const SHA = 'a'.repeat(64)
 const tempDirs: string[] = []
@@ -670,5 +671,476 @@ describe('BUG_REPRO (R2): Proposal queue ownership calibrated to foreman', () =>
     const invalidResult = await checkRepoArtifacts(repo, { runId })
     expect(invalidResult.ok).toBe(false)
     expect(invalidResult.issues.some(i => i.code === 'state_machine_invalid')).toBe(true)
+  })
+})
+
+describe('BUG_REPRO & PRESERVATION (Layer 2 role_lessons): checkRepoArtifacts validates .memory/ve/roles/*', () => {
+  it('accepts valid Layer 2 role directories (lessons.md and ARCHIVE.md both optional), ignores regular .DS_Store, and keeps legacy repos without roles/ at checkedCount 0', async () => {
+    // Legacy repo with only Layer 1 03-lessons.md and no roles/ directory
+    const legacyRepo = await makeTempDir('ve-art-role-legacy-')
+    await mkdir(join(legacyRepo, '.memory', 've'), { recursive: true })
+    await writeFile(join(legacyRepo, '.memory', 've', '03-lessons.md'), '# Layer 1\n', 'utf8')
+    const legacyRes = await checkRepoArtifacts(legacyRepo)
+    expect(legacyRes.ok).toBe(true)
+    expect(legacyRes.checkedCount).toBe(0)
+    expect(legacyRes.issues).toEqual([])
+
+    // Repo with Layer 2 roles/: foreman has both files, impl-lead has only lessons.md, audit-lead has only ARCHIVE.md
+    const repo = await makeTempDir('ve-art-role-valid-')
+    await mkdir(join(repo, '.memory', 've', 'roles', 'foreman'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'roles', 'impl-lead'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', 'roles', '.DS_Store'), 'mac', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', '.DS_Store'), 'mac', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), '# Foreman\n', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'ARCHIVE.md'), '# Foreman Archive\n', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), '# Impl Lead\n', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'ARCHIVE.md'), '# Audit Lead Archive\n', 'utf8')
+
+    const res = await checkRepoArtifacts(repo)
+    expect(res.ok).toBe(true)
+    expect(res.checkedCount).toBe(4)
+    expect(res.issues).toEqual([])
+  })
+
+  it('rejects symlink/non-directory .memory/ve/roles, top-level anomalies, unknown roles, symlink .DS_Store, and role-dir anomalies with accurate owner mapping', async () => {
+    const root = await makeTempDir('ve-art-role-bad-')
+    const outside = join(root, 'outside')
+    await mkdir(outside, { recursive: true })
+    await writeFile(join(outside, 'secret.md'), '# secret\n', 'utf8')
+
+    // 1. .memory/ve/roles is a symlink
+    const repoRolesSym = join(root, 'repo-roles-sym')
+    await mkdir(join(repoRolesSym, '.memory', 've'), { recursive: true })
+    await symlink(outside, join(repoRolesSym, '.memory', 've', 'roles'))
+    const resRolesSym = await checkRepoArtifacts(repoRolesSym)
+    expect(resRolesSym.ok).toBe(false)
+    expect(resRolesSym.checkedCount).toBe(1)
+    expect(resRolesSym.issues[0]).toMatchObject({
+      kind: 'role_lessons',
+      owner: 'foreman',
+      file: '.memory/ve/roles',
+      code: 'path_safety_violation',
+    })
+
+    // 2. .memory/ve/roles is a regular file
+    const repoRolesFile = join(root, 'repo-roles-file')
+    await mkdir(join(repoRolesFile, '.memory', 've'), { recursive: true })
+    await writeFile(join(repoRolesFile, '.memory', 've', 'roles'), 'not-a-dir', 'utf8')
+    const resRolesFile = await checkRepoArtifacts(repoRolesFile)
+    expect(resRolesFile.ok).toBe(false)
+    expect(resRolesFile.checkedCount).toBe(1)
+    expect(resRolesFile.issues[0]).toMatchObject({
+      kind: 'role_lessons',
+      owner: 'foreman',
+      file: '.memory/ve/roles',
+      code: 'path_safety_violation',
+    })
+
+    // 3. Top-level symlink, top-level regular file, symlink .DS_Store, unknown/prototype-key role dirs, and per-role anomalies
+    const repoAnomalies = join(root, 'repo-anomalies')
+    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'foreman', 'nested-dir'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'impl-lead'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'rogue-role'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'toString'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'constructor'), { recursive: true })
+
+    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'roles', '.DS_Store'))
+    await symlink(outside, join(repoAnomalies, '.memory', 've', 'roles', 'sym-role'))
+    await writeFile(join(repoAnomalies, '.memory', 've', 'roles', 'stray.md'), 'stray', 'utf8')
+
+    await writeFile(join(repoAnomalies, '.memory', 've', 'roles', 'foreman', 'extra.md'), 'extra', 'utf8')
+    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'roles', 'impl-lead', '.DS_Store'))
+    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'))
+    await writeFile(join(repoAnomalies, '.memory', 've', 'roles', 'audit-lead', 'unexpected.txt'), 'bad', 'utf8')
+
+    const resAnom = await checkRepoArtifacts(repoAnomalies)
+    expect(resAnom.ok).toBe(false)
+    expect(resAnom.checkedCount).toBe(11)
+
+    const issues = resAnom.issues.filter(i => i.kind === 'role_lessons')
+    expect(issues).toHaveLength(11)
+    expect(issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/.DS_Store', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/sym-role', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/stray.md', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/rogue-role', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/toString', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/constructor', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/foreman/nested-dir', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/foreman/extra.md', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'team_lead', file: '.memory/ve/roles/impl-lead/.DS_Store', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'team_lead', file: '.memory/ve/roles/impl-lead/lessons.md', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/unexpected.txt', code: 'schema_invalid' }),
+    ]))
+
+    // 4. Scoped runId check skips .memory/ve/roles/ and never mixes in role_lessons issues
+    const scopedRunId = '2026-12-07_2209_scoped_run'
+    const scopedRunDir = join(repoAnomalies, '.memory', 'DEGRADED_REVIEW', scopedRunId)
+    await mkdir(scopedRunDir, { recursive: true })
+    await writeFile(join(scopedRunDir, 'manifest.json'), JSON.stringify(makeValidManifest({ run_id: scopedRunId })), 'utf8')
+    const scopedRes = await checkRepoArtifacts(repoAnomalies, { runId: scopedRunId })
+    expect(scopedRes.ok).toBe(true)
+    expect(scopedRes.checkedCount).toBe(1)
+    expect(scopedRes.issues).toEqual([])
+  })
+
+  it('BUG_REPRO (Oracle 5): partitionArtifactIssuesForRole cleanly eliminates role_lessons ownership deadlocks across foreman, team_lead, and audit_team_lead', () => {
+    const mixedIssues: readonly ArtifactValidationIssue[] = [
+      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/rogue-role', code: 'schema_invalid', message: 'unknown role dir' },
+      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/foreman/extra.md', code: 'schema_invalid', message: 'foreman extra' },
+      { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra.md', code: 'schema_invalid', message: 'impl-lead extra' },
+      { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/lessons.md', code: 'path_safety_violation', message: 'impl-lead symlink' },
+      { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra.md', code: 'schema_invalid', message: 'audit-lead extra' },
+      { kind: 'run_manifest', owner: 'team_lead', file: '.memory/DEGRADED_REVIEW/r1/manifest.json', code: 'schema_invalid', message: 'bad manifest' },
+      { kind: 'lesson_stats', owner: 'team_lead', file: '.memory/ve/03-lessons.stats.json', code: 'invalid_json', message: 'bad stats' },
+      { kind: 'proposal_queue', owner: 'foreman', file: '.memory/ve/pending_global_backprop.jsonl', code: 'invalid_json', message: 'bad prop' },
+      { kind: 'draft_state', owner: 'foreman', file: '.memory/foreman/drafts/d1/state.json', code: 'schema_invalid', message: 'bad draft' },
+      { kind: 'external_review', owner: 'audit_team_lead', file: '.memory/foreman/drafts/d1/reviews/r1.json', code: 'schema_invalid', message: 'bad review' },
+    ]
+
+    const foremanPart = partitionArtifactIssuesForRole(mixedIssues, 'foreman')
+    expect(foremanPart.actionable.map(i => i.file)).toEqual([
+      '.memory/ve/roles/rogue-role',
+      '.memory/ve/roles/foreman/extra.md',
+      '.memory/DEGRADED_REVIEW/r1/manifest.json',
+      '.memory/ve/03-lessons.stats.json',
+      '.memory/ve/pending_global_backprop.jsonl',
+      '.memory/foreman/drafts/d1/state.json',
+      '.memory/foreman/drafts/d1/reviews/r1.json',
+    ])
+    expect(foremanPart.deferredToOtherOwners.map(i => i.file)).toEqual([
+      '.memory/ve/roles/impl-lead/extra.md',
+      '.memory/ve/roles/impl-lead/lessons.md',
+      '.memory/ve/roles/audit-lead/extra.md',
+    ])
+
+    const teamLeadPart = partitionArtifactIssuesForRole(mixedIssues, 'team_lead')
+    expect(teamLeadPart.actionable.map(i => i.file)).toEqual([
+      '.memory/ve/roles/impl-lead/extra.md',
+      '.memory/ve/roles/impl-lead/lessons.md',
+      '.memory/DEGRADED_REVIEW/r1/manifest.json',
+      '.memory/ve/03-lessons.stats.json',
+      '.memory/ve/pending_global_backprop.jsonl',
+    ])
+    expect(teamLeadPart.actionable.some(i => i.kind === 'draft_state' || i.kind === 'external_review')).toBe(false)
+    expect(teamLeadPart.deferredToOtherOwners.map(i => i.file)).toEqual([
+      '.memory/ve/roles/rogue-role',
+      '.memory/ve/roles/foreman/extra.md',
+      '.memory/ve/roles/audit-lead/extra.md',
+      '.memory/foreman/drafts/d1/state.json',
+      '.memory/foreman/drafts/d1/reviews/r1.json',
+    ])
+
+    const auditLeadPart = partitionArtifactIssuesForRole(mixedIssues, 'audit_team_lead')
+    expect(auditLeadPart.actionable.map(i => i.file)).toEqual([
+      '.memory/ve/roles/audit-lead/extra.md',
+      '.memory/foreman/drafts/d1/reviews/r1.json',
+    ])
+    expect(auditLeadPart.deferredToOtherOwners).toHaveLength(8)
+  })
+})
+
+describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .bak detection, and audit batch checks', () => {
+  async function writeNonEmpty(filePath: string, content = '# ok\n'): Promise<void> {
+    await mkdir(join(filePath, '..'), { recursive: true })
+    await writeFile(filePath, content, 'utf8')
+  }
+
+  function makeDualReview(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      review_round_id: 'dr-1',
+      phase: 'milestone_a',
+      round: 1,
+      reviewer_a: 'rev-a',
+      reviewer_b: 'rev-b',
+      focus_a: 'arch',
+      focus_b: 'security',
+      mode: 'swapped_focus',
+      swapped_focus_completed: true,
+      small_scope_exemption: null,
+      is_fresh_pair: false,
+      p0_count: 0,
+      p1_count: 0,
+      p2_count: 0,
+      cross_exam_completed: false,
+      report_ref: '.memory/report/run-stage/01_milestone_a_design.md',
+      ...overrides,
+    }
+  }
+
+  it('BUG_REPRO (a): rejects orphan stage without runId and invalid stage enum (omitting stage in result)', async () => {
+    const repo = await makeTempDir('ve-art-stage-req-')
+
+    const orphan = await checkRepoArtifacts(repo, { stage: 'stage_0' })
+    expect(orphan.ok).toBe(false)
+    expect(orphan.stage).toBe('stage_0')
+    expect(orphan.issues[0]?.code).toBe('stage_gate_invalid_request')
+    expect(formatRepoArtifactsReport(orphan)).toContain('stage: stage_0')
+
+    const badEnum = await checkRepoArtifacts(repo, { runId: 'r1', stage: 'stage_bogus' as never })
+    expect(badEnum.ok).toBe(false)
+    expect(badEnum.stage).toBeUndefined()
+    expect('stage' in badEnum).toBe(false)
+    expect(badEnum.issues[0]?.code).toBe('stage_gate_invalid_request')
+  })
+
+  it('BUG_REPRO (a): enforces full 7-stage chain, swapped-focus, kind-phase binding, disk <=120 line check, Fresh-Pair disjointness, stage_4 NOT_RUN vs DEGRADED_FAILED, and stratified terminal outcomes', async () => {
+    const repo = await makeTempDir('ve-art-stage-full-')
+    const runId = 'run-stage'
+    const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const reportDir = join(repo, '.memory', 'report', runId)
+    await mkdir(degradedDir, { recursive: true })
+    await mkdir(reportDir, { recursive: true })
+
+    await writeNonEmpty(join(degradedDir, 'task_contract.frozen.md'))
+    await writeNonEmpty(join(degradedDir, 'compare_protocol.frozen.md'))
+    await writeNonEmpty(join(reportDir, '00_workflow_patch.md'))
+    await writeNonEmpty(join(reportDir, '01_milestone_a_design.md'))
+    await writeNonEmpty(join(reportDir, '02_team_pre_pass.md'))
+    await writeNonEmpty(join(reportDir, '04_compare_team_vs_degraded.md'))
+    await writeNonEmpty(join(reportDir, '06_finalize.md'))
+
+    const fullValidManifest = {
+      ...makeValidManifest({
+        run_id: runId,
+        lifecycle_state: 'finalized',
+        final_outcome: 'PASS',
+        selected_candidate: 'A',
+        selected_attempt_id: 'att-a1',
+        status: {
+          implementation_status: 'LOCAL_PASS',
+          runtime_verification: 'PASS',
+          ci_verification: 'NOT_REQUESTED',
+          comparison_status: 'VALID',
+        },
+        attempts: [{
+          attempt_id: 'att-a1',
+          candidate: 'A',
+          parent_attempt_id: null,
+          tree_sha256: SHA,
+          pre_pass_report: null,
+          changes: [{ op: 'modify', path: 'src/a.ts', entry_type: 'file', mode: '0644', size_bytes: 10, sha256: SHA }],
+        }],
+        comparisons: [{ comparison_id: 'cmp-1', verdict: 'ADOPT_A', evidence_gap: false }],
+      }),
+      dual_reviews: [
+        makeDualReview({ review_round_id: 'dr-m1', phase: 'milestone_a', report_ref: `.memory/report/${runId}/01_milestone_a_design.md` }),
+        makeDualReview({ review_round_id: 'dr-s3-init', phase: 'stage_3_initial', is_fresh_pair: false, p1_count: 1, cross_exam_completed: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
+        makeDualReview({ review_round_id: 'dr-s3-fp', phase: 'stage_3_fresh_pair', reviewer_a: 'fresh-a', reviewer_b: 'fresh-b', is_fresh_pair: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
+        makeDualReview({ review_round_id: 'dr-s4', phase: 'stage_4_compare', report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md` }),
+      ],
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-08T00:02:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-08T00:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-init', 'dr-s3-fp'] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-08T00:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-08T00:05:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+      ],
+    }
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify(fullValidManifest, null, 2), 'utf8')
+
+    // Full chain passes for both explicit stage_6_finalize and automatic finalized check
+    const passStage6 = await checkRepoArtifacts(repo, { runId, stage: 'stage_6_finalize' })
+    expect(passStage6.ok).toBe(true)
+    expect(passStage6.stage).toBe('stage_6_finalize')
+    expect(formatRepoArtifactsReport(passStage6)).toContain(`(run: ${runId}, stage: stage_6_finalize)`)
+
+    // Mutation 1: missing swapped_focus_completed -> dual_review_swap_missing
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...fullValidManifest,
+      dual_reviews: [
+        makeDualReview({ review_round_id: 'dr-m1', phase: 'milestone_a', swapped_focus_completed: false, report_ref: `.memory/report/${runId}/01_milestone_a_design.md` }),
+        ...fullValidManifest.dual_reviews.slice(1),
+      ],
+    }, null, 2), 'utf8')
+    const swapMissing = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(swapMissing.ok).toBe(false)
+    expect(swapMissing.issues.some(i => i.code === 'dual_review_swap_missing')).toBe(true)
+
+    // Mutation 2: doc exemption with > 120 lines on disk & kind/phase mismatch -> small_scope_exemption_invalid
+    const longDocRel = `.memory/report/${runId}/long_doc.md`
+    await writeFile(join(repo, longDocRel), Array.from({ length: 125 }, (_, i) => `line ${i + 1}`).join('\n'), 'utf8')
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...fullValidManifest,
+      dual_reviews: [
+        makeDualReview({
+          review_round_id: 'dr-m1',
+          phase: 'milestone_a',
+          mode: 'small_scope_single_round',
+          swapped_focus_completed: false,
+          small_scope_exemption: {
+            kind: 'doc',
+            touches_arch_or_state_machine: false,
+            touches_security_or_schema: false,
+            target_doc_total_lines: 50,
+            evidence_ref: longDocRel,
+          },
+          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+        }),
+        makeDualReview({
+          review_round_id: 'dr-s3-init',
+          phase: 'stage_3_initial',
+          mode: 'small_scope_single_round',
+          swapped_focus_completed: false,
+          small_scope_exemption: {
+            kind: 'doc',
+            touches_arch_or_state_machine: false,
+            touches_security_or_schema: false,
+            target_doc_total_lines: 10,
+            evidence_ref: `.memory/report/${runId}/00_workflow_patch.md`,
+          },
+          report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+        }),
+        ...fullValidManifest.dual_reviews.slice(2),
+      ],
+    }, null, 2), 'utf8')
+    const badExempt = await checkRepoArtifacts(repo, { runId, stage: 'stage_3_pre_pass' })
+    expect(badExempt.ok).toBe(false)
+    expect(badExempt.issues.filter(i => i.code === 'small_scope_exemption_invalid').length).toBeGreaterThanOrEqual(2)
+
+    // Mutation 3: stage_4_compare rejects NOT_RUN, but DEGRADED_FAILED skips compare doc/comparisons/dual_review
+    const passStatus = {
+      implementation_status: 'LOCAL_PASS',
+      runtime_verification: 'PASS',
+      ci_verification: 'NOT_REQUESTED',
+      comparison_status: 'VALID',
+    }
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...fullValidManifest,
+      lifecycle_state: 'active',
+      status: { ...passStatus, comparison_status: 'NOT_RUN' },
+    }, null, 2), 'utf8')
+    const cmpNotRun = await checkRepoArtifacts(repo, { runId, stage: 'stage_4_compare' })
+    expect(cmpNotRun.ok).toBe(false)
+    expect(cmpNotRun.issues.some(i => i.code === 'stage_gate_compare_not_run')).toBe(true)
+
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...fullValidManifest,
+      final_outcome: 'PASS_WITHOUT_DEGRADED',
+      status: { ...passStatus, comparison_status: 'DEGRADED_FAILED' },
+      comparisons: [],
+      dual_reviews: fullValidManifest.dual_reviews.slice(0, 3),
+      stage_gates: fullValidManifest.stage_gates.map(sg =>
+        sg.stage === 'stage_4_compare' ? { ...sg, required_artifacts: [], dual_review_ids: [] } : sg,
+      ),
+    }, null, 2), 'utf8')
+    expect((await checkRepoArtifacts(repo, { runId, stage: 'stage_4_compare' })).ok).toBe(true)
+
+    // Mutation 4: BLOCKED terminal outcome rejects non-contiguous prefix (stage_0 + stage_2 skipping stage_1)
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...fullValidManifest,
+      final_outcome: 'BLOCKED',
+      selected_candidate: 'PENDING',
+      status: { ...passStatus, implementation_status: 'BLOCKED', comparison_status: 'NOT_RUN' },
+      dual_reviews: [],
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_2_milestone_b', passed: false, checked_at: '2026-12-08T00:02:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+    }, null, 2), 'utf8')
+    const blockedGap = await checkRepoArtifacts(repo, { runId, stage: 'stage_6_finalize' })
+    expect(blockedGap.ok).toBe(false)
+    expect(blockedGap.issues.some(i => i.code === 'stage_gate_non_contiguous_prefix')).toBe(true)
+
+    // TEAM_MODE_REQUIRED passes without 06_finalize.md or downstream stages
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...fullValidManifest,
+      final_outcome: 'TEAM_MODE_REQUIRED',
+      selected_candidate: 'PENDING',
+      status: {
+        implementation_status: 'TEAM_MODE_REQUIRED',
+        runtime_verification: 'NOT_REQUESTED',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      comparisons: [],
+      dual_reviews: [],
+      stage_gates: [],
+    }, null, 2), 'utf8')
+    expect((await checkRepoArtifacts(repo, { runId, stage: 'stage_6_finalize' })).ok).toBe(true)
+  })
+
+  it('BUG_REPRO (d): detects stray .memory/ve/*.bak in unscoped full scan as repo_lessons owned by foreman and defers it for team_lead/audit_team_lead', async () => {
+    const repo = await makeTempDir('ve-art-bak-')
+    await mkdir(join(repo, '.memory', 've'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', '03-lessons.md.bak'), 'backup content\n', 'utf8')
+
+    const fullScan = await checkRepoArtifacts(repo)
+    expect(fullScan.ok).toBe(false)
+    const bakIssue = fullScan.issues.find(i => i.code === 'stray_backup_file')
+    expect(bakIssue).toBeDefined()
+    expect(bakIssue?.kind).toBe('repo_lessons')
+    expect(bakIssue?.owner).toBe('foreman')
+    expect(bakIssue?.file).toBe('.memory/ve/03-lessons.md.bak')
+
+    expect(partitionArtifactIssuesForRole(fullScan.issues, 'foreman').actionable).toContainEqual(bakIssue)
+    expect(partitionArtifactIssuesForRole(fullScan.issues, 'team_lead').deferredToOtherOwners).toContainEqual(bakIssue)
+    expect(partitionArtifactIssuesForRole(fullScan.issues, 'audit_team_lead').deferredToOtherOwners).toContainEqual(bakIssue)
+  })
+
+  it('BUG_REPRO (Stage 3 Fresh-Pair P2): rejects 0-line empty doc exemption evidence_ref and unbound stage_gates[].dual_review_ids', async () => {
+    const repo = await makeTempDir('ve-art-p2-rework-')
+    const runId = 'run-stage'
+    const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const reportDir = join(repo, '.memory', 'report', runId)
+    await mkdir(degradedDir, { recursive: true })
+    await mkdir(reportDir, { recursive: true })
+
+    await writeNonEmpty(join(degradedDir, 'task_contract.frozen.md'))
+    await writeNonEmpty(join(degradedDir, 'compare_protocol.frozen.md'))
+    await writeNonEmpty(join(reportDir, '00_workflow_patch.md'))
+    await writeNonEmpty(join(reportDir, '01_milestone_a_design.md'))
+    const emptyDocRel = `.memory/report/${runId}/empty_doc.md`
+    await writeFile(join(repo, emptyDocRel), '', 'utf8')
+
+    // Case 1: 0-line empty doc as exemption evidence_ref -> small_scope_exemption_invalid
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...makeValidManifest({ run_id: runId, lifecycle_state: 'active' }),
+      dual_reviews: [
+        makeDualReview({
+          review_round_id: 'dr-m1-empty',
+          phase: 'milestone_a',
+          mode: 'small_scope_single_round',
+          swapped_focus_completed: false,
+          small_scope_exemption: {
+            kind: 'doc',
+            touches_arch_or_state_machine: false,
+            touches_security_or_schema: false,
+            target_doc_total_lines: 0,
+            evidence_ref: emptyDocRel,
+          },
+          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+        }),
+      ],
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1-empty'] },
+      ],
+    }, null, 2), 'utf8')
+    const emptyRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(emptyRes.ok).toBe(false)
+    expect(emptyRes.issues.some(i => i.code === 'small_scope_exemption_invalid' && i.message.includes('0 lines'))).toBe(true)
+
+    // Case 2: stage_gates["stage_1_milestone_a"].dual_review_ids is [] (does not bind dr-m1) -> stage_gate_dual_review_unbound
+    await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+      ...makeValidManifest({ run_id: runId, lifecycle_state: 'active' }),
+      dual_reviews: [
+        makeDualReview({
+          review_round_id: 'dr-m1',
+          phase: 'milestone_a',
+          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+        }),
+      ],
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: [] },
+      ],
+    }, null, 2), 'utf8')
+    const unboundRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(unboundRes.ok).toBe(false)
+    expect(unboundRes.issues.some(i => i.code === 'stage_gate_dual_review_unbound')).toBe(true)
   })
 })
