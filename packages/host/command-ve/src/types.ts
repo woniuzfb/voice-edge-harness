@@ -781,6 +781,9 @@ export type DraftResumeResult =
     readonly supersededFrom?: string
     readonly archivedExportPath?: string
     readonly importedReviewId?: string
+    readonly basisStale?: boolean
+    readonly driftedBasisFiles?: readonly string[]
+    readonly currentBasisHashes?: Readonly<Record<string, string>>
   }
   | {
     readonly ok: false
@@ -807,6 +810,13 @@ export type FrozenDraftForRunResult =
     readonly exportRelPath: string
     readonly rawExport: string
     readonly canonicalBody: string
+    /**
+     * Executable frozen prompt payload with any outer copy-paste presentation wrapper
+     * (`> 可直接复制使用的 Prompt` / `## 可直接复制使用的 Prompt`, outer `markdown` fence)
+     * and trailing design summary stripped, retaining the top-anchored `VE_FROZEN_PROOF`
+     * block, original separator newline(s), and byte-exact `canonicalBody`.
+     */
+    readonly executablePrompt: string
   }
   | {
     readonly ok: false

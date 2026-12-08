@@ -159,7 +159,7 @@ describe('web e2e: /ve command status', () => {
     await input.fill('/ve status')
     await input.press('Enter')
     await page.getByText(/VE Status \(read-only\)/).waitFor({ timeout: 10_000 })
-    await page.getByText(/Seed Version: 2\.14\.0/).waitFor({ timeout: 10_000 })
+    await page.getByText(/Seed Version: 2\.18\.0/).waitFor({ timeout: 10_000 })
     expect(existsSync(join(vehHomeDir, 've', 'meta.json'))).toBe(true)
     expect(existsSync(join(vehHomeDir, 've', 'workspaces.json'))).toBe(false)
     expect(existsSync(join(scaffold.workspaceCwd, '.memory'))).toBe(false)

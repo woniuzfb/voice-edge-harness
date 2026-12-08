@@ -12,6 +12,8 @@
  * @module @deepseek-ai/dsh-command-ve/next-commands
  */
 
+import { DEFAULT_AUDIT_MAX_ROUNDS } from './cli.ts'
+
 /** Execution session ownership label for a next executable command. */
 export type NextCommandSessionScope = 'current' | 'new'
 
@@ -52,7 +54,7 @@ export interface NextCommandsOptions {
   readonly heading?: string
   /** Whether to include `/ve review` when pending proposals or candidate backprop items exist. */
   readonly includeReview?: boolean
-  /** Optional explicit `--max-rounds` cap when displaying a custom-budget audit command. */
+  /** Optional explicit `--max-rounds` cap for revisable audit commands (defaults to `DEFAULT_AUDIT_MAX_ROUNDS` when omitted or invalid). */
   readonly maxRounds?: number
 }
 
@@ -82,7 +84,10 @@ export function getNextExecutableCommands(
   const locale = options?.locale ?? 'en'
   const draftId = options?.draftId?.trim() || '<draft_id>'
   const includeReview = options?.includeReview === true
-  const maxRounds = options?.maxRounds
+  const rawMaxRounds = options?.maxRounds
+  const effectiveMaxRounds = typeof rawMaxRounds === 'number' && Number.isInteger(rawMaxRounds) && rawMaxRounds > 0
+    ? rawMaxRounds
+    : DEFAULT_AUDIT_MAX_ROUNDS
   const zh = locale === 'zh'
 
   const reviewItem: NextExecutableCommandItem = {
@@ -120,11 +125,11 @@ export function getNextExecutableCommands(
     case 'foreman_draft_ready': {
       const items: NextExecutableCommandItem[] = [
         {
-          command: `/ve run audit ${draftId}`,
+          command: `/ve run audit ${draftId} --max-rounds ${effectiveMaxRounds}`,
           sessionScope: 'new',
           description: zh
-            ? '启动默认可修订外部审查（自动多轮双盲审修订直至 0 P0/P1/P2 收敛）。'
-            : 'Launch default revisable external audit (multi-round blind review & fix until 0 P0/P1/P2).',
+            ? `启动可修订外部审查（最多 ${effectiveMaxRounds} 轮双盲审修订直至 0 P0/P1/P2 收敛）。`
+            : `Launch revisable external audit (up to ${effectiveMaxRounds} dual-review round(s) until 0 P0/P1/P2).`,
         },
         {
           command: `/ve run audit ${draftId} --read-only`,
@@ -134,15 +139,6 @@ export function getNextExecutableCommands(
             : 'Launch strictly read-only external audit (report findings without modifying draft files).',
         },
       ]
-      if (typeof maxRounds === 'number' && Number.isInteger(maxRounds) && maxRounds >= 1) {
-        items.push({
-          command: `/ve run audit ${draftId} --max-rounds ${maxRounds}`,
-          sessionScope: 'new',
-          description: zh
-            ? `启动限定最多 ${maxRounds} 轮双审的可修订外部审查。`
-            : `Launch revisable external audit capped at exactly ${maxRounds} dual-review round(s).`,
-        })
-      }
       items.push(
         {
           command: `/ve check ${draftId}`,
@@ -164,6 +160,13 @@ export function getNextExecutableCommands(
           description: zh
             ? '通过全部 7 项门禁后定稿并导出冻结任务契约至 `.memory/prompt/`。'
             : 'Freeze and export the immutable task prompt to `.memory/prompt/` once all 7 gates pass.',
+        },
+        {
+          command: `/ve run impl ${draftId}`,
+          sessionScope: 'new',
+          description: zh
+            ? '执行 /ve freeze 定稿后，在独立新会话中启动实施 Team Lead 执行该冻结定稿：'
+            : 'After freezing the draft with /ve freeze, start a separate new session to launch Implementation Team Lead:',
         },
       )
       if (includeReview) {
@@ -223,11 +226,11 @@ export function getNextExecutableCommands(
             : 'Resume in Foreman to address the read-only audit findings in a new immutable draft version.',
         },
         {
-          command: `/ve run audit ${draftId}`,
+          command: `/ve run audit ${draftId} --max-rounds ${effectiveMaxRounds}`,
           sessionScope: 'new',
           description: zh
-            ? '在独立新会话启动默认可修订外审，自动闭环修订并完成 Fresh-Pair 验收。'
-            : 'Launch default revisable external audit in a separate new session to fix and close via Fresh-Pair.',
+            ? `在独立新会话启动可修订外审（最多 ${effectiveMaxRounds} 轮），自动闭环修订并完成 Fresh-Pair 验收。`
+            : `Launch revisable external audit (up to ${effectiveMaxRounds} round(s)) in a separate new session to fix and close via Fresh-Pair.`,
         },
         {
           command: `/ve check ${draftId}`,
@@ -244,8 +247,8 @@ export function getNextExecutableCommands(
           command: `/ve resume ${draftId}`,
           sessionScope: 'new',
           description: zh
-            ? '补充人类架构裁决、更新草稿或确认 `BASIS_STALE` 变更。'
-            : 'Record human architectural decisions, revise the draft, or confirm `BASIS_STALE` basis drift.',
+            ? '在 Foreman 会话补充人类架构裁决、修订草稿，或在 `BASIS_STALE` 时自动按最新 VE 模板重定基。'
+            : 'Record human architectural decisions, revise the draft, or automatically rebase §2–§4 to the latest VE templates on `BASIS_STALE`.',
         },
         {
           command: `/ve check ${draftId}`,
@@ -255,11 +258,11 @@ export function getNextExecutableCommands(
             : 'Inspect remaining blockers and all 7 freeze gates (read-only).',
         },
         {
-          command: `/ve run audit ${draftId}`,
+          command: `/ve run audit ${draftId} --max-rounds ${effectiveMaxRounds}`,
           sessionScope: 'new',
           description: zh
-            ? '人类裁决落盘后，在独立新会话重新发起可修订外审闭环。'
-            : 'After recording human decisions, start a fresh revisable external audit in a separate new session.',
+            ? `人类裁决落盘后，在独立新会话重新发起可修订外审闭环（最多 ${effectiveMaxRounds} 轮）。`
+            : `After recording human decisions, start a fresh revisable external audit (up to ${effectiveMaxRounds} round(s)) in a separate new session.`,
         },
       ]
 

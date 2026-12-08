@@ -24,7 +24,7 @@ import {
 import { createDraft } from '../src/drafts.ts'
 import { sha256Hex } from '../src/path-safety.ts'
 import { CONSTITUTION_FILE, ensureSeeds, SEED_VERSION } from '../src/seeds.ts'
-import type { ProposalRecord, RunManifest } from '../src/types.ts'
+import type { DraftState, ProposalRecord, RunManifest } from '../src/types.ts'
 
 const execFileAsync = promisify(execFile)
 const tempDirs: string[] = []
@@ -1230,5 +1230,212 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     const syncedLine = JSON.parse(localQueue.trim()) as ProposalRecord
     expect(syncedLine.status).toBe('merged_global')
     expect(syncedLine.decision_id).toBeTruthy()
+  })
+
+  async function writeDraftStateFixture(
+    repoRoot: string,
+    draftId: string,
+    overrides: {
+      readonly created_at: string
+      readonly updated_at: string
+      readonly status?: DraftState['status']
+      readonly revision?: number
+      readonly basis_status?: DraftState['basis_status']
+    },
+  ): Promise<void> {
+    const draftDir = join(repoRoot, '.memory', 'foreman', 'drafts', draftId)
+    await mkdir(draftDir, { recursive: true })
+    const revision = overrides.revision ?? 1
+    const state: DraftState = {
+      schema_version: 2,
+      draft_id: draftId,
+      task_slug: draftId,
+      status: overrides.status ?? 'DRAFTING',
+      basis_status: overrides.basis_status ?? 'FRESH',
+      revision,
+      current_version_file: `versions/v${String(revision).padStart(3, '0')}.md`,
+      current_version_sha256: SAMPLE_HASH,
+      requirement: `Fixture requirement for ${draftId}`,
+      requirement_sha256: SAMPLE_HASH,
+      attachment_hashes: [],
+      frozen_basis_hashes: {},
+      basis_override_ack: null,
+      effective_lessons_sha256: SAMPLE_HASH,
+      template_sha256: SAMPLE_HASH,
+      open_blockers: [],
+      head_sha: null,
+      created_at: overrides.created_at,
+      updated_at: overrides.updated_at,
+      frozen_export_path: null,
+      frozen_at: null,
+      superseded_by: null,
+      archived_export_path: null,
+      parent_draft_id: null,
+    }
+    await writeFile(join(draftDir, 'state.json'), `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+  }
+
+  it('BUG_REPRO & PRESERVATION (Oracle 1): getVeStatus orders activeDrafts by updated_at descending so a recently revised older draft floats to top with zero disk writes', async () => {
+    const ceiling = await makeTempDir('ve-status-oracle1-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+
+    await writeDraftStateFixture(repo, '2026-12-01_0900_old_revised', {
+      created_at: '2026-12-01T09:00:00.000Z',
+      updated_at: '2026-12-09T01:00:00.000Z',
+      revision: 2,
+    })
+    await writeDraftStateFixture(repo, '2026-12-08_2316_newer', {
+      created_at: '2026-12-08T23:16:00.000Z',
+      updated_at: '2026-12-08T23:16:00.000Z',
+      revision: 1,
+    })
+    await writeDraftStateFixture(repo, '2026-12-05_1430_middle', {
+      created_at: '2026-12-05T14:30:00.000Z',
+      updated_at: '2026-12-05T14:30:00.000Z',
+      revision: 1,
+    })
+
+    const repoBefore = await snapshotTree(repo)
+    const vehBefore = await snapshotTree(vehHome)
+
+    const status = await getVeStatus(repo, env)
+
+    expect(status.activeDrafts.map(d => d.draftId)).toEqual([
+      '2026-12-01_0900_old_revised',
+      '2026-12-08_2316_newer',
+      '2026-12-05_1430_middle',
+    ])
+    expect(await snapshotTree(repo)).toEqual(repoBefore)
+    expect(await snapshotTree(vehHome)).toEqual(vehBefore)
+  })
+
+  it('regression sentinel (Oracle 2): getVeStatus orders activeDrafts by true UTC milliseconds across years, timezone offsets, and second/millisecond precision regardless of directory creation order', async () => {
+    const ceiling = await makeTempDir('ve-status-oracle2-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+
+    // Deliberately create directories out of chronological order
+    await writeDraftStateFixture(repo, '2025-12-31_2359_prev_year', {
+      created_at: '2025-12-31T23:00:00Z',
+      updated_at: '2025-12-31T23:59:59Z',
+    })
+    await writeDraftStateFixture(repo, '2026-12-08_2300_utc_sec', {
+      created_at: '2026-12-08T21:00:00Z',
+      updated_at: '2026-12-08T23:00:00Z',
+    })
+    await writeDraftStateFixture(repo, '2026-12-08_2330_latest_utc', {
+      created_at: '2026-12-08T22:30:00.000Z',
+      updated_at: '2026-12-08T23:30:00.000Z',
+    })
+    await writeDraftStateFixture(repo, '2026-12-09_0700_plus08', {
+      created_at: '2026-12-08T22:00:00.000Z',
+      updated_at: '2026-12-09T07:00:00+08:00',
+    })
+    await writeDraftStateFixture(repo, '2026-12-08_2300_half_sec', {
+      created_at: '2026-12-08T20:00:00.000Z',
+      updated_at: '2026-12-08T23:00:00.500Z',
+    })
+
+    const status = await getVeStatus(repo, env)
+
+    // 23:30:00.000Z > 23:00:00.500Z > 07:00:00+08:00 (=23:00:00.000Z, newer created_at) > 23:00:00Z > 2025-12-31T23:59:59Z
+    expect(status.activeDrafts.map(d => d.draftId)).toEqual([
+      '2026-12-08_2330_latest_utc',
+      '2026-12-08_2300_half_sec',
+      '2026-12-09_0700_plus08',
+      '2026-12-08_2300_utc_sec',
+      '2025-12-31_2359_prev_year',
+    ])
+  })
+
+  it('regression sentinel (Oracle 3): getVeStatus deterministically tie-breaks equal updated_at, tolerates unparseable timestamps without NaN, and skips terminal/corrupted drafts', async () => {
+    const ceiling = await makeTempDir('ve-status-oracle3-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+
+    const tiedUpdatedAt = '2026-12-08T12:00:00.000Z'
+    // Same updated_at: break tie by created_at desc, then draftId desc
+    await writeDraftStateFixture(repo, '2026-12-02_0800_tie_a', {
+      created_at: '2026-12-02T08:00:00.000Z',
+      updated_at: tiedUpdatedAt,
+    })
+    await writeDraftStateFixture(repo, '2026-12-02_0800_tie_b', {
+      created_at: '2026-12-02T08:00:00.000Z',
+      updated_at: tiedUpdatedAt,
+    })
+    await writeDraftStateFixture(repo, '2026-12-06_0900_tie_newer_created', {
+      created_at: '2026-12-06T09:00:00.000Z',
+      updated_at: tiedUpdatedAt,
+    })
+
+    // Unparseable updated_at entries (covering all 4 compareTimestampDesc branches)
+    await writeDraftStateFixture(repo, '2026-12-07_0000_invalid_upd_valid_cre', {
+      created_at: '2026-12-07T00:00:00.000Z',
+      updated_at: 'not-a-timestamp',
+    })
+    await writeDraftStateFixture(repo, '2026-12-01_0000_invalid_both_a', {
+      created_at: 'also-invalid',
+      updated_at: 'bad-timestamp',
+    })
+    await writeDraftStateFixture(repo, '2026-12-01_0000_invalid_both_b', {
+      created_at: 'still-invalid',
+      updated_at: 'another-bad-timestamp',
+    })
+
+    // Terminal drafts (must be excluded)
+    await writeDraftStateFixture(repo, '2026-12-09_0900_superseded', {
+      created_at: '2026-12-09T09:00:00.000Z',
+      updated_at: '2026-12-09T09:00:00.000Z',
+      status: 'SUPERSEDED',
+    })
+    await writeDraftStateFixture(repo, '2026-12-09_0800_closed', {
+      created_at: '2026-12-09T08:00:00.000Z',
+      updated_at: '2026-12-09T08:00:00.000Z',
+      status: 'CLOSED',
+    })
+
+    // Corrupted JSON and invalid schema (must Fail-Soft skip without throwing)
+    await mkdir(join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1000_corrupt_json'), { recursive: true })
+    await writeFile(
+      join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1000_corrupt_json', 'state.json'),
+      '{not-valid-json',
+      'utf8',
+    )
+    await mkdir(join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1001_invalid_schema'), { recursive: true })
+    await writeFile(
+      join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1001_invalid_schema', 'state.json'),
+      JSON.stringify({ schema_version: 99, draft_id: '' }),
+      'utf8',
+    )
+
+    const status = await getVeStatus(repo, env)
+
+    expect(status.activeDrafts.map(d => d.draftId)).toEqual([
+      '2026-12-06_0900_tie_newer_created',
+      '2026-12-02_0800_tie_b',
+      '2026-12-02_0800_tie_a',
+      '2026-12-07_0000_invalid_upd_valid_cre',
+      '2026-12-01_0000_invalid_both_b',
+      '2026-12-01_0000_invalid_both_a',
+    ])
   })
 })

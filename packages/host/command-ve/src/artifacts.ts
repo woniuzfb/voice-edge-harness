@@ -41,15 +41,18 @@ import type {
   ValidatedRunManifest,
   WorkflowStageId,
 } from './types.ts'
+import { formatRepoArtifactsReport } from './validation-format.ts'
+import {
+  ARTIFACT_SHARED_HINTS,
+  COMPARISON_VERDICTS,
+  formatAllowedValues,
+  ROLE_LESSON_ALLOWED_FILE_LIST,
+  ROLE_LESSON_ROLES,
+} from './validation-hints.ts'
 
-const VALID_COMPARISON_VERDICTS: ReadonlySet<unknown> = new Set([
-  'ADOPT_A',
-  'ADOPT_B',
-  'FUSE_BASE_A',
-  'FUSE_BASE_B',
-  'REWORK_REQUIRED',
-  'SKIPPED',
-])
+export { formatRepoArtifactsReport }
+
+const VALID_COMPARISON_VERDICTS: ReadonlySet<unknown> = new Set(COMPARISON_VERDICTS)
 
 const ROLE_LESSON_OWNER_MAP: ReadonlyMap<string, ArtifactOwnerRole> = new Map<string, ArtifactOwnerRole>([
   ['foreman', 'foreman'],
@@ -57,10 +60,7 @@ const ROLE_LESSON_OWNER_MAP: ReadonlyMap<string, ArtifactOwnerRole> = new Map<st
   ['audit-lead', 'audit_team_lead'],
 ])
 
-const ROLE_LESSON_ALLOWED_FILES: ReadonlySet<string> = new Set([
-  'lessons.md',
-  'ARCHIVE.md',
-])
+const ROLE_LESSON_ALLOWED_FILES: ReadonlySet<string> = new Set(ROLE_LESSON_ALLOWED_FILE_LIST)
 
 type MemoryPathInspection =
   | { readonly kind: 'missing' }
@@ -172,6 +172,7 @@ const PRE_FINALIZE_STAGES: readonly WorkflowStageId[] = [
 ] as const
 const MAX_EXEMPTION_DOC_BYTES = 1_048_576
 const MAX_EXEMPTION_DOC_LINES = 120
+const MAX_MILESTONE_A_ROUNDS = 3
 
 type StrictRelPathResult =
   | { readonly ok: true; readonly normalized: string; readonly segments: readonly string[] }
@@ -411,6 +412,18 @@ async function validateManifestDualReviewsAndStageGates(
       })
     }
 
+    if (dr.phase === 'milestone_a' && dr.round > MAX_MILESTONE_A_ROUNDS) {
+      drValid = false
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'team_lead',
+        file: relManifestPath,
+        code: 'dual_review_invalid',
+        message: `${label}: phase "milestone_a" round ${dr.round} exceeds maximum allowed rounds (${MAX_MILESTONE_A_ROUNDS}).`,
+        hint: `Milestone A dual review is strictly capped at <= ${MAX_MILESTONE_A_ROUNDS} rounds (never run round 4); remove invalid round > ${MAX_MILESTONE_A_ROUNDS} records and close within rounds 1..${MAX_MILESTONE_A_ROUNDS}.`,
+      })
+    }
+
     if (dr.mode === 'swapped_focus' && !dr.swapped_focus_completed) {
       drValid = false
       issues.push({
@@ -444,7 +457,7 @@ async function validateManifestDualReviewsAndStageGates(
         file: relManifestPath,
         code: 'dual_review_report_invalid',
         message: `${label}: invalid report_ref "${dr.report_ref}": ${reportCheck.reason}`,
-        hint: `Write a non-empty review report inside .memory/report/${runId}/ or .memory/DEGRADED_REVIEW/${runId}/.`,
+        hint: ARTIFACT_SHARED_HINTS.dualReviewReportInvalid,
       })
     }
 
@@ -541,7 +554,7 @@ async function validateManifestDualReviewsAndStageGates(
           file: relManifestPath,
           code: 'stage_gate_artifact_invalid',
           message: `${label}: invalid required_artifacts entry "${artifactPath}": ${check.reason}`,
-          hint: `Ensure required_artifacts paths are non-empty regular files inside .memory/report/${runId}/ or .memory/DEGRADED_REVIEW/${runId}/.`,
+          hint: ARTIFACT_SHARED_HINTS.stageGateArtifactInvalid,
         })
       }
     }
@@ -601,7 +614,7 @@ async function validateManifestDualReviewsAndStageGates(
         file: relManifestPath,
         code: 'stage_gate_artifact_missing',
         message: `${relManifestPath}: stage "${stageId}" missing/invalid required artifact "${relPath}": ${check.reason}`,
-        hint: `Write a non-empty regular file at ${relPath} before passing ${stageId}.`,
+        hint: ARTIFACT_SHARED_HINTS.stageGateArtifactMissing,
       })
     }
   }
@@ -610,6 +623,7 @@ async function validateManifestDualReviewsAndStageGates(
     stageId: WorkflowStageId,
     phase: DualReviewPhase,
     requireZeroDefects: boolean,
+    allowOpenDefects?: (dr: ManifestDualReviewRecord) => boolean,
   ): readonly ManifestDualReviewRecord[] => {
     const finalRounds = getMaxRoundDualReviewsForPhase(dualReviews, phase)
     if (finalRounds.length === 0) {
@@ -635,7 +649,8 @@ async function validateManifestDualReviewsAndStageGates(
           hint: `Fix dual-review violations on "${dr.review_round_id}" or complete a new valid round.`,
         })
       }
-      if (requireZeroDefects && (dr.p0_count !== 0 || dr.p1_count !== 0 || dr.p2_count !== 0)) {
+      const defectsAllowed = allowOpenDefects?.(dr) === true
+      if (requireZeroDefects && !defectsAllowed && (dr.p0_count !== 0 || dr.p1_count !== 0 || dr.p2_count !== 0)) {
         issues.push({
           kind: 'run_manifest',
           owner: 'team_lead',
@@ -675,7 +690,95 @@ async function validateManifestDualReviewsAndStageGates(
       case 'stage_1_milestone_a': {
         await enforceStage('stage_0')
         await requireScopedFile('stage_1_milestone_a', `.memory/report/${runId}/01_milestone_a_design.md`)
-        requireFinalRoundDualReview('stage_1_milestone_a', 'milestone_a', true)
+        const milestoneARounds = dualReviews.filter(dr => dr.phase === 'milestone_a')
+        const finalRounds = requireFinalRoundDualReview(
+          'stage_1_milestone_a',
+          'milestone_a',
+          true,
+          dr => dr.round === MAX_MILESTONE_A_ROUNDS && dr.is_fresh_pair && dr.cross_exam_completed,
+        )
+        const finalRoundIds = new Set(finalRounds.map(dr => dr.review_round_id))
+
+        for (const dr of milestoneARounds) {
+          if (!finalRoundIds.has(dr.review_round_id) && !validDualReviewIds.has(dr.review_round_id)) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'team_lead',
+              file: relManifestPath,
+              code: 'stage_gate_dual_review_invalid',
+              message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) failed dual-review validation.`,
+              hint: `Ensure earlier milestone_a round "${dr.review_round_id}" satisfies swapped-focus, cross-examination, and <= ${MAX_MILESTONE_A_ROUNDS} round constraints.`,
+            })
+          }
+
+          if (dr.round >= 2) {
+            if (!dr.is_fresh_pair) {
+              issues.push({
+                kind: 'run_manifest',
+                owner: 'team_lead',
+                file: relManifestPath,
+                code: 'stage_gate_fresh_pair_missing',
+                message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) requires is_fresh_pair === true.`,
+                hint: 'Every milestone_a round >= 2 must be executed by a Fresh-Pair (is_fresh_pair: true).',
+              })
+            }
+            const hasValidPrevRound = milestoneARounds.some(
+              prev => prev.round === dr.round - 1 && validDualReviewIds.has(prev.review_round_id),
+            )
+            if (!hasValidPrevRound) {
+              issues.push({
+                kind: 'run_manifest',
+                owner: 'team_lead',
+                file: relManifestPath,
+                code: 'stage_gate_dual_review_missing',
+                message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) is missing a valid predecessor round ${dr.round - 1}.`,
+                hint: `Record a valid milestone_a round ${dr.round - 1} before round ${dr.round} (gapless round progression 1 -> 2 -> 3 is mandatory).`,
+              })
+            }
+          }
+
+          if (dr.is_fresh_pair) {
+            const priorReviewers = new Set<string>()
+            for (const prev of milestoneARounds) {
+              if (prev.round < dr.round) {
+                priorReviewers.add(prev.reviewer_a.trim().toLowerCase())
+                priorReviewers.add(prev.reviewer_b.trim().toLowerCase())
+              }
+            }
+            const curA = dr.reviewer_a.trim().toLowerCase()
+            const curB = dr.reviewer_b.trim().toLowerCase()
+            if (priorReviewers.has(curA) || priorReviewers.has(curB)) {
+              issues.push({
+                kind: 'run_manifest',
+                owner: 'team_lead',
+                file: relManifestPath,
+                code: 'dual_review_fresh_pair_overlap',
+                message: `${relManifestPath}: milestone_a Fresh-Pair "${dr.review_round_id}" (round ${dr.round}) reuses a reviewer from an earlier milestone_a round.`,
+                hint: 'Dispatch two completely fresh reviewers for every milestone_a Fresh-Pair round, disjoint from all prior milestone_a rounds.',
+              })
+            }
+          }
+
+          if (dr.round < MAX_MILESTONE_A_ROUNDS && dr.p0_count + dr.p1_count + dr.p2_count > 0) {
+            const hasLaterValidFreshPair = milestoneARounds.some(
+              later =>
+                later.round > dr.round
+                && later.is_fresh_pair
+                && validDualReviewIds.has(later.review_round_id),
+            )
+            if (!hasLaterValidFreshPair) {
+              issues.push({
+                kind: 'run_manifest',
+                owner: 'team_lead',
+                file: relManifestPath,
+                code: 'stage_gate_fresh_pair_missing',
+                message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) found defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}) but lacks a subsequent valid Fresh-Pair round.`,
+                hint: `After fixing defects in milestone_a round ${dr.round} and passing original-2-reviewer re-review, dispatch a subsequent Fresh-Pair round (round ${dr.round + 1}, is_fresh_pair: true).`,
+              })
+            }
+          }
+        }
+
         requireStagePassedRecord('stage_1_milestone_a')
         return
       }
@@ -803,7 +906,7 @@ async function validateManifestDualReviewsAndStageGates(
               file: relManifestPath,
               code: 'state_machine_invalid',
               message: `${relManifestPath}: ${transition.reason}`,
-              hint: `Align status dimensions, comparisons, and final_outcome in ${relManifestPath} with the VE state machine.`,
+              hint: ARTIFACT_SHARED_HINTS.manifestStateMachineInvalid,
             })
           }
         }
@@ -899,7 +1002,7 @@ async function validateRunDirectory(
         : `manifest.json is missing at ${relManifestPath}.`,
       hint: misplaced
         ? `Move ${misplacedPath} to ${relManifestPath}, fix any Schema v2 violations (integer schema_version=2, nested status object), and re-run ve_check_artifacts.`
-        : `Write a valid Schema v2 manifest.json at ${relManifestPath} and re-run ve_check_artifacts.`,
+        : ARTIFACT_SHARED_HINTS.manifestMissingClean,
     })
     return 1
   }
@@ -911,7 +1014,7 @@ async function validateRunDirectory(
       file: inspected.relPath,
       code: 'path_safety_violation',
       message: `Unsafe or non-regular file at ${relManifestPath} (symlinks and directories are forbidden).`,
-      hint: `Replace ${relManifestPath} with a regular UTF-8 JSON file conforming to manifest.schema.json.`,
+      hint: ARTIFACT_SHARED_HINTS.manifestPathSafety,
     })
     return 1
   }
@@ -926,7 +1029,7 @@ async function validateRunDirectory(
         file: relManifestPath,
         code: 'invalid_json',
         message: err,
-        hint: `Repair JSON syntax in ${relManifestPath} and re-run ve_check_artifacts.`,
+        hint: ARTIFACT_SHARED_HINTS.manifestInvalidJson,
       })
     }
     return 1
@@ -941,7 +1044,7 @@ async function validateRunDirectory(
         file: relManifestPath,
         code: 'schema_invalid',
         message: err,
-        hint: `Update ${relManifestPath} to satisfy manifest.schema.json (integer schema_version=2, nested status object, no unknown keys) and re-run ve_check_artifacts.`,
+        hint: ARTIFACT_SHARED_HINTS.manifestSchemaInvalid,
       })
     }
     return 1
@@ -964,7 +1067,7 @@ async function validateRunDirectory(
         file: relManifestPath,
         code: 'state_machine_invalid',
         message: `${relManifestPath}: ${transition.reason}`,
-        hint: `Align status dimensions, comparisons, and final_outcome in ${relManifestPath} with the VE state machine and re-run ve_check_artifacts.`,
+        hint: ARTIFACT_SHARED_HINTS.manifestStateMachineInvalid,
       })
     }
   }
@@ -999,7 +1102,7 @@ async function checkProposalQueue(
       file: inspected.relPath,
       code: 'path_safety_violation',
       message: `Unsafe or non-regular file at ${relPath} (symlinks and directories are forbidden).`,
-      hint: `Ensure ${relPath} is a regular UTF-8 JSONL file inside the repository.`,
+      hint: ARTIFACT_SHARED_HINTS.proposalPathSafety,
     })
     return 1
   }
@@ -1018,7 +1121,7 @@ async function checkProposalQueue(
       code: isJsonError ? 'invalid_json' : 'schema_invalid',
       message: warning,
       line: lineNumber,
-      hint: `Fix the malformed JSONL record in ${relPath} so every line matches ProposalRecord (prop_id, run_id, target_file, summary, patch, status).`,
+      hint: ARTIFACT_SHARED_HINTS.proposalInvalidJsonl,
     })
   }
 
@@ -1067,7 +1170,7 @@ async function checkLessonStats(
       file: inspected.relPath,
       code: 'path_safety_violation',
       message: `Unsafe or non-regular file at ${relPath} (symlinks and directories are forbidden).`,
-      hint: `Ensure ${relPath} is a regular UTF-8 JSON file inside the repository.`,
+      hint: ARTIFACT_SHARED_HINTS.lessonStatsPathSafety,
     })
     return 1
   }
@@ -1082,7 +1185,7 @@ async function checkLessonStats(
         file: relPath,
         code: 'invalid_json',
         message: err,
-        hint: `Repair JSON syntax in ${relPath} and re-run ve_check_artifacts.`,
+        hint: ARTIFACT_SHARED_HINTS.lessonStatsInvalidJson,
       })
     }
     return 1
@@ -1097,7 +1200,7 @@ async function checkLessonStats(
         file: relPath,
         code: 'schema_invalid',
         message: err,
-        hint: `Update ${relPath} to match LessonStatsFile v2 (schema_version=2, aggregated_run_ids, lessons) and re-run ve_check_artifacts.`,
+        hint: ARTIFACT_SHARED_HINTS.lessonStatsSchemaInvalid,
       })
     }
   }
@@ -1126,7 +1229,7 @@ async function checkRepoLessonsArtifacts(
         file: relPath,
         code: 'path_safety_violation',
         message: `Stray symlink backup file in .memory/ve/ root is forbidden: ${relPath}.`,
-        hint: `Remove ${relPath}; store backups strictly inside .memory/ve/history/.`,
+        hint: ARTIFACT_SHARED_HINTS.strayBackupSymlink,
       })
       continue
     }
@@ -1136,7 +1239,7 @@ async function checkRepoLessonsArtifacts(
       file: relPath,
       code: 'stray_backup_file',
       message: `Stray .bak file detected in .memory/ve/ root: ${relPath}.`,
-      hint: `Move ${relPath} into .memory/ve/history/ or remove it after verifying .memory/ve/03-lessons.md is intact.`,
+      hint: ARTIFACT_SHARED_HINTS.strayBackupFile,
     })
   }
   return checked
@@ -1178,7 +1281,7 @@ async function checkRoleLessons(
         file: `.memory/ve/roles/${entry}`,
         code: 'path_safety_violation',
         message: `Unsafe or non-directory entry under .memory/ve/roles: .memory/ve/roles/${entry}.`,
-        hint: 'Remove symlinks and non-directory files under .memory/ve/roles/; keep only foreman/, impl-lead/, and audit-lead/ directories.',
+        hint: ARTIFACT_SHARED_HINTS.roleLessonsUnsafeDirEntry,
       })
       continue
     }
@@ -1191,8 +1294,8 @@ async function checkRoleLessons(
         owner: 'foreman',
         file: `.memory/ve/roles/${entry}`,
         code: 'schema_invalid',
-        message: `Unknown role directory under .memory/ve/roles: "${entry}".`,
-        hint: 'Keep only known role directories under .memory/ve/roles/ (foreman, impl-lead, audit-lead).',
+        message: `Unknown role directory under .memory/ve/roles: "${entry}". ${formatAllowedValues(ROLE_LESSON_ROLES)}`,
+        hint: ARTIFACT_SHARED_HINTS.roleLessonsUnknownRole,
       })
       continue
     }
@@ -1216,7 +1319,7 @@ async function checkRoleLessons(
           file: fileRelPath,
           code: 'path_safety_violation',
           message: `Unsafe or non-regular entry at ${fileRelPath} (symlinks and subdirectories are forbidden).`,
-          hint: `Ensure ${fileRelPath} is a regular UTF-8 Markdown file (lessons.md or ARCHIVE.md).`,
+          hint: ARTIFACT_SHARED_HINTS.roleLessonsUnsafeFile,
         })
         continue
       }
@@ -1226,8 +1329,8 @@ async function checkRoleLessons(
           owner,
           file: fileRelPath,
           code: 'schema_invalid',
-          message: `Unexpected file under role lessons directory: ${fileRelPath}.`,
-          hint: `Keep only lessons.md and ARCHIVE.md under .memory/ve/roles/${entry}/.`,
+          message: `Unexpected file under role lessons directory: ${fileRelPath}. ${formatAllowedValues(ROLE_LESSON_ALLOWED_FILE_LIST)}`,
+          hint: ARTIFACT_SHARED_HINTS.roleLessonsUnexpectedFile,
         })
       }
     }
@@ -1288,7 +1391,7 @@ async function checkForemanDrafts(
         file: stateRelPath,
         code: 'draft_state_missing',
         message: `Foreman draft directory is missing state.json at ${stateRelPath}.`,
-        hint: `Restore or repair ${stateRelPath} to match draft-state.schema.json.`,
+        hint: ARTIFACT_SHARED_HINTS.draftStateMissing,
       })
     } else if (stateInspected.kind !== 'ok' || !stateInspected.stats.isFile()) {
       issues.push({
@@ -1297,7 +1400,7 @@ async function checkForemanDrafts(
         file: stateInspected.relPath,
         code: 'path_safety_violation',
         message: `Unsafe or non-regular file at ${stateRelPath}.`,
-        hint: `Ensure ${stateRelPath} is a regular UTF-8 JSON file.`,
+        hint: ARTIFACT_SHARED_HINTS.draftStatePathSafety,
       })
     } else {
       const rawState = await readFile(stateInspected.absPath, 'utf8')
@@ -1310,7 +1413,7 @@ async function checkForemanDrafts(
             file: stateRelPath,
             code: 'invalid_json',
             message: err,
-            hint: `Repair JSON syntax in ${stateRelPath} and re-run ve_check_artifacts.`,
+            hint: ARTIFACT_SHARED_HINTS.draftStateInvalidJson,
           })
         }
       } else {
@@ -1323,7 +1426,7 @@ async function checkForemanDrafts(
               file: stateRelPath,
               code: 'schema_invalid',
               message: err,
-              hint: `Repair ${stateRelPath} to match draft-state.schema.json and re-run ve_check_artifacts.`,
+              hint: ARTIFACT_SHARED_HINTS.draftStateSchemaInvalid,
             })
           }
         } else {
@@ -1347,7 +1450,7 @@ async function checkForemanDrafts(
         file: reviewsDir.relPath,
         code: 'path_safety_violation',
         message: `Unsafe or non-directory path at .memory/foreman/drafts/${draftId}/reviews.`,
-        hint: `Ensure .memory/foreman/drafts/${draftId}/reviews is a real directory.`,
+        hint: ARTIFACT_SHARED_HINTS.externalReviewDirPathSafety,
       })
       continue
     }
@@ -1371,7 +1474,7 @@ async function checkForemanDrafts(
           file: reviewRelPath,
           code: 'path_safety_violation',
           message: `Unsafe or non-regular review file at ${reviewRelPath}.`,
-          hint: `Ensure ${reviewRelPath} is a regular UTF-8 JSON file.`,
+          hint: ARTIFACT_SHARED_HINTS.externalReviewPathSafety,
         })
         continue
       }
@@ -1385,7 +1488,7 @@ async function checkForemanDrafts(
             file: reviewRelPath,
             code: 'invalid_json',
             message: err,
-            hint: `Repair JSON syntax in ${reviewRelPath} and re-run ve_check_artifacts.`,
+            hint: ARTIFACT_SHARED_HINTS.externalReviewInvalidJson,
           })
         }
         continue
@@ -1399,7 +1502,7 @@ async function checkForemanDrafts(
             file: reviewRelPath,
             code: 'schema_invalid',
             message: err,
-            hint: `Update ${reviewRelPath} to match ExternalReviewRecord schema and re-run ve_check_artifacts.`,
+            hint: ARTIFACT_SHARED_HINTS.externalReviewSchemaInvalid,
           })
         }
       } else {
@@ -1418,7 +1521,7 @@ async function checkForemanDrafts(
         file: violation.sourceLabel,
         code: violation.code,
         message: violation.message,
-        hint: 'Fix cross-round audit batch invariants (--max-rounds, fresh_pair, and escalation stop_reason) and re-run ve_check_artifacts.',
+        hint: ARTIFACT_SHARED_HINTS.externalReviewBatchInvalid,
       })
     }
   }
@@ -1458,8 +1561,8 @@ export async function checkRepoArtifacts(
         owner: 'team_lead',
         file: '.memory/DEGRADED_REVIEW',
         code: 'stage_gate_invalid_request',
-        message: `Invalid stage "${String(options.stage)}": must be one of ${WORKFLOW_STAGE_IDS.join(' | ')}.`,
-        hint: `Pass a valid WorkflowStageId (${WORKFLOW_STAGE_IDS.join(', ')}) together with run_id.`,
+        message: `Invalid stage "${String(options.stage)}". ${formatAllowedValues(WORKFLOW_STAGE_IDS)}`,
+        hint: 'Pass one of the allowed WorkflowStageId values together with a non-empty run_id.',
       })
       return {
         ok: false,
@@ -1603,30 +1706,6 @@ export async function checkRepoArtifacts(
     checkedCount,
     issues,
   }
-}
-
-/**
- * Format a `RepoArtifactsCheckResult` into a structured human- and agent-readable report.
- *
- * @param result - Result returned by `checkRepoArtifacts`.
- * @returns Single-line `PASS` or multiline `FAILED` report with file paths, owners, and hints.
- */
-export function formatRepoArtifactsReport(result: RepoArtifactsCheckResult): string {
-  const scopeParts: string[] = []
-  if (result.runId !== undefined) scopeParts.push(`run: ${result.runId}`)
-  if (result.stage !== undefined) scopeParts.push(`stage: ${result.stage}`)
-  const scope = scopeParts.length > 0 ? ` (${scopeParts.join(', ')})` : ''
-  if (result.ok) {
-    return `VE Repo Artifacts Check PASSED for ${result.repoRoot}${scope}: ${result.checkedCount} artifact(s) checked, 0 issue(s).`
-  }
-  return [
-    `VE Repo Artifacts Check FAILED for ${result.repoRoot}${scope} (${result.issues.length} issue(s) across ${result.checkedCount} artifact(s)):`,
-    ...result.issues.map((issue) => {
-      const location = issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file
-      const hintSuffix = issue.hint !== undefined ? ` Fix: ${issue.hint}` : ''
-      return `- [${issue.owner}/${issue.code}] ${location}: ${issue.message}${hintSuffix}`
-    }),
-  ].join('\n')
 }
 
 /**

@@ -31,6 +31,48 @@ import type {
   WorkflowStageId,
   WorkspaceRegistryFile,
 } from './types.ts'
+import {
+  AUDIT_MODES,
+  BASIS_STATUSES,
+  CANDIDATE_KINDS,
+  COMPARISON_STATUSES,
+  DECISION_KINDS,
+  DEFERRED_STATUSES,
+  DRAFT_STATUSES,
+  DUAL_REVIEW_ALLOWED_KEY_LIST,
+  DUAL_REVIEW_MODES,
+  DUAL_REVIEW_PHASES,
+  EARLY_ESCALATION_STOP_REASONS,
+  EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEY_LIST,
+  FINAL_OUTCOMES,
+  FINDING_STATUSES,
+  formatAllowedKeys,
+  formatAllowedValues,
+  IMPLEMENTATION_STATUSES,
+  JOURNAL_STAGES,
+  LESSON_ALLOWED_KEY_LIST,
+  LESSON_OUTCOMES,
+  LIFECYCLE_STATES,
+  MANIFEST_ALLOWED_KEY_LIST,
+  MANIFEST_STATUS_ALLOWED_KEY_LIST,
+  PROPOSAL_STATUSES,
+  READ_ONLY_STOP_REASONS,
+  REVISABLE_ESCALATION_STOP_REASONS,
+  REVISABLE_STOP_REASONS,
+  REVIEW_KINDS,
+  REVIEW_SEVERITIES,
+  REVIEW_VERDICTS,
+  SMALL_SCOPE_EXEMPTION_ALLOWED_KEY_LIST,
+  SMALL_SCOPE_EXEMPTION_KINDS,
+  STAGE_GATE_ALLOWED_KEY_LIST,
+  STOP_REASONS,
+  TARGET_STATES,
+  TERMINAL_DECISIONS,
+  VERIFICATION_STATUSES,
+  WORKFLOW_STAGE_IDS,
+} from './validation-hints.ts'
+
+export { WORKFLOW_STAGE_IDS } from './validation-hints.ts'
 
 /** Standard validation result for runtime schema checks. */
 export type ValidationResult<T> =
@@ -63,111 +105,32 @@ export type ManifestForStats = Pick<
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/u
 
-const VALID_PROPOSAL_STATUSES: ReadonlySet<unknown> = new Set([
-  'unreviewed',
-  'merged_global',
-  'local_only',
-  'rejected',
-  'deferred',
-])
-const VALID_LIFECYCLE_STATES: ReadonlySet<unknown> = new Set(['active', 'finalized'])
-const VALID_LESSON_OUTCOMES: ReadonlySet<unknown> = new Set([
-  'NOT_APPLICABLE',
-  'EFFECTIVE',
-  'INEFFECTIVE',
-  'HARMFUL',
-])
-const VALID_DECISION_KINDS: ReadonlySet<unknown> = new Set([
-  'merged_global',
-  'local_only',
-  'rejected',
-  'deferred',
-])
-const VALID_TERMINAL_DECISIONS: ReadonlySet<unknown> = new Set([
-  'merged_global',
-  'local_only',
-  'rejected',
-])
-const VALID_JOURNAL_STAGES: ReadonlySet<unknown> = new Set([
-  'started',
-  'global_applied',
-  'ledger_committed',
-  'source_synced',
-])
-const VALID_DEFERRED_STATUSES: ReadonlySet<unknown> = new Set(['active', 'resolved'])
-const VALID_DRAFT_STATUSES: ReadonlySet<unknown> = new Set([
-  'DRAFTING',
-  'WAITING_USER',
-  'EXTERNAL_REVIEW',
-  'READY_TO_FREEZE',
-  'FROZEN',
-  'SUPERSEDED',
-  'CLOSED',
-])
-const VALID_BASIS_STATUSES: ReadonlySet<unknown> = new Set(['FRESH', 'BASIS_STALE'])
-const VALID_TARGET_STATES: ReadonlySet<unknown> = new Set(['DRAFT', 'FROZEN'])
-const VALID_REVIEW_VERDICTS: ReadonlySet<unknown> = new Set([
-  'READY',
-  'FIX_BEFORE_FREEZE',
-  'SUPERSEDE_AND_REVISE',
-  'PROMPT_HASH_MISMATCH',
-])
-const VALID_REVIEW_SEVERITIES: ReadonlySet<unknown> = new Set(['P0', 'P1', 'P2'])
-const VALID_FINDING_STATUSES: ReadonlySet<unknown> = new Set([
-  'OPEN',
-  'ACCEPTED',
-  'REJECTED',
-  'DEFERRED',
-  'FIXED',
-  'NEEDS_RECONFIRM',
-])
+const VALID_PROPOSAL_STATUSES: ReadonlySet<unknown> = new Set(PROPOSAL_STATUSES)
+const VALID_LIFECYCLE_STATES: ReadonlySet<unknown> = new Set(LIFECYCLE_STATES)
+const VALID_LESSON_OUTCOMES: ReadonlySet<unknown> = new Set(LESSON_OUTCOMES)
+const VALID_DECISION_KINDS: ReadonlySet<unknown> = new Set(DECISION_KINDS)
+const VALID_TERMINAL_DECISIONS: ReadonlySet<unknown> = new Set(TERMINAL_DECISIONS)
+const VALID_JOURNAL_STAGES: ReadonlySet<unknown> = new Set(JOURNAL_STAGES)
+const VALID_DEFERRED_STATUSES: ReadonlySet<unknown> = new Set(DEFERRED_STATUSES)
+const VALID_DRAFT_STATUSES: ReadonlySet<unknown> = new Set(DRAFT_STATUSES)
+const VALID_BASIS_STATUSES: ReadonlySet<unknown> = new Set(BASIS_STATUSES)
+const VALID_TARGET_STATES: ReadonlySet<unknown> = new Set(TARGET_STATES)
+const VALID_REVIEW_VERDICTS: ReadonlySet<unknown> = new Set(REVIEW_VERDICTS)
+const VALID_REVIEW_SEVERITIES: ReadonlySet<unknown> = new Set(REVIEW_SEVERITIES)
+const VALID_FINDING_STATUSES: ReadonlySet<unknown> = new Set(FINDING_STATUSES)
 
-const VALID_IMPLEMENTATION_STATUSES: ReadonlySet<unknown> = new Set([
-  'IN_PROGRESS',
-  'TEAM_MODE_REQUIRED',
-  'LOCAL_PASS',
-  'BLOCKED',
-  'HUMAN_DECISION_REQUIRED',
-])
-const VALID_VERIFICATION_STATUSES: ReadonlySet<unknown> = new Set([
-  'NOT_REQUESTED',
-  'PENDING',
-  'PASS',
-  'FAIL',
-])
-const VALID_COMPARISON_STATUSES: ReadonlySet<unknown> = new Set([
-  'NOT_RUN',
-  'VALID',
-  'BASE_MISMATCH',
-  'EVIDENCE_UNAVAILABLE',
-  'DEGRADED_FAILED',
-  'DEGRADED_PROTOCOL_VIOLATION',
-])
-const VALID_FINAL_OUTCOMES: ReadonlySet<unknown> = new Set([
-  'TEAM_MODE_REQUIRED',
-  'BLOCKED',
-  'HUMAN_DECISION_REQUIRED',
-  'LOCAL_PASS_ONLY',
-  'PASS',
-  'FUSION_C_PASS',
-  'PASS_WITH_BASE_MISMATCH',
-  'PASS_WITHOUT_DEGRADED',
-  'PASS_WITH_EVIDENCE_WAIVER',
-  'FUSION_C_PASS_WITH_EVIDENCE_WAIVER',
-])
-const VALID_CANDIDATE_KINDS: ReadonlySet<unknown> = new Set(['PENDING', 'A', 'B', "A'", "B'", 'C'])
+const VALID_IMPLEMENTATION_STATUSES: ReadonlySet<unknown> = new Set(IMPLEMENTATION_STATUSES)
+const VALID_VERIFICATION_STATUSES: ReadonlySet<unknown> = new Set(VERIFICATION_STATUSES)
+const VALID_COMPARISON_STATUSES: ReadonlySet<unknown> = new Set(COMPARISON_STATUSES)
+const VALID_FINAL_OUTCOMES: ReadonlySet<unknown> = new Set(FINAL_OUTCOMES)
+const VALID_CANDIDATE_KINDS: ReadonlySet<unknown> = new Set(CANDIDATE_KINDS)
 
 const BASE_TREE_HASH_ALGORITHM = 'sha256-sorted-relpath-type-mode-hash' as const
 
 const PROPOSAL_REQUIRED_STRINGS = ['prop_id', 'run_id', 'target_file', 'summary', 'patch'] as const
 const PROPOSAL_OPTIONAL_STRINGS = ['decision_id', 'source_repo'] as const
 const LESSON_REQUIRED_STRINGS = ['namespaced_id', 'ring', 'origin_sha256'] as const
-const LESSON_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  'namespaced_id',
-  'ring',
-  'origin_sha256',
-  'outcome',
-])
+const LESSON_ALLOWED_KEYS: ReadonlySet<string> = new Set(LESSON_ALLOWED_KEY_LIST)
 const MANIFEST_REQUIRED_STRINGS = [
   'run_id',
   'repo_root',
@@ -176,23 +139,7 @@ const MANIFEST_REQUIRED_STRINGS = [
   'base_head',
   'stage0_tmp_dir',
 ] as const
-const MANIFEST_STATUS_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  'implementation_status',
-  'runtime_verification',
-  'ci_verification',
-  'comparison_status',
-])
-/** Ordered canonical workflow stage identifiers enforced by `ve_check_artifacts`. */
-export const WORKFLOW_STAGE_IDS: readonly WorkflowStageId[] = [
-  'stage_0',
-  'stage_1_milestone_a',
-  'stage_2_milestone_b',
-  'stage_3_pre_pass',
-  'stage_4_compare',
-  'stage_5_rework',
-  'stage_6_finalize',
-] as const
-
+const MANIFEST_STATUS_ALLOWED_KEYS: ReadonlySet<string> = new Set(MANIFEST_STATUS_ALLOWED_KEY_LIST)
 const VALID_WORKFLOW_STAGE_IDS: ReadonlySet<unknown> = new Set(WORKFLOW_STAGE_IDS)
 
 /**
@@ -205,36 +152,9 @@ export function isWorkflowStageId(value: unknown): value is WorkflowStageId {
   return VALID_WORKFLOW_STAGE_IDS.has(value)
 }
 
-const VALID_DUAL_REVIEW_PHASES: ReadonlySet<unknown> = new Set([
-  'milestone_a',
-  'stage_3_initial',
-  'stage_3_fresh_pair',
-  'stage_4_compare',
-  'stage_5_rework',
-  'post_finalize_rework',
-])
-const VALID_DUAL_REVIEW_MODES: ReadonlySet<unknown> = new Set([
-  'swapped_focus',
-  'small_scope_single_round',
-])
-const DUAL_REVIEW_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  'review_round_id',
-  'phase',
-  'round',
-  'reviewer_a',
-  'reviewer_b',
-  'focus_a',
-  'focus_b',
-  'mode',
-  'swapped_focus_completed',
-  'small_scope_exemption',
-  'is_fresh_pair',
-  'p0_count',
-  'p1_count',
-  'p2_count',
-  'cross_exam_completed',
-  'report_ref',
-])
+const VALID_DUAL_REVIEW_PHASES: ReadonlySet<unknown> = new Set(DUAL_REVIEW_PHASES)
+const VALID_DUAL_REVIEW_MODES: ReadonlySet<unknown> = new Set(DUAL_REVIEW_MODES)
+const DUAL_REVIEW_ALLOWED_KEYS: ReadonlySet<string> = new Set(DUAL_REVIEW_ALLOWED_KEY_LIST)
 const DUAL_REVIEW_REQUIRED_STRINGS = [
   'review_round_id',
   'reviewer_a',
@@ -249,51 +169,9 @@ const DUAL_REVIEW_REQUIRED_BOOLEANS = [
   'cross_exam_completed',
 ] as const
 const DUAL_REVIEW_REQUIRED_COUNTS = ['p0_count', 'p1_count', 'p2_count'] as const
-const SMALL_SCOPE_EXEMPTION_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  'kind',
-  'touches_arch_or_state_machine',
-  'touches_security_or_schema',
-  'changed_files',
-  'changed_lines',
-  'target_doc_total_lines',
-  'evidence_ref',
-])
-const STAGE_GATE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  'stage',
-  'passed',
-  'checked_at',
-  'required_artifacts',
-  'dual_review_ids',
-])
-
-const MANIFEST_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  'schema_version',
-  'run_id',
-  'repo_root',
-  'draft_id',
-  'task_prompt',
-  'task_prompt_sha256',
-  'lifecycle_state',
-  'status',
-  'final_outcome',
-  'selected_candidate',
-  'selected_attempt_id',
-  'evidence_waiver_signed',
-  'base_head',
-  'stage0_tmp_dir',
-  'base_tree_hash_algorithm',
-  'base_a_tree_manifest_sha256',
-  'base_b_tree_manifest_sha256',
-  'frozen_contracts',
-  'runtime_meta',
-  'attempts',
-  'comparisons',
-  'verifications',
-  'applied_lessons',
-  'new_proposal_ids',
-  'dual_reviews',
-  'stage_gates',
-])
+const SMALL_SCOPE_EXEMPTION_ALLOWED_KEYS: ReadonlySet<string> = new Set(SMALL_SCOPE_EXEMPTION_ALLOWED_KEY_LIST)
+const STAGE_GATE_ALLOWED_KEYS: ReadonlySet<string> = new Set(STAGE_GATE_ALLOWED_KEY_LIST)
+const MANIFEST_ALLOWED_KEYS: ReadonlySet<string> = new Set(MANIFEST_ALLOWED_KEY_LIST)
 const JOURNAL_REQUIRED_STRINGS = ['decision_id', 'prop_id', 'expected_patch_sha256', 'target_file', 'timestamp'] as const
 const JOURNAL_OPTIONAL_STRINGS = ['next_review_at', 'note'] as const
 const REVIEWED_REQUIRED_STRINGS = ['decision_id', 'prop_id', 'timestamp'] as const
@@ -455,12 +333,17 @@ export function validateProposalRecord(
   sourceLabel: string,
 ): ValidationResult<ProposalRecord> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: proposal record must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [
+        `${sourceLabel}: proposal record must be a JSON object with required fields: prop_id, run_id, target_file, summary, patch, status.`,
+      ],
+    }
   }
   const errors: string[] = []
   checkNonEmptyStrings(raw, PROPOSAL_REQUIRED_STRINGS, sourceLabel, errors)
   if (!VALID_PROPOSAL_STATUSES.has(raw.status)) {
-    errors.push(`${sourceLabel}: field "status" must be a valid proposal status.`)
+    errors.push(`${sourceLabel}: field "status" must be a valid proposal status. ${formatAllowedValues(PROPOSAL_STATUSES)}`)
   }
   checkOptionalStrings(raw, PROPOSAL_OPTIONAL_STRINGS, sourceLabel, errors)
   return errors.length > 0
@@ -474,18 +357,18 @@ function validateAppliedLessonEntry(
   errors: string[],
 ): ManifestAppliedLesson | null {
   if (!isPlainRecord(item)) {
-    errors.push(`${prefix} must be an object.`)
+    errors.push(`${prefix} must be an object. ${formatAllowedKeys(LESSON_ALLOWED_KEY_LIST)}`)
     return null
   }
   const startLen = errors.length
   for (const key of Object.keys(item)) {
     if (!LESSON_ALLOWED_KEYS.has(key)) {
-      errors.push(`${prefix}: unexpected property "${key}".`)
+      errors.push(`${prefix}: unexpected property "${key}". ${formatAllowedKeys(LESSON_ALLOWED_KEY_LIST)}`)
     }
   }
   checkNonEmptyStrings(item, LESSON_REQUIRED_STRINGS, prefix, errors)
   if (!VALID_LESSON_OUTCOMES.has(item.outcome)) {
-    errors.push(`${prefix}: field "outcome" must be NOT_APPLICABLE | EFFECTIVE | INEFFECTIVE | HARMFUL.`)
+    errors.push(`${prefix}: field "outcome" is invalid. ${formatAllowedValues(LESSON_OUTCOMES)}`)
   }
   if (errors.length > startLen) {
     return null
@@ -505,17 +388,17 @@ function validateSmallScopeExemption(
 ): SmallScopeExemptionEvidence | null {
   if (raw === null) return null
   if (!isPlainRecord(raw)) {
-    errors.push(`${prefix} must be an object or null.`)
+    errors.push(`${prefix} must be an object or null. ${formatAllowedKeys(SMALL_SCOPE_EXEMPTION_ALLOWED_KEY_LIST)}`)
     return null
   }
   const startLen = errors.length
   for (const key of Object.keys(raw)) {
     if (!SMALL_SCOPE_EXEMPTION_ALLOWED_KEYS.has(key)) {
-      errors.push(`${prefix}: unexpected property "${key}".`)
+      errors.push(`${prefix}: unexpected property "${key}". ${formatAllowedKeys(SMALL_SCOPE_EXEMPTION_ALLOWED_KEY_LIST)}`)
     }
   }
   if (raw.kind !== 'doc' && raw.kind !== 'code') {
-    errors.push(`${prefix}.kind must be doc | code.`)
+    errors.push(`${prefix}.kind is invalid. ${formatAllowedValues(SMALL_SCOPE_EXEMPTION_KINDS)}`)
   }
   if (typeof raw.touches_arch_or_state_machine !== 'boolean') {
     errors.push(`${prefix}.touches_arch_or_state_machine must be a boolean.`)
@@ -555,24 +438,24 @@ function validateDualReviewEntry(
   errors: string[],
 ): ManifestDualReviewRecord | null {
   if (!isPlainRecord(item)) {
-    errors.push(`${prefix} must be an object.`)
+    errors.push(`${prefix} must be an object. ${formatAllowedKeys(DUAL_REVIEW_ALLOWED_KEY_LIST)}`)
     return null
   }
   const startLen = errors.length
   for (const key of Object.keys(item)) {
     if (!DUAL_REVIEW_ALLOWED_KEYS.has(key)) {
-      errors.push(`${prefix}: unexpected property "${key}".`)
+      errors.push(`${prefix}: unexpected property "${key}". ${formatAllowedKeys(DUAL_REVIEW_ALLOWED_KEY_LIST)}`)
     }
   }
   checkNonEmptyStrings(item, DUAL_REVIEW_REQUIRED_STRINGS, prefix, errors)
   if (!VALID_DUAL_REVIEW_PHASES.has(item.phase)) {
-    errors.push(`${prefix}: field "phase" must be a valid dual review phase.`)
+    errors.push(`${prefix}: field "phase" must be a valid dual review phase. ${formatAllowedValues(DUAL_REVIEW_PHASES)}`)
   }
   if (!isPositiveInt(item.round)) {
     errors.push(`${prefix}: field "round" must be a positive integer.`)
   }
   if (!VALID_DUAL_REVIEW_MODES.has(item.mode)) {
-    errors.push(`${prefix}: field "mode" must be swapped_focus | small_scope_single_round.`)
+    errors.push(`${prefix}: field "mode" is invalid. ${formatAllowedValues(DUAL_REVIEW_MODES)}`)
   }
   for (const field of DUAL_REVIEW_REQUIRED_BOOLEANS) {
     if (typeof item[field] !== 'boolean') {
@@ -618,17 +501,17 @@ function validateStageGateEntry(
   errors: string[],
 ): ManifestStageGateRecord | null {
   if (!isPlainRecord(item)) {
-    errors.push(`${prefix} must be an object.`)
+    errors.push(`${prefix} must be an object. ${formatAllowedKeys(STAGE_GATE_ALLOWED_KEY_LIST)}`)
     return null
   }
   const startLen = errors.length
   for (const key of Object.keys(item)) {
     if (!STAGE_GATE_ALLOWED_KEYS.has(key)) {
-      errors.push(`${prefix}: unexpected property "${key}".`)
+      errors.push(`${prefix}: unexpected property "${key}". ${formatAllowedKeys(STAGE_GATE_ALLOWED_KEY_LIST)}`)
     }
   }
   if (!isWorkflowStageId(item.stage)) {
-    errors.push(`${prefix}: field "stage" must be a valid WorkflowStageId.`)
+    errors.push(`${prefix}: field "stage" must be a valid WorkflowStageId. ${formatAllowedValues(WORKFLOW_STAGE_IDS)}`)
   }
   if (typeof item.passed !== 'boolean') {
     errors.push(`${prefix}: field "passed" must be a boolean.`)
@@ -670,7 +553,12 @@ export function validateManifestForStats(
   sourceLabel: string,
 ): ValidationResult<ManifestForStats> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: manifest must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [
+        `${sourceLabel}: manifest must be a JSON object with schema_version=2, run_id, lifecycle_state, and applied_lessons (when finalized).`,
+      ],
+    }
   }
   const errors: string[] = []
   if (raw.schema_version !== 2) {
@@ -680,7 +568,7 @@ export function validateManifestForStats(
     errors.push(`${sourceLabel}: field "run_id" must be a non-empty string.`)
   }
   if (!VALID_LIFECYCLE_STATES.has(raw.lifecycle_state)) {
-    errors.push(`${sourceLabel}: field "lifecycle_state" must be active | finalized.`)
+    errors.push(`${sourceLabel}: field "lifecycle_state" is invalid. ${formatAllowedValues(LIFECYCLE_STATES)}`)
   }
   const appliedLessons: ManifestAppliedLesson[] = []
   if (raw.lifecycle_state === 'finalized') {
@@ -728,12 +616,17 @@ export function validateRunManifest(
   sourceLabel: string,
 ): ValidationResult<ValidatedRunManifest> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: manifest must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [
+        `${sourceLabel}: manifest must be a JSON object. ${formatAllowedKeys(MANIFEST_ALLOWED_KEY_LIST)}`,
+      ],
+    }
   }
   const errors: string[] = []
   for (const key of Object.keys(raw)) {
     if (!MANIFEST_ALLOWED_KEYS.has(key)) {
-      errors.push(`${sourceLabel}: unexpected property "${key}".`)
+      errors.push(`${sourceLabel}: unexpected property "${key}". ${formatAllowedKeys(MANIFEST_ALLOWED_KEY_LIST)}`)
     }
   }
   if (raw.schema_version !== 2) {
@@ -744,37 +637,37 @@ export function validateRunManifest(
     errors.push(`${sourceLabel}: field "task_prompt_sha256" must be a 64-char lowercase hex SHA-256.`)
   }
   if (!VALID_LIFECYCLE_STATES.has(raw.lifecycle_state)) {
-    errors.push(`${sourceLabel}: field "lifecycle_state" must be active | finalized.`)
+    errors.push(`${sourceLabel}: field "lifecycle_state" is invalid. ${formatAllowedValues(LIFECYCLE_STATES)}`)
   }
 
   if (!isPlainRecord(raw.status)) {
-    errors.push(`${sourceLabel}: field "status" must be an object.`)
+    errors.push(`${sourceLabel}: field "status" must be an object. ${formatAllowedKeys(MANIFEST_STATUS_ALLOWED_KEY_LIST)}`)
   } else {
     const statusPrefix = `${sourceLabel}: status`
     for (const key of Object.keys(raw.status)) {
       if (!MANIFEST_STATUS_ALLOWED_KEYS.has(key)) {
-        errors.push(`${statusPrefix}: unexpected property "${key}".`)
+        errors.push(`${statusPrefix}: unexpected property "${key}". ${formatAllowedKeys(MANIFEST_STATUS_ALLOWED_KEY_LIST)}`)
       }
     }
     if (!VALID_IMPLEMENTATION_STATUSES.has(raw.status.implementation_status)) {
-      errors.push(`${statusPrefix}.implementation_status must be a valid implementation status.`)
+      errors.push(`${statusPrefix}.implementation_status must be a valid implementation status. ${formatAllowedValues(IMPLEMENTATION_STATUSES)}`)
     }
     if (!VALID_VERIFICATION_STATUSES.has(raw.status.runtime_verification)) {
-      errors.push(`${statusPrefix}.runtime_verification must be NOT_REQUESTED | PENDING | PASS | FAIL.`)
+      errors.push(`${statusPrefix}.runtime_verification is invalid. ${formatAllowedValues(VERIFICATION_STATUSES)}`)
     }
     if (!VALID_VERIFICATION_STATUSES.has(raw.status.ci_verification)) {
-      errors.push(`${statusPrefix}.ci_verification must be NOT_REQUESTED | PENDING | PASS | FAIL.`)
+      errors.push(`${statusPrefix}.ci_verification is invalid. ${formatAllowedValues(VERIFICATION_STATUSES)}`)
     }
     if (!VALID_COMPARISON_STATUSES.has(raw.status.comparison_status)) {
-      errors.push(`${statusPrefix}.comparison_status must be a valid comparison status.`)
+      errors.push(`${statusPrefix}.comparison_status must be a valid comparison status. ${formatAllowedValues(COMPARISON_STATUSES)}`)
     }
   }
 
   if (!VALID_FINAL_OUTCOMES.has(raw.final_outcome)) {
-    errors.push(`${sourceLabel}: field "final_outcome" must be a valid terminal outcome.`)
+    errors.push(`${sourceLabel}: field "final_outcome" must be a valid terminal outcome. ${formatAllowedValues(FINAL_OUTCOMES)}`)
   }
   if (!VALID_CANDIDATE_KINDS.has(raw.selected_candidate)) {
-    errors.push(`${sourceLabel}: field "selected_candidate" must be PENDING | A | B | A' | B' | C.`)
+    errors.push(`${sourceLabel}: field "selected_candidate" is invalid. ${formatAllowedValues(CANDIDATE_KINDS)}`)
   }
   if (raw.selected_attempt_id !== null && typeof raw.selected_attempt_id !== 'string') {
     errors.push(`${sourceLabel}: field "selected_attempt_id" must be a string or null.`)
@@ -913,7 +806,10 @@ export function validateWorkspaceRegistry(
   sourceLabel: string,
 ): ValidationResult<WorkspaceRegistryFile> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: workspace registry must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [`${sourceLabel}: workspace registry must be a JSON object with schema_version=1 and workspaces[].`],
+    }
   }
   const errors: string[] = []
   if (raw.schema_version !== 1) {
@@ -926,7 +822,7 @@ export function validateWorkspaceRegistry(
       const item: unknown = raw.workspaces[i]
       const prefix = `${sourceLabel}: workspaces[${i}]`
       if (!isPlainRecord(item)) {
-        errors.push(`${prefix} must be an object.`)
+        errors.push(`${prefix} must be an object with repo_root and last_seen_at.`)
         continue
       }
       checkNonEmptyStrings(item, ['repo_root', 'last_seen_at'], prefix, errors)
@@ -949,7 +845,10 @@ export function validateLessonStatsFile(
   sourceLabel: string,
 ): ValidationResult<LessonStatsFile> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: lesson stats file must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [`${sourceLabel}: lesson stats file must be a JSON object with schema_version=2, aggregated_run_ids, and lessons.`],
+    }
   }
   const errors: string[] = []
   if (raw.schema_version !== 2) {
@@ -964,7 +863,7 @@ export function validateLessonStatsFile(
     for (const [lessonId, entry] of Object.entries(raw.lessons)) {
       const prefix = `${sourceLabel}: lessons["${lessonId}"]`
       if (!isPlainRecord(entry)) {
-        errors.push(`${prefix} must be an object.`)
+        errors.push(`${prefix} must be an object with hits, last_used, ineffective_streak, and retirement_candidate.`)
         continue
       }
       if (!isNonNegativeInt(entry.hits)) {
@@ -998,7 +897,10 @@ export function validateDecisionJournalEntry(
   sourceLabel: string,
 ): ValidationResult<DecisionJournalEntry> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: decision journal entry must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [`${sourceLabel}: decision journal entry must be a JSON object with decision_id, prop_id, decision_revision, decision, stage, expected_patch_sha256, target_file, source_repo, and timestamp.`],
+    }
   }
   const errors: string[] = []
   checkNonEmptyStrings(raw, JOURNAL_REQUIRED_STRINGS, sourceLabel, errors)
@@ -1006,10 +908,10 @@ export function validateDecisionJournalEntry(
     errors.push(`${sourceLabel}: field "decision_revision" must be a positive integer.`)
   }
   if (!VALID_DECISION_KINDS.has(raw.decision)) {
-    errors.push(`${sourceLabel}: field "decision" must be a valid decision kind.`)
+    errors.push(`${sourceLabel}: field "decision" must be a valid decision kind. ${formatAllowedValues(DECISION_KINDS)}`)
   }
   if (!VALID_JOURNAL_STAGES.has(raw.stage)) {
-    errors.push(`${sourceLabel}: field "stage" must be a valid journal stage.`)
+    errors.push(`${sourceLabel}: field "stage" must be a valid journal stage. ${formatAllowedValues(JOURNAL_STAGES)}`)
   }
   if (raw.source_repo !== null && typeof raw.source_repo !== 'string') {
     errors.push(`${sourceLabel}: field "source_repo" must be a string or null.`)
@@ -1032,12 +934,15 @@ export function validateReviewedProposalEntry(
   sourceLabel: string,
 ): ValidationResult<ReviewedProposalEntry> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: reviewed proposal entry must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [`${sourceLabel}: reviewed proposal entry must be a JSON object with decision_id, prop_id, decision, and timestamp.`],
+    }
   }
   const errors: string[] = []
   checkNonEmptyStrings(raw, REVIEWED_REQUIRED_STRINGS, sourceLabel, errors)
   if (!VALID_TERMINAL_DECISIONS.has(raw.decision)) {
-    errors.push(`${sourceLabel}: field "decision" must be merged_global | local_only | rejected.`)
+    errors.push(`${sourceLabel}: field "decision" is invalid. ${formatAllowedValues(TERMINAL_DECISIONS)}`)
   }
   checkOptionalStrings(raw, ['note'], sourceLabel, errors)
   return errors.length > 0
@@ -1057,7 +962,10 @@ export function validateDeferredProposalEntry(
   sourceLabel: string,
 ): ValidationResult<DeferredProposalEntry> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: deferred proposal entry must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [`${sourceLabel}: deferred proposal entry must be a JSON object with decision_id, prop_id, next_review_at, status, and timestamp.`],
+    }
   }
   const errors: string[] = []
   checkNonEmptyStrings(raw, DEFERRED_REQUIRED_STRINGS, sourceLabel, errors)
@@ -1065,7 +973,7 @@ export function validateDeferredProposalEntry(
     errors.push(`${sourceLabel}: field "next_review_at" must be a valid ISO timestamp.`)
   }
   if (!VALID_DEFERRED_STATUSES.has(raw.status)) {
-    errors.push(`${sourceLabel}: field "status" must be active | resolved.`)
+    errors.push(`${sourceLabel}: field "status" is invalid. ${formatAllowedValues(DEFERRED_STATUSES)}`)
   }
   checkOptionalStrings(raw, ['note'], sourceLabel, errors)
   return errors.length > 0
@@ -1085,7 +993,10 @@ export function validateDraftState(
   sourceLabel: string,
 ): ValidationResult<DraftState> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: draft state must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [`${sourceLabel}: draft state must be a JSON object matching DraftState Schema v2 (schema_version=2, draft_id, task_slug, status, basis_status, revision, current_version_file, current_version_sha256, ...).`],
+    }
   }
   const errors: string[] = []
   if (raw.schema_version !== 2) {
@@ -1096,10 +1007,10 @@ export function validateDraftState(
     errors.push(`${sourceLabel}: field "requirement" must be a string.`)
   }
   if (!VALID_DRAFT_STATUSES.has(raw.status)) {
-    errors.push(`${sourceLabel}: field "status" must be a valid draft status.`)
+    errors.push(`${sourceLabel}: field "status" must be a valid draft status. ${formatAllowedValues(DRAFT_STATUSES)}`)
   }
   if (!VALID_BASIS_STATUSES.has(raw.basis_status)) {
-    errors.push(`${sourceLabel}: field "basis_status" must be FRESH | BASIS_STALE.`)
+    errors.push(`${sourceLabel}: field "basis_status" is invalid. ${formatAllowedValues(BASIS_STATUSES)}`)
   }
   if (!isPositiveInt(raw.revision)) {
     errors.push(`${sourceLabel}: field "revision" must be a positive integer.`)
@@ -1163,7 +1074,10 @@ export function validateSeedMetaFile(
   sourceLabel: string,
 ): ValidationResult<SeedMetaFile> {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: seed meta must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [`${sourceLabel}: seed meta must be a JSON object with schema_version, seed_version, and files.`],
+    }
   }
   const errors: string[] = []
   if (!isPositiveInt(raw.schema_version)) {
@@ -1196,27 +1110,10 @@ export interface ValidateExternalReviewBatchesOptions {
   readonly currentVersionSha256?: string
 }
 
-const VALID_AUDIT_MODES: ReadonlySet<unknown> = new Set(['revisable', 'read_only'])
-const VALID_REVIEW_KINDS: ReadonlySet<unknown> = new Set([
-  'initial_dual',
-  'rework_recheck',
-  'fresh_pair',
-  'read_only_dual',
-])
-const VALID_STOP_REASONS: ReadonlySet<unknown> = new Set([
-  'converged_zero_defects',
-  'max_rounds_reached',
-  'human_architecture_decision',
-  'basis_stale',
-  'oscillation',
-  'read_only_report',
-])
-const VALID_REVISABLE_ESCALATION_STOP_REASONS: ReadonlySet<unknown> = new Set([
-  'max_rounds_reached',
-  'human_architecture_decision',
-  'basis_stale',
-  'oscillation',
-])
+const VALID_AUDIT_MODES: ReadonlySet<unknown> = new Set(AUDIT_MODES)
+const VALID_REVIEW_KINDS: ReadonlySet<unknown> = new Set(REVIEW_KINDS)
+const VALID_STOP_REASONS: ReadonlySet<unknown> = new Set(STOP_REASONS)
+const VALID_REVISABLE_ESCALATION_STOP_REASONS: ReadonlySet<unknown> = new Set(REVISABLE_ESCALATION_STOP_REASONS)
 const EXTERNAL_REVIEW_PROTOCOL_TRIGGER_KEYS = [
   'audit_batch_id',
   'audit_mode',
@@ -1225,23 +1122,9 @@ const EXTERNAL_REVIEW_PROTOCOL_TRIGGER_KEYS = [
   'stop_reason',
   'is_final_handoff',
 ] as const
-const EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEYS: ReadonlySet<string> = new Set([
-  'review_id',
-  'draft_id',
-  'target_state',
-  'prompt_sha256',
-  'start_sha256_verified',
-  'end_sha256_verified',
-  'verdict',
-  'findings',
-  'audit_batch_id',
-  'audit_mode',
-  'round',
-  'max_rounds',
-  'review_kind',
-  'stop_reason',
-  'is_final_handoff',
-])
+const EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEYS: ReadonlySet<string> = new Set(
+  EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEY_LIST,
+)
 
 /**
  * Validate an arbitrary parsed JSON value against the strict `ExternalReviewRecord` schema.
@@ -1261,14 +1144,19 @@ export function validateExternalReviewRecord(
   sourceLabel: string,
 ): { readonly ok: true; readonly record: ExternalReviewRecord } | { readonly ok: false; readonly errors: readonly string[] } {
   if (!isPlainRecord(raw)) {
-    return { ok: false, errors: [`${sourceLabel}: review record must be a JSON object.`] }
+    return {
+      ok: false,
+      errors: [
+        `${sourceLabel}: review record must be a JSON object. ${formatAllowedKeys(EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEY_LIST)}`,
+      ],
+    }
   }
 
   const errors: string[] = []
   checkNonEmptyStrings(raw, REVIEW_REQUIRED_TOP_STRINGS, sourceLabel, errors)
 
   if (!VALID_TARGET_STATES.has(raw.target_state)) {
-    errors.push(`${sourceLabel}: field "target_state" must be one of DRAFT | FROZEN.`)
+    errors.push(`${sourceLabel}: field "target_state" is invalid. ${formatAllowedValues(TARGET_STATES)}`)
   }
 
   if (typeof raw.prompt_sha256 !== 'string' || !SHA256_PATTERN.test(raw.prompt_sha256)) {
@@ -1282,7 +1170,7 @@ export function validateExternalReviewRecord(
   }
 
   if (!VALID_REVIEW_VERDICTS.has(raw.verdict)) {
-    errors.push(`${sourceLabel}: field "verdict" must be one of READY | FIX_BEFORE_FREEZE | SUPERSEDE_AND_REVISE | PROMPT_HASH_MISMATCH.`)
+    errors.push(`${sourceLabel}: field "verdict" is invalid. ${formatAllowedValues(REVIEW_VERDICTS)}`)
   }
 
   if (!Array.isArray(raw.findings)) {
@@ -1292,14 +1180,14 @@ export function validateExternalReviewRecord(
       const item: unknown = raw.findings[i]
       const prefix = `${sourceLabel}: findings[${i}]`
       if (!isPlainRecord(item)) {
-        errors.push(`${prefix} must be an object.`)
+        errors.push(`${prefix} must be an object with finding_id, severity, location, summary, evidence, suggestion, rationale, status, and fixed_in_version.`)
         continue
       }
       if (!isNonEmptyString(item.finding_id)) {
         errors.push(`${prefix}.finding_id must be a non-empty string.`)
       }
       if (!VALID_REVIEW_SEVERITIES.has(item.severity)) {
-        errors.push(`${prefix}.severity must be one of P0 | P1 | P2.`)
+        errors.push(`${prefix}.severity is invalid. ${formatAllowedValues(REVIEW_SEVERITIES)}`)
       }
       for (const field of REVIEW_REQUIRED_FINDING_STRINGS) {
         if (typeof item[field] !== 'string') {
@@ -1307,7 +1195,7 @@ export function validateExternalReviewRecord(
         }
       }
       if (!VALID_FINDING_STATUSES.has(item.status)) {
-        errors.push(`${prefix}.status must be one of OPEN | ACCEPTED | REJECTED | DEFERRED | FIXED | NEEDS_RECONFIRM.`)
+        errors.push(`${prefix}.status is invalid. ${formatAllowedValues(FINDING_STATUSES)}`)
       }
       if (item.fixed_in_version !== null && typeof item.fixed_in_version !== 'string') {
         errors.push(`${prefix}.fixed_in_version must be a string or null.`)
@@ -1320,7 +1208,9 @@ export function validateExternalReviewRecord(
   if (hasNewProtocolKey) {
     for (const key of Object.keys(raw)) {
       if (!EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEYS.has(key)) {
-        errors.push(`${sourceLabel}: unexpected property "${key}" in new-protocol external review record.`)
+        errors.push(
+          `${sourceLabel}: unexpected property "${key}" in new-protocol external review record. ${formatAllowedKeys(EXTERNAL_REVIEW_NEW_PROTOCOL_ALLOWED_KEY_LIST)}`,
+        )
       }
     }
 
@@ -1328,7 +1218,7 @@ export function validateExternalReviewRecord(
       errors.push(`${sourceLabel}: field "audit_batch_id" must be a non-empty string in new-protocol review records.`)
     }
     if (!VALID_AUDIT_MODES.has(raw.audit_mode)) {
-      errors.push(`${sourceLabel}: field "audit_mode" must be revisable | read_only in new-protocol review records.`)
+      errors.push(`${sourceLabel}: field "audit_mode" is invalid in new-protocol review records. ${formatAllowedValues(AUDIT_MODES)}`)
     }
     if (!isPositiveInt(raw.round)) {
       errors.push(`${sourceLabel}: field "round" must be a positive integer in new-protocol review records.`)
@@ -1337,10 +1227,10 @@ export function validateExternalReviewRecord(
       errors.push(`${sourceLabel}: field "max_rounds" must be a positive integer in new-protocol review records.`)
     }
     if (!VALID_REVIEW_KINDS.has(raw.review_kind)) {
-      errors.push(`${sourceLabel}: field "review_kind" must be initial_dual | rework_recheck | fresh_pair | read_only_dual in new-protocol review records.`)
+      errors.push(`${sourceLabel}: field "review_kind" is invalid in new-protocol review records. ${formatAllowedValues(REVIEW_KINDS)}`)
     }
     if (raw.stop_reason !== undefined && !VALID_STOP_REASONS.has(raw.stop_reason)) {
-      errors.push(`${sourceLabel}: field "stop_reason" must be a valid stop reason when present.`)
+      errors.push(`${sourceLabel}: field "stop_reason" must be a valid stop reason when present. ${formatAllowedValues(STOP_REASONS)}`)
     }
     if (raw.is_final_handoff !== undefined && typeof raw.is_final_handoff !== 'boolean') {
       errors.push(`${sourceLabel}: field "is_final_handoff" must be a boolean when present.`)
@@ -1348,16 +1238,16 @@ export function validateExternalReviewRecord(
 
     if (isPositiveInt(raw.round) && isPositiveInt(raw.max_rounds)) {
       if (raw.round > raw.max_rounds) {
-        errors.push(`${sourceLabel}: field "round" (${raw.round}) must not exceed "max_rounds" (${raw.max_rounds}).`)
+        errors.push(`${sourceLabel}: field "round" (${raw.round}) must not exceed "max_rounds" (${raw.max_rounds}). Set round <= max_rounds or start a new audit_batch_id.`)
       }
       if (raw.round === 1 && raw.review_kind === 'fresh_pair') {
-        errors.push(`${sourceLabel}: round 1 cannot have review_kind "fresh_pair".`)
+        errors.push(`${sourceLabel}: round 1 cannot have review_kind "fresh_pair". Use "initial_dual" (revisable) or "read_only_dual" (read_only) for round 1.`)
       }
       if (raw.max_rounds === 1 && raw.review_kind === 'fresh_pair') {
-        errors.push(`${sourceLabel}: max_rounds=1 forbids review_kind "fresh_pair".`)
+        errors.push(`${sourceLabel}: max_rounds=1 forbids review_kind "fresh_pair". Use "initial_dual" or "read_only_dual", or increase max_rounds >= 2.`)
       }
       if (raw.stop_reason === 'max_rounds_reached' && raw.round !== raw.max_rounds) {
-        errors.push(`${sourceLabel}: stop_reason "max_rounds_reached" requires round (${raw.round}) === max_rounds (${raw.max_rounds}).`)
+        errors.push(`${sourceLabel}: stop_reason "max_rounds_reached" requires round (${raw.round}) === max_rounds (${raw.max_rounds}). Use an early escalation stop_reason or continue until round === max_rounds.`)
       }
     }
 
@@ -1366,21 +1256,21 @@ export function validateExternalReviewRecord(
         errors.push(`${sourceLabel}: audit_mode "read_only" requires review_kind "read_only_dual" (got "${String(raw.review_kind)}").`)
       }
       if (raw.stop_reason === 'oscillation') {
-        errors.push(`${sourceLabel}: audit_mode "read_only" forbids stop_reason "oscillation".`)
+        errors.push(`${sourceLabel}: audit_mode "read_only" forbids stop_reason "oscillation". ${formatAllowedValues(READ_ONLY_STOP_REASONS)}`)
       }
     }
 
     if (raw.audit_mode === 'revisable') {
       if (raw.review_kind === 'read_only_dual') {
-        errors.push(`${sourceLabel}: audit_mode "revisable" forbids review_kind "read_only_dual".`)
+        errors.push(`${sourceLabel}: audit_mode "revisable" forbids review_kind "read_only_dual". Use "initial_dual", "rework_recheck", or "fresh_pair".`)
       }
       if (raw.stop_reason === 'read_only_report') {
-        errors.push(`${sourceLabel}: audit_mode "revisable" forbids stop_reason "read_only_report".`)
+        errors.push(`${sourceLabel}: audit_mode "revisable" forbids stop_reason "read_only_report". ${formatAllowedValues(REVISABLE_STOP_REASONS)}`)
       }
       if (raw.verdict === 'FIX_BEFORE_FREEZE' && raw.is_final_handoff === true) {
         if (!VALID_REVISABLE_ESCALATION_STOP_REASONS.has(raw.stop_reason)) {
           errors.push(
-            `${sourceLabel}: revisable final handoff with verdict FIX_BEFORE_FREEZE requires an escalation stop_reason (max_rounds_reached | human_architecture_decision | basis_stale | oscillation).`,
+            `${sourceLabel}: revisable final handoff with verdict FIX_BEFORE_FREEZE requires an escalation stop_reason. ${formatAllowedValues(REVISABLE_ESCALATION_STOP_REASONS)}`,
           )
         }
       }
@@ -1441,7 +1331,7 @@ export function validateExternalReviewBatches(
         violations.push({
           sourceLabel,
           code: 'audit_batch_inconsistent',
-          message: `audit_batch_id "${batchId}" has inconsistent max_rounds (${String(record.max_rounds)} vs ${String(expectedMaxRounds)}).`,
+          message: `audit_batch_id "${batchId}" has inconsistent max_rounds (${String(record.max_rounds)} vs ${String(expectedMaxRounds)}). Align max_rounds across all rounds in this batch or use a new audit_batch_id.`,
         })
       }
       if (record.audit_mode !== expectedAuditMode) {
@@ -1449,7 +1339,7 @@ export function validateExternalReviewBatches(
         violations.push({
           sourceLabel,
           code: 'audit_batch_inconsistent',
-          message: `audit_batch_id "${batchId}" has inconsistent audit_mode (${String(record.audit_mode)} vs ${String(expectedAuditMode)}).`,
+          message: `audit_batch_id "${batchId}" has inconsistent audit_mode (${String(record.audit_mode)} vs ${String(expectedAuditMode)}). Align audit_mode across all rounds in this batch or use a new audit_batch_id.`,
         })
       }
       if (typeof record.round === 'number') {
@@ -1457,7 +1347,7 @@ export function validateExternalReviewBatches(
           violations.push({
             sourceLabel,
             code: 'audit_duplicate_round',
-            message: `audit_batch_id "${batchId}" has duplicate round ${record.round} (each round number must be unique within a batch).`,
+            message: `audit_batch_id "${batchId}" has duplicate round ${record.round} (each round number must be unique within a batch). Assign a unique round number or remove the duplicate review file.`,
           })
         } else {
           seenRounds.add(record.round)
@@ -1476,7 +1366,7 @@ export function validateExternalReviewBatches(
       violations.push({
         sourceLabel: first.sourceLabel,
         code: 'audit_max_rounds_exceeded',
-        message: `audit_batch_id "${batchId}" exceeded max_rounds=${expectedMaxRounds} (records=${items.length}, distinct rounds=${seenRounds.size}, max round=${maxObservedRound}).`,
+        message: `audit_batch_id "${batchId}" exceeded max_rounds=${expectedMaxRounds} (records=${items.length}, distinct rounds=${seenRounds.size}, max round=${maxObservedRound}). Start a new audit_batch_id or remove out-of-budget rounds.`,
       })
     }
 
@@ -1503,7 +1393,7 @@ export function validateExternalReviewBatches(
             violations.push({
               sourceLabel: item.sourceLabel,
               code: 'audit_fresh_pair_required',
-              message: `audit_batch_id "${batchId}" round ${round} closed READY after defects in round ${earliestDefectRound}, but review_kind is "${String(item.record.review_kind)}" instead of "fresh_pair".`,
+              message: `audit_batch_id "${batchId}" round ${round} closed READY after defects in round ${earliestDefectRound}, but review_kind is "${String(item.record.review_kind)}" instead of "fresh_pair". Dispatch a Fresh-Pair review (review_kind: "fresh_pair") to close after defects.`,
             })
           }
         }
@@ -1537,7 +1427,7 @@ export function validateExternalReviewBatches(
           violations.push({
             sourceLabel: item.sourceLabel,
             code: 'audit_post_convergence_round_forbidden',
-            message: `audit_batch_id "${batchId}" dispatched round ${round} after fresh_pair already converged with 0 P0/P1/P2 in round ${earliestConvergedFreshPairRound}.`,
+            message: `audit_batch_id "${batchId}" dispatched round ${round} after fresh_pair already converged with 0 P0/P1/P2 in round ${earliestConvergedFreshPairRound}. Remove the redundant post-convergence round or start a new audit_batch_id.`,
           })
         }
       }
@@ -1568,7 +1458,7 @@ export function validateExternalReviewBatches(
           violations.push({
             sourceLabel: item.sourceLabel,
             code: 'audit_premature_fix_before_freeze',
-            message: `audit_batch_id "${batchId}" stopped with FIX_BEFORE_FREEZE at round ${maxObservedRound} < max_rounds=${expectedMaxRounds} without a valid escalation stop_reason (human_architecture_decision | basis_stale | oscillation).`,
+            message: `audit_batch_id "${batchId}" stopped with FIX_BEFORE_FREEZE at round ${maxObservedRound} < max_rounds=${expectedMaxRounds} without a valid escalation stop_reason; continue to the next round or set an allowed early-escalation stop_reason. ${formatAllowedValues(EARLY_ESCALATION_STOP_REASONS)}`,
           })
         }
       }

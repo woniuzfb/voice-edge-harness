@@ -18,6 +18,7 @@ import {
 import { sha256Hex } from '../src/path-safety.ts'
 import {
   CONSTITUTION_FILE,
+  ensureSeeds,
   formatRoleLessonsSection,
   MAX_ROLE_LESSONS_INJECT_BYTES,
   readRoleLessons,
@@ -26,6 +27,7 @@ import {
   tryEnsureRepoRoleLessons,
 } from '../src/seeds.ts'
 import { getVeSessionRoleState } from '../src/session-role.ts'
+import type { DraftState } from '../src/types.ts'
 
 const tempDirs: string[] = []
 
@@ -200,7 +202,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     // 5. /ve audit default revisable, --read-only --max-rounds 3, rejected --loop, and error on missing draft
     const auditDefault = await executeVeCommand(ctx, makeInvocation(`audit ${draftId}`).invocation, env)
     expect(auditDefault.kind).toBe('success')
-    expect(auditDefault.text).toContain('revisable (max_rounds=5)')
+    expect(auditDefault.text).toContain('revisable (max_rounds=3)')
 
     const auditReadOnly = await executeVeCommand(ctx, makeInvocation(`audit ${draftId} --read-only --max-rounds 3`).invocation, env)
     expect(auditReadOnly.kind).toBe('success')
@@ -1376,7 +1378,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     ] as const) {
       expect(prompt, `${mode} must authorize Foreman repo-local 03-lessons.md governance`).toContain('.memory/ve/03-lessons.md')
       expect(prompt, `${mode} must authorize Foreman props submission to pending_global_backprop.jsonl`).toContain('.memory/ve/pending_global_backprop.jsonl')
-      expect(prompt, `${mode} must mention draft:<draft_id> or foreman: provenance when submitting props without an implementation run_id`).toMatch(
+      expect(prompt, `${mode} must mention draft:<draft_id> or foreman: run_id prefix when submitting props without an implementation run_id`).toMatch(
         /draft:<draft_id>|foreman:/,
       )
       expect(prompt, `${mode} must require Foreman to disclose props and recommend merged_global vs local_only`).toMatch(
@@ -1815,12 +1817,16 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     }
     const ctx = makeCtx(repo)
 
-    // 1. /ve task (standby) injects Layer 1 curation warning, foreman near-budget warning, and fenced foreman_idle commands with /ve review
+    // 1. /ve task (standby) injects Layer 1 startup gate, foreman near-budget warning, and fenced commands
     const standbyCall = makeInvocation('task')
     expect((await executeVeCommand(ctx, standbyCall.invocation, env)).kind).toBe('success')
     const standbyText = (standbyCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
-    expect(standbyText).toContain('CURATION RECOMMENDED')
+    expect(standbyText).toContain('CURATION REQUIRED (STARTUP GATE)')
+    expect(standbyText).not.toContain('CURATION RECOMMENDED')
+    expect(standbyText).toContain('Startup mandatory lessons self-check & curation gate (STRICT)')
     expect(standbyText).toContain('[Layer 2 foreman Lessons Budget Warning]')
+    expect(standbyText).toContain('STARTUP REQUIRED:')
+    expect(standbyText).not.toMatch(/before closure/iu)
     expect(standbyText).toContain('### Next Executable Commands')
     expect(standbyText).toContain('```text')
     expect(standbyText).toContain('[Current session]')
@@ -1828,28 +1834,37 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(standbyText).not.toContain('[--read-only]')
     expect(standbyText).not.toContain('[--max-rounds N]')
 
-    // 2. /ve task <req> expands BOTH /ve run audit <id> and /ve run audit <id> --read-only explicitly
+    // 2. /ve task <req> expands BOTH /ve run audit <id> --max-rounds 3 and /ve run audit <id> --read-only explicitly
     const taskCall = makeInvocation('task verify explicit next commands')
     const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
     expect(taskRes.kind).toBe('success')
     const draftId = /Created draft (\S+)/u.exec(taskRes.text ?? '')![1]!
     const taskText = (taskCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
-    expect(taskText).toContain('CURATION RECOMMENDED')
+    expect(taskText).toContain('CURATION REQUIRED (STARTUP GATE)')
+    expect(taskText).not.toContain('CURATION RECOMMENDED')
+    expect(taskText).toContain('Startup mandatory lessons self-check & curation gate (STRICT)')
     expect(taskText).toContain('[Layer 2 foreman Lessons Budget Warning]')
     expect(taskText).toContain('[Separate new session]')
-    expect(taskText).toContain(`/ve run audit ${draftId}`)
-    expect(taskText).toContain(`/ve run audit ${draftId} --read-only`)
+    expect(taskText).toContain(`/ve run audit ${draftId} --max-rounds 3\n`)
+    expect(taskText).toContain(`/ve run audit ${draftId} --read-only\n`)
+    expect(taskText).not.toContain(`/ve run audit ${draftId}\n`)
     expect(taskText).not.toContain('[--read-only]')
     expect(taskText).not.toContain('[--max-rounds N]')
 
-    // 3. /ve run audit injects Layer 2 audit-lead 4 KiB budget warning
+    // 3. /ve run audit injects Layer 2 audit-lead 4 KiB budget warning STRICTLY ONCE and never leaks Layer 1 warning
     const runAuditCall = makeInvocation(`run audit ${draftId}`)
-    expect((await executeVeCommand(ctx, runAuditCall.invocation, env)).kind).toBe('success')
+    const runAuditRes = await executeVeCommand(ctx, runAuditCall.invocation, env)
+    expect(runAuditRes.kind).toBe('success')
+    expect(runAuditRes.text).toContain('revisable, max_rounds=3')
     const runAuditText = (runAuditCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
-    expect(runAuditText).toContain('[Layer 2 audit-lead Lessons Budget Warning]')
+    const auditWarningMatches = runAuditText.match(/\[Layer 2 audit-lead Lessons Budget Warning\]/gu) ?? []
+    expect(auditWarningMatches).toHaveLength(1)
     expect(runAuditText).toContain('roles/audit-lead/ARCHIVE.md')
+    expect(runAuditText).toContain('STARTUP REQUIRED:')
+    expect(runAuditText).not.toMatch(/before closure/iu)
+    expect(runAuditText).not.toContain('CURATION REQUIRED')
 
-    // 4. /ve freeze uses formatNextExecutableCommands('foreman_frozen') and /ve run impl injects Layer 2 impl-lead 4 KiB budget warning
+    // 4. /ve freeze uses foreman_frozen and /ve run impl submits unwrapped executablePrompt with startup gate + /tmp link
     const cleanPrompt = [
       '# Clean Prompt',
       '## 目标\n- Done',
@@ -1872,10 +1887,464 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(freezeRes.text).toContain(`/ve resume ${readyDraft.draft_id}`)
     expect(freezeRes.text).toContain('```text')
 
+    const { loadFrozenDraftForRun } = await import('../src/drafts.ts')
+    const loadedFrozen = await loadFrozenDraftForRun(repo, readyDraft.draft_id)
+    expect(loadedFrozen.ok).toBe(true)
+    if (!loadedFrozen.ok) return
+
     const runImplCall = makeInvocation(`run impl ${readyDraft.draft_id}`)
     expect((await executeVeCommand(ctx, runImplCall.invocation, env)).kind).toBe('success')
     const runImplText = (runImplCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(runImplText.startsWith(loadedFrozen.executablePrompt.trimEnd())).toBe(true)
+    expect(runImplText).not.toContain('可直接复制使用的 Prompt')
+    expect(runImplText).toContain('[VE Implementation Team Lead Startup & Final Report Requirements]')
+    expect(runImplText).toContain('STARTUP MANDATORY GATE (Layer 2 Lessons)')
+    expect(runImplText).toContain('/tmp/ve-report-<run_id>.md')
+    expect(runImplText).toContain('NEVER use `file://`')
+    expect(runImplText).toContain('[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]')
     expect(runImplText).toContain('[Layer 2 impl-lead Lessons Budget Warning]')
     expect(runImplText).toContain('roles/impl-lead/ARCHIVE.md')
+    expect(runImplText).not.toMatch(/before closure/iu)
+  })
+
+  it('BUG_REPRO (Oracle 1): formatStatusSnapshot places Pending journal/proposals/deferred lines strictly before Active drafts for both 0 and multiple drafts', () => {
+    const emptyStatus = formatStatusSnapshot({
+      vehHome: '/tmp/veh',
+      repoRoot: '/tmp/repo',
+      seedVersion: '2.17.0',
+      activeDrafts: [],
+      pendingJournalCount: 0,
+      pendingProposalCount: 2,
+      deferredProposalCount: 1,
+    })
+    const emptyLines = emptyStatus.split('\n')
+    expect(emptyLines).toEqual([
+      'VE Status (read-only)',
+      'VEH Home: /tmp/veh',
+      'Repo Root: /tmp/repo',
+      'Seed Version: 2.17.0',
+      'Pending journal entries: 0',
+      'Pending proposals: 2',
+      'Active deferred proposals: 1',
+      'Active drafts: none',
+    ])
+    expect(emptyLines.indexOf('Pending journal entries: 0')).toBeLessThan(emptyLines.indexOf('Active drafts: none'))
+    expect(emptyLines.indexOf('Pending proposals: 2')).toBeLessThan(emptyLines.indexOf('Active drafts: none'))
+    expect(emptyLines.indexOf('Active deferred proposals: 1')).toBeLessThan(emptyLines.indexOf('Active drafts: none'))
+
+    const multiStatus = formatStatusSnapshot({
+      vehHome: '/tmp/veh',
+      repoRoot: '/tmp/repo',
+      seedVersion: '2.17.0',
+      activeDrafts: [
+        { draftId: 'draft-a', status: 'DRAFTING', revision: 1, basisStatus: 'FRESH' },
+        { draftId: 'draft-b', status: 'READY_TO_FREEZE', revision: 3, basisStatus: 'BASIS_STALE' },
+      ],
+      pendingJournalCount: 1,
+      pendingProposalCount: 4,
+      deferredProposalCount: 2,
+    })
+    const multiLines = multiStatus.split('\n')
+    expect(multiLines).toEqual([
+      'VE Status (read-only)',
+      'VEH Home: /tmp/veh',
+      'Repo Root: /tmp/repo',
+      'Seed Version: 2.17.0',
+      'Pending journal entries: 1',
+      'Pending proposals: 4',
+      'Active deferred proposals: 2',
+      'Active drafts (2):',
+      '  - draft-a [DRAFTING, v001, FRESH]',
+      '  - draft-b [READY_TO_FREEZE, v003, BASIS_STALE]',
+    ])
+    expect(multiLines.indexOf('Pending journal entries: 1')).toBeLessThan(multiLines.indexOf('Active drafts (2):'))
+    expect(multiLines.indexOf('Pending proposals: 4')).toBeLessThan(multiLines.indexOf('Active drafts (2):'))
+    expect(multiLines.indexOf('Active deferred proposals: 2')).toBeLessThan(multiLines.indexOf('Active drafts (2):'))
+  })
+
+  it('BUG_REPRO (Oracle 2): buildForemanFollowupPrompt unconditionally injects startup lessons curation gate even when health is healthy/absent, and formatLayer2BudgetWarning uses startup-required wording', async () => {
+    const { formatLayer2BudgetWarning } = await import('../src/seeds.ts')
+    const healthyPrompt = buildForemanFollowupPrompt({
+      headline: 'Standby',
+      repoRoot: '/tmp/repo',
+      globalVeDir: '/tmp/veh/ve',
+      pendingProposalCount: 0,
+    })
+    expect(healthyPrompt).toContain('Startup mandatory lessons self-check & curation gate (STRICT)')
+    expect(healthyPrompt).toContain('.memory/ve/03-lessons.stats.json')
+    expect(healthyPrompt).toContain('.memory/ve/roles/foreman/ARCHIVE.md')
+    expect(healthyPrompt).toContain('ve_check_artifacts')
+
+    const nearWarning = formatLayer2BudgetWarning({
+      role: 'impl-lead',
+      path: '.memory/ve/roles/impl-lead/lessons.md',
+      status: 'ok',
+      totalBytes: 3700,
+      budgetBytes: 4096,
+      warnBytes: 3584,
+      nearBudget: true,
+      truncated: false,
+    })
+    expect(nearWarning).toContain('STARTUP REQUIRED:')
+    expect(nearWarning).toContain('.memory/ve/history/')
+    expect(nearWarning).toContain('.memory/ve/roles/impl-lead/ARCHIVE.md')
+    expect(nearWarning).not.toMatch(/before closure/iu)
+
+    const overWarning = formatLayer2BudgetWarning({
+      role: 'audit-lead',
+      path: '.memory/ve/roles/audit-lead/lessons.md',
+      status: 'ok',
+      totalBytes: 4500,
+      budgetBytes: 4096,
+      warnBytes: 3584,
+      nearBudget: true,
+      truncated: true,
+    })
+    expect(overWarning).toContain('STARTUP REQUIRED:')
+    expect(overWarning).toContain('.memory/ve/roles/audit-lead/ARCHIVE.md')
+    expect(overWarning).not.toMatch(/before closure/iu)
+
+    expect(formatLayer2BudgetWarning(undefined)).toBeNull()
+  })
+
+  it('BUG_REPRO (Oracle 9): buildForemanFollowupPrompt enforces no self-root-cause/solution in draft and zero edits to Audit-confirmed draft body while preserving 7 Hard Redlines skeleton', () => {
+    const prompt = buildForemanFollowupPrompt({
+      headline: 'Active draft',
+      repoRoot: '/tmp/repo',
+      globalVeDir: '/tmp/veh/ve',
+      draftId: '2026-12-09_0541_demo',
+      draftDir: '/tmp/repo/.memory/foreman/drafts/2026-12-09_0541_demo',
+      versionFile: 'versions/v001.md',
+      pendingProposalCount: 0,
+    })
+    expect(prompt).toContain('7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):')
+    expect(prompt).toContain('NEVER self-investigate root causes or write your own implementation solution into the draft')
+    expect(prompt).toContain('NEVER pre-prescribe concrete code implementations or fix plans in advance (NEVER self-investigate root causes or write your own implementation solution into the draft')
+    expect(prompt).toContain('Audit-confirmed draft integrity redline (STRICTLY FORBIDDEN for Foreman): NEVER alter the Audit Team / externally confirmed draft body to generate a new draft')
+    expect(prompt).toContain('unless the user explicitly approves')
+    expect(prompt).not.toMatch(/without explicit human authorization/iu)
+  })
+
+  it('BUG_REPRO & E2E (Oracle 1 & 4): executeVeCommand /ve status and bare /ve render active drafts in updated_at descending order after Pending lines, and render single active draft', async () => {
+    const ceiling = await makeTempDir('ve-handler-status-order-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const sampleHash = sha256Hex('handler-status-order')
+
+    const writeFixture = async (
+      targetRepo: string,
+      draftId: string,
+      createdAt: string,
+      updatedAt: string,
+      revision: number,
+      status: DraftState['status'] = 'DRAFTING',
+      basisStatus: DraftState['basis_status'] = 'FRESH',
+    ): Promise<void> => {
+      const draftDir = join(targetRepo, '.memory', 'foreman', 'drafts', draftId)
+      await mkdir(draftDir, { recursive: true })
+      const state: DraftState = {
+        schema_version: 2,
+        draft_id: draftId,
+        task_slug: draftId,
+        status,
+        basis_status: basisStatus,
+        revision,
+        current_version_file: `versions/v${String(revision).padStart(3, '0')}.md`,
+        current_version_sha256: sampleHash,
+        requirement: `Requirement for ${draftId}`,
+        requirement_sha256: sampleHash,
+        attachment_hashes: [],
+        frozen_basis_hashes: {},
+        basis_override_ack: null,
+        effective_lessons_sha256: sampleHash,
+        template_sha256: sampleHash,
+        open_blockers: [],
+        head_sha: null,
+        created_at: createdAt,
+        updated_at: updatedAt,
+        frozen_export_path: null,
+        frozen_at: null,
+        superseded_by: null,
+        archived_export_path: null,
+        parent_draft_id: null,
+      }
+      await writeFile(join(draftDir, 'state.json'), `${JSON.stringify(state, null, 2)}\n`, 'utf8')
+    }
+
+    // Oracle 1: 3 active drafts with older draft revised most recently
+    await writeFixture(
+      repo,
+      '2026-12-01_0900_old_revised',
+      '2026-12-01T09:00:00.000Z',
+      '2026-12-09T01:00:00.000Z',
+      2,
+      'READY_TO_FREEZE',
+    )
+    await writeFixture(
+      repo,
+      '2026-12-08_2316_newer',
+      '2026-12-08T23:16:00.000Z',
+      '2026-12-08T23:16:00.000Z',
+      1,
+    )
+    await writeFixture(
+      repo,
+      '2026-12-05_1430_middle',
+      '2026-12-05T14:30:00.000Z',
+      '2026-12-05T14:30:00.000Z',
+      1,
+    )
+
+    const assertOrderedActiveDrafts = (text: string): void => {
+      const lines = text.split('\n')
+      const pendingJournalIdx = lines.findIndex(line => line.startsWith('Pending journal entries:'))
+      const pendingProposalsIdx = lines.findIndex(line => line.startsWith('Pending proposals:'))
+      const activeDeferredIdx = lines.findIndex(line => line.startsWith('Active deferred proposals:'))
+      const activeHeaderIdx = lines.indexOf('Active drafts (3):')
+
+      expect(pendingJournalIdx).toBeGreaterThanOrEqual(0)
+      expect(pendingProposalsIdx).toBeGreaterThanOrEqual(0)
+      expect(activeDeferredIdx).toBeGreaterThanOrEqual(0)
+      expect(activeHeaderIdx).toBeGreaterThan(pendingJournalIdx)
+      expect(activeHeaderIdx).toBeGreaterThan(pendingProposalsIdx)
+      expect(activeHeaderIdx).toBeGreaterThan(activeDeferredIdx)
+
+      expect(lines.slice(activeHeaderIdx, activeHeaderIdx + 4)).toEqual([
+        'Active drafts (3):',
+        '  - 2026-12-01_0900_old_revised [READY_TO_FREEZE, v002, FRESH]',
+        '  - 2026-12-08_2316_newer [DRAFTING, v001, FRESH]',
+        '  - 2026-12-05_1430_middle [DRAFTING, v001, FRESH]',
+      ])
+    }
+
+    const { invocation: statusInv } = makeInvocation('status', { cwd: repo })
+    const statusRes = await executeVeCommand(makeCtx(repo), statusInv, env)
+    expect(statusRes.kind).toBe('success')
+    assertOrderedActiveDrafts(statusRes.text ?? '')
+
+    const { invocation: bareInv } = makeInvocation('', { cwd: repo })
+    const bareRes = await executeVeCommand(makeCtx(repo), bareInv, env)
+    expect(bareRes.kind).toBe('success')
+    assertOrderedActiveDrafts(bareRes.text ?? '')
+
+    // Oracle 4: single active draft renders Active drafts (1): with standard line format
+    const singleRepo = join(ceiling, 'single-repo')
+    await mkdir(singleRepo, { recursive: true })
+    await writeFixture(
+      singleRepo,
+      '2026-12-09_0730_single',
+      '2026-12-09T07:30:00.000Z',
+      '2026-12-09T07:30:00.000Z',
+      1,
+      'DRAFTING',
+      'BASIS_STALE',
+    )
+    const { invocation: singleInv } = makeInvocation('status', { cwd: singleRepo })
+    const singleRes = await executeVeCommand(makeCtx(singleRepo), singleInv, env)
+    expect(singleRes.kind).toBe('success')
+    const singleLines = (singleRes.text ?? '').split('\n')
+    const singleHeaderIdx = singleLines.indexOf('Active drafts (1):')
+    expect(singleHeaderIdx).toBeGreaterThan(singleLines.findIndex(l => l.startsWith('Active deferred proposals:')))
+    expect(singleLines.slice(singleHeaderIdx, singleHeaderIdx + 2)).toEqual([
+      'Active drafts (1):',
+      '  - 2026-12-09_0730_single [DRAFTING, v001, BASIS_STALE]',
+    ])
+  })
+
+  it('BUG_REPRO (Oracle 1, 5, 6): /ve run impl strips wrapper/outer-fence/summary while keeping FROZEN_PROOF + body + embedded fences, and /ve task & /ve resume emit standalone fenced /ve run impl', async () => {
+    const ceiling = await makeTempDir('ve-handler-strip-wrapper-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    // 1. /ve task emits standalone fenced /ve run impl <draft_id>
+    const taskCall = makeInvocation('task verify standalone impl command')
+    const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
+    expect(taskRes.kind).toBe('success')
+    const taskDraftId = /Created draft (\S+)/u.exec(taskRes.text ?? '')?.[1]
+    expect(taskDraftId).toBeDefined()
+    if (taskDraftId === undefined) return
+    const taskText = (taskCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(taskText).toContain(`\`\`\`text\n/ve run impl ${taskDraftId}\n\`\`\``)
+
+    // 2. /ve resume also emits standalone fenced /ve run impl <draft_id>
+    const resumeCall = makeInvocation(`resume ${taskDraftId} add more details`)
+    const resumeRes = await executeVeCommand(ctx, resumeCall.invocation, env)
+    expect(resumeRes.kind).toBe('success')
+    const resumeText = (resumeCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(resumeText).toContain(`\`\`\`text\n/ve run impl ${taskDraftId}\n\`\`\``)
+
+    // 3. /ve run impl on frozen draft with design summary + embedded code fence strips shell & summary
+    const bodySentinel = 'HANDLER_IMPL_BODY_SENTINEL_20261209'
+    const summarySentinel = 'HANDLER_IMPL_SUMMARY_SENTINEL_20261209'
+    const draftWithSummary = [
+      '# Implementation Prompt With Summary',
+      '## 目标',
+      `- ${bodySentinel}`,
+      '```ts',
+      'export const embeddedExample = 42',
+      '```',
+      '## 非目标',
+      '- Do not leak wrapper',
+      '## 写入白名单',
+      '- packages/host/command-ve/src/handler.ts',
+      '## Oracle',
+      '- Zero presentation wrapper or summary in followup message',
+      '## DoD',
+      '- vitest green',
+      '',
+      '---',
+      '',
+      '## 二、本版 Prompt 设计要点摘要',
+      '',
+      `- ${summarySentinel}`,
+      '',
+    ].join('\n')
+
+    const readyDraft = await createDraft(repo, 'run impl strip wrapper and summary', {
+      initialContent: draftWithSummary,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const freezeRes = await executeVeCommand(ctx, makeInvocation(`freeze ${readyDraft.draft_id}`).invocation, env)
+    expect(freezeRes.kind).toBe('success')
+
+    const runImplCall = makeInvocation(`run impl ${readyDraft.draft_id}`)
+    const runImplRes = await executeVeCommand(ctx, runImplCall.invocation, env)
+    expect(runImplRes.kind).toBe('success')
+    const runImplText = (runImplCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+
+    // Positive assertions
+    expect(runImplText.startsWith('<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
+    expect(runImplText).toContain(bodySentinel)
+    expect(runImplText).toContain('```ts\nexport const embeddedExample = 42\n```')
+    expect(runImplText).toContain('[VE Implementation Team Lead Startup & Final Report Requirements]')
+    expect(runImplText).toContain('[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]')
+
+    // Negative assertions: zero shell, outer fence, or trailing summary leakage
+    expect(runImplText).not.toContain('可直接复制使用的 Prompt')
+    expect(runImplText).not.toContain('````markdown')
+    expect(runImplText).not.toContain('本版 Prompt 设计要点摘要')
+    expect(runImplText).not.toContain(summarySentinel)
+  })
+
+  it('BUG_REPRO & PRESERVATION (2.18.0 Oracles 1, 3, 4): /ve resume auto-rebases BASIS_STALE (bare & attachment-only), preserves FRESH resume, and /ve run impl enforces wait_agent <= 45_000 ms + Stage 4 unfixed P2 report', async () => {
+    const ceiling = await makeTempDir('ve-handler-v218-oracles-')
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+    await ensureSeeds(join(vehHome, 've'))
+
+    const cleanDraft = await createDraft(repo, 'handler basis stale and impl oracles', {
+      initialContent: [
+        '# Handler Oracle Test Prompt',
+        '## 目标',
+        '- Verify BASIS_STALE auto-rebase and impl directives',
+        '## 非目标',
+        '- None',
+        '## 写入白名单',
+        '- packages/host/command-ve/src/handler.ts',
+        '## Oracle',
+        '- All assertions pass',
+        '## DoD',
+        '- vitest green',
+      ].join('\n'),
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+
+    // 1. PRESERVATION: FRESH bare /ve resume does NOT inject BASIS_STALE Auto-Rebase Directive
+    const freshBareCall = makeInvocation(`resume ${cleanDraft.draft_id}`)
+    const freshBareRes = await executeVeCommand(ctx, freshBareCall.invocation, env)
+    expect(freshBareRes.kind).toBe('success')
+    const freshBareText = (freshBareCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(freshBareText).not.toContain('[BASIS_STALE Auto-Rebase Directive (MANDATORY — Do NOT Ask User)]')
+    expect(freshBareText).toContain('No revision instruction was provided yet; proactively ask the user concisely')
+
+    // 2. PRESERVATION: FRESH attachment-only /ve resume does NOT inject BASIS_STALE Auto-Rebase Directive
+    const freshAttCall = makeInvocation(`resume ${cleanDraft.draft_id}`, {
+      attachments: [{ kind: 'text', name: 'notes.txt', text: 'extra context' } as never],
+    })
+    const freshAttRes = await executeVeCommand(ctx, freshAttCall.invocation, env)
+    expect(freshAttRes.kind).toBe('success')
+    const freshAttText = (freshAttCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content.at(-1)!.text
+    expect(freshAttText).not.toContain('[BASIS_STALE Auto-Rebase Directive (MANDATORY — Do NOT Ask User)]')
+    expect(freshAttText).toContain('No text revision instruction was provided, but attachment(s) are included; inspect the attachment(s) first')
+
+    // 3. BUG_REPRO (Oracle 1): drift a basis file -> bare & attachment-only /ve resume auto-rebase without asking user
+    await writeFile(join(vehHome, 've', '02-team-workflow.md'), '# Drifted workflow for handler test\n', 'utf8')
+
+    const staleBareCall = makeInvocation(`resume ${cleanDraft.draft_id}`)
+    const staleBareRes = await executeVeCommand(ctx, staleBareCall.invocation, env)
+    expect(staleBareRes.kind).toBe('success')
+    const staleBareText = (staleBareCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content.at(-1)!.text
+    expect(staleBareText).toContain('[BASIS_STALE Auto-Rebase Directive (MANDATORY — Do NOT Ask User)]')
+    expect(staleBareText).toContain('02-team-workflow.md')
+    expect(staleBareText).toContain('ve_check_draft')
+    expect(staleBareText).toContain('§2–§4')
+    expect(staleBareText).not.toContain('No revision instruction was provided yet; proactively ask the user concisely')
+
+    const staleAttCall = makeInvocation(`resume ${cleanDraft.draft_id}`, {
+      attachments: [{ kind: 'text', name: 'notes.txt', text: 'extra context' } as never],
+    })
+    const staleAttRes = await executeVeCommand(ctx, staleAttCall.invocation, env)
+    expect(staleAttRes.kind).toBe('success')
+    const staleAttText = (staleAttCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content.at(-1)!.text
+    expect(staleAttText).toContain('[BASIS_STALE Auto-Rebase Directive (MANDATORY — Do NOT Ask User)]')
+    expect(staleAttText).toContain('02-team-workflow.md')
+    expect(staleAttText).toContain('BASIS_STALE detected with attachment(s)')
+
+    // 4. BUG_REPRO (Oracle 3 & 4): /ve run impl injects wait_agent <= 45_000 ms loop & Stage 4 ADOPT_A/ADOPT_B unfixed P2 report
+    const freshImplDraft = await createDraft(repo, 'impl wait_agent and p2 report', {
+      initialContent: [
+        '# Impl Oracle Prompt',
+        '## 目标',
+        '- Check impl prompt',
+        '## 非目标',
+        '- None',
+        '## 写入白名单',
+        '- packages/host/command-ve/src/handler.ts',
+        '## Oracle',
+        '- Pass',
+        '## DoD',
+        '- vitest green',
+      ].join('\n'),
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const freezeRes = await executeVeCommand(ctx, makeInvocation(`freeze ${freshImplDraft.draft_id}`).invocation, env)
+    expect(freezeRes.kind).toBe('success')
+    const runImplCall = makeInvocation(`run impl ${freshImplDraft.draft_id}`)
+    const runImplRes = await executeVeCommand(ctx, runImplCall.invocation, env)
+    expect(runImplRes.kind).toBe('success')
+    const runImplText = (runImplCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(runImplText).toContain('timeout_ms <= 45_000')
+    expect(runImplText).toContain('30_000')
+    expect(runImplText).toContain('{ timedOut: true }')
+    expect(runImplText).toContain('ADOPT_A')
+    expect(runImplText).toContain('ADOPT_B')
+    expect(runImplText).toContain('04_compare_team_vs_degraded.md')
+    expect(runImplText).toContain('06_finalize.md')
   })
 })

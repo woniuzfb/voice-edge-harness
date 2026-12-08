@@ -16,11 +16,22 @@ import type {
   StateMachineResult,
 } from './types.ts'
 
+import {
+  COMPARISON_STATUSES,
+  CONCRETE_CANDIDATE_KINDS,
+  formatAllowedValues,
+  TERMINAL_IMPLEMENTATION_STATUSES,
+} from './validation-hints.ts'
+
 const BASE_MISMATCH_FORBIDDEN_VERDICTS: ReadonlySet<ComparisonVerdict> = new Set([
   'ADOPT_B',
   'FUSE_BASE_A',
   'FUSE_BASE_B',
 ])
+
+const BASE_MISMATCH_ALLOWED_VERDICTS = ['ADOPT_A', 'REWORK_REQUIRED', 'SKIPPED'] as const
+const BASE_MISMATCH_ALLOWED_CANDIDATES = ['A', "A'", "B'"] as const
+const NON_NOT_RUN_COMPARISON_STATUSES = COMPARISON_STATUSES.filter(s => s !== 'NOT_RUN')
 
 const DEGRADED_ERROR_STATUSES: ReadonlySet<string> = new Set([
   'DEGRADED_FAILED',
@@ -62,20 +73,23 @@ export function loadDraftStateSchema(startUrl?: string): Record<string, unknown>
  */
 export function resolveFinalOutcome(input: StateMachineInput): StateMachineResult {
   if (input.implementation_status === 'IN_PROGRESS') {
-    return { valid: false, reason: 'IN_PROGRESS is not a terminal state.' }
+    return {
+      valid: false,
+      reason: `IN_PROGRESS is not a terminal state; keep lifecycle_state="active" or transition implementation_status to a terminal state. ${formatAllowedValues(TERMINAL_IMPLEMENTATION_STATUSES)}`,
+    }
   }
 
   if (input.verdict !== undefined) {
     if (input.comparison_status === 'BASE_MISMATCH' && BASE_MISMATCH_FORBIDDEN_VERDICTS.has(input.verdict)) {
       return {
         valid: false,
-        reason: `Verdict ${input.verdict} is forbidden under BASE_MISMATCH.`,
+        reason: `Verdict ${input.verdict} is forbidden under BASE_MISMATCH; change comparison_status or set comparisons[].verdict to an allowed verdict. ${formatAllowedValues(BASE_MISMATCH_ALLOWED_VERDICTS)}`,
       }
     }
     if (DEGRADED_ERROR_STATUSES.has(input.comparison_status) && input.verdict !== 'SKIPPED') {
       return {
         valid: false,
-        reason: `Comparison status ${input.comparison_status} requires verdict SKIPPED, got ${input.verdict}.`,
+        reason: `Comparison status ${input.comparison_status} requires verdict SKIPPED, got ${input.verdict}; set comparisons[].verdict to "SKIPPED" or update comparison_status.`,
       }
     }
   }
@@ -84,7 +98,7 @@ export function resolveFinalOutcome(input: StateMachineInput): StateMachineResul
     if (input.comparison_status !== 'NOT_RUN' || input.selected_candidate !== 'PENDING') {
       return {
         valid: false,
-        reason: 'TEAM_MODE_REQUIRED requires comparison_status NOT_RUN and selected_candidate PENDING.',
+        reason: `TEAM_MODE_REQUIRED requires comparison_status="NOT_RUN" and selected_candidate="PENDING" (got comparison_status="${input.comparison_status}", selected_candidate="${input.selected_candidate}"); set both fields accordingly or change implementation_status.`,
       }
     }
     return { valid: true, final_outcome: 'TEAM_MODE_REQUIRED', reports: [] }
@@ -102,7 +116,7 @@ export function resolveFinalOutcome(input: StateMachineInput): StateMachineResul
   if (input.runtime_verification === 'FAIL' || input.ci_verification === 'FAIL') {
     return {
       valid: false,
-      reason: 'Failed runtime or CI verification cannot finalize as LOCAL_PASS; rework or transition to HUMAN_DECISION_REQUIRED.',
+      reason: 'Failed runtime or CI verification cannot finalize as LOCAL_PASS; fix and re-verify until PASS/NOT_REQUESTED, or transition implementation_status to BLOCKED | HUMAN_DECISION_REQUIRED.',
     }
   }
 
@@ -113,14 +127,14 @@ export function resolveFinalOutcome(input: StateMachineInput): StateMachineResul
   if (input.selected_candidate === 'PENDING') {
     return {
       valid: false,
-      reason: 'Finalizing with satisfied verifications requires a concrete selected_candidate.',
+      reason: `Finalizing with satisfied verifications requires a concrete selected_candidate (not "PENDING"), or keep runtime/ci_verification="PENDING" for LOCAL_PASS_ONLY. ${formatAllowedValues(CONCRETE_CANDIDATE_KINDS)}`,
     }
   }
 
   if (input.comparison_status === 'NOT_RUN') {
     return {
       valid: false,
-      reason: 'LOCAL_PASS with satisfied verifications cannot have comparison_status NOT_RUN.',
+      reason: `LOCAL_PASS with satisfied verifications cannot have comparison_status="NOT_RUN"; complete Stage 4 comparison or set comparison_status to a completed status. ${formatAllowedValues(NON_NOT_RUN_COMPARISON_STATUSES)}`,
     }
   }
 
@@ -128,7 +142,7 @@ export function resolveFinalOutcome(input: StateMachineInput): StateMachineResul
     if (input.selected_candidate === 'B' || input.selected_candidate === 'C') {
       return {
         valid: false,
-        reason: `Candidate ${input.selected_candidate} is forbidden under BASE_MISMATCH.`,
+        reason: `Candidate ${input.selected_candidate} is forbidden under BASE_MISMATCH; choose a non-B/C candidate or fix base alignment. ${formatAllowedValues(BASE_MISMATCH_ALLOWED_CANDIDATES)}`,
       }
     }
     return {
@@ -142,7 +156,7 @@ export function resolveFinalOutcome(input: StateMachineInput): StateMachineResul
     if (input.selected_candidate !== 'A') {
       return {
         valid: false,
-        reason: `${input.comparison_status} only permits selected_candidate A.`,
+        reason: `${input.comparison_status} only permits selected_candidate="A" (got "${input.selected_candidate}"); set selected_candidate="A" or update comparison_status.`,
       }
     }
     return {
@@ -156,7 +170,7 @@ export function resolveFinalOutcome(input: StateMachineInput): StateMachineResul
     if (input.evidence_waiver_signed !== true) {
       return {
         valid: false,
-        reason: 'EVIDENCE_UNAVAILABLE with evidence_gap=true requires explicit evidence_waiver_signed=true or HUMAN_DECISION_REQUIRED.',
+        reason: 'EVIDENCE_UNAVAILABLE with evidence_gap=true requires explicit evidence_waiver_signed=true (after human sign-off) or transitioning implementation_status to HUMAN_DECISION_REQUIRED.',
       }
     }
     if (input.selected_candidate === 'C') {
@@ -201,7 +215,7 @@ export function validateManifestTransition(manifest: ManifestTransitionInput): S
   if (!isPlainRecord(raw) || !isPlainRecord(raw.status) || !Array.isArray(raw.comparisons)) {
     return {
       valid: false,
-      reason: 'Malformed RunManifest: expected object with status object and comparisons array.',
+      reason: 'Malformed RunManifest: expected a JSON object with a nested status object ({implementation_status, runtime_verification, ci_verification, comparison_status}) and a comparisons array.',
     }
   }
   const latestComparison = manifest.comparisons.at(-1)
@@ -219,7 +233,7 @@ export function validateManifestTransition(manifest: ManifestTransitionInput): S
   if (resolved.final_outcome !== manifest.final_outcome) {
     return {
       valid: false,
-      reason: `Declared final_outcome ${manifest.final_outcome} does not match resolved ${resolved.final_outcome}.`,
+      reason: `Declared final_outcome "${manifest.final_outcome}" does not match resolved "${resolved.final_outcome}"; set final_outcome="${resolved.final_outcome}" or update status/comparisons/selected_candidate to match.`,
     }
   }
   return resolved

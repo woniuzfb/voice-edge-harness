@@ -1,9 +1,10 @@
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { getVeStatus, reviewProposals } from '../src/broker.ts'
-import { createDraft, freezeDraft } from '../src/drafts.ts'
+import { createDraft, freezeDraft, syncManualEdit } from '../src/drafts.ts'
 import { sha256Hex } from '../src/path-safety.ts'
 
 const LESSONS_HASH = sha256Hex('isolation-effective-lessons')
@@ -221,6 +222,95 @@ describe('BUG_REPRO & ISOLATION_SENTINEL: strict VEH_HOME read/write isolation',
       } else {
         process.env.VEH_HOME = prevVehHome
       }
+      await restoreSentinelPermissions(sentinel)
+      await rm(sentinelVehHome, { recursive: true, force: true })
+      await rm(isolatedVehHome, { recursive: true, force: true })
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('PRESERVATION & ISOLATION_SENTINEL: getVeStatus returns updated_at descending order after revising an older draft without touching sentinel VEH_HOME or writing to isolated repo', async () => {
+    const snapshotTree = async (rootDir: string): Promise<Record<string, { mtimeMs: number; sha256: string }>> => {
+      const result: Record<string, { mtimeMs: number; sha256: string }> = {}
+      if (!existsSync(rootDir)) return result
+      const walk = async (dir: string, relPrefix: string): Promise<void> => {
+        const entries = (await readdir(dir)).sort()
+        for (const name of entries) {
+          const full = join(dir, name)
+          const rel = relPrefix.length === 0 ? name : `${relPrefix}/${name}`
+          const st = await lstat(full)
+          if (st.isDirectory()) {
+            await walk(full, rel)
+          } else {
+            const bytes = await readFile(full)
+            result[rel] = { mtimeMs: st.mtimeMs, sha256: sha256Hex(bytes) }
+          }
+        }
+      }
+      await walk(rootDir, '')
+      return result
+    }
+
+    const sentinelVehHome = await mkdtemp(join(tmpdir(), 've-iso-order-sentinel-'))
+    const isolatedVehHome = await mkdtemp(join(tmpdir(), 've-iso-order-isolated-'))
+    const repo = await mkdtemp(join(tmpdir(), 've-iso-order-repo-'))
+    const sentinel = await setupSentinelVeDir(sentinelVehHome)
+
+    try {
+      const ceiling = dirname(repo)
+      const isolatedEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        VEH_HOME: isolatedVehHome,
+        GIT_CEILING_DIRECTORIES: ceiling,
+      }
+
+      const older = await createDraft(repo, 'older revised draft', {
+        draftId: '2026-12-01_0900_old_revised',
+        initialContent: CLEAN_PROMPT,
+        effectiveLessonsSha256: LESSONS_HASH,
+        templateSha256: TEMPLATE_HASH,
+        env: isolatedEnv,
+        now: new Date('2026-12-01T09:00:00.000Z'),
+      })
+      const middle = await createDraft(repo, 'middle draft', {
+        draftId: '2026-12-05_1430_middle',
+        initialContent: CLEAN_PROMPT,
+        effectiveLessonsSha256: LESSONS_HASH,
+        templateSha256: TEMPLATE_HASH,
+        env: isolatedEnv,
+        now: new Date('2026-12-05T14:30:00.000Z'),
+      })
+      const newer = await createDraft(repo, 'newer draft', {
+        draftId: '2026-12-08_2316_newer',
+        initialContent: CLEAN_PROMPT,
+        effectiveLessonsSha256: LESSONS_HASH,
+        templateSha256: TEMPLATE_HASH,
+        env: isolatedEnv,
+        now: new Date('2026-12-08T23:16:00.000Z'),
+      })
+
+      // Revise the oldest draft so its updated_at becomes the newest
+      const olderVersionPath = join(repo, '.memory', 'foreman', 'drafts', older.draft_id, older.current_version_file)
+      await writeFile(olderVersionPath, `${CLEAN_PROMPT}\n- Revised addendum\n`, 'utf8')
+      const synced = await syncManualEdit(repo, older.draft_id, new Date('2026-12-09T01:00:00.000Z'))
+      expect(synced?.capturedManualEdit).toBe(true)
+      expect(synced?.state.revision).toBe(2)
+
+      const repoBefore = await snapshotTree(repo)
+      const isolatedVehBefore = await snapshotTree(isolatedVehHome)
+
+      const status = await getVeStatus(repo, isolatedEnv)
+      expect(status.vehHome).toBe(isolatedVehHome)
+      expect(status.activeDrafts.map(d => d.draftId)).toEqual([
+        older.draft_id,
+        newer.draft_id,
+        middle.draft_id,
+      ])
+
+      expect(await snapshotTree(repo)).toEqual(repoBefore)
+      expect(await snapshotTree(isolatedVehHome)).toEqual(isolatedVehBefore)
+      await assertSentinelUntouchedAndRestore(sentinel)
+    } finally {
       await restoreSentinelPermissions(sentinel)
       await rm(sentinelVehHome, { recursive: true, force: true })
       await rm(isolatedVehHome, { recursive: true, force: true })

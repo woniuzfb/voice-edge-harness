@@ -24,3 +24,7 @@
 - `pnpm run test`
 
 ````
+
+> 本版 Prompt 设计要点摘要
+
+- VE_IMPL_SUMMARY_SENTINEL: Summary item that must stay outside /ve run impl user message.

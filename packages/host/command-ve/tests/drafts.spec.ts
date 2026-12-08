@@ -10,6 +10,7 @@ import {
   DRAFT_ONLY_HEADER,
   evaluateFreezeGates,
   extractStructuredSectionHeadings,
+  findForbiddenFrozenProofMarkers,
   findUnresolvedPlaceholders,
   formatFrozenExport,
   formatFrozenProof,
@@ -18,6 +19,7 @@ import {
   getDraftDir,
   loadFrozenDraftForRun,
   normalizeDraftContent,
+  parseFrozenExport,
   readDraftReviews,
   readDraftState,
   resolveEffectivePromptHash,
@@ -29,9 +31,11 @@ import {
   syncManualEdit,
   unwrapDraftContractFence,
   validateExternalReviewRecord,
+  validateFrozenSummaryTail,
 } from '../src/drafts.ts'
+import { formatNextExecutableCommands, getNextExecutableCommands } from '../src/next-commands.ts'
 import { sha256Hex } from '../src/path-safety.ts'
-import { ROLE_LESSON_SEED_FILES } from '../src/seeds.ts'
+import { ensureSeeds, ROLE_LESSON_SEED_FILES } from '../src/seeds.ts'
 import { loadDraftStateSchema } from '../src/state-machine.ts'
 import type { DraftState, ExternalReviewRecord } from '../src/types.ts'
 
@@ -3645,18 +3649,52 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       expect(renderedZh).toMatch(/\[(?:当前会话|独立新会话)\]/u)
     }
 
+    // Default foreman_draft_ready emits exactly 2 audit commands (--max-rounds 3 and --read-only)
+    const defaultAuditItems = getNextExecutableCommands('foreman_draft_ready', { draftId })
+      .filter(item => item.command.startsWith('/ve run audit '))
+    expect(defaultAuditItems.map(item => item.command)).toEqual([
+      `/ve run audit ${draftId} --max-rounds 3`,
+      `/ve run audit ${draftId} --read-only`,
+    ])
+
+    // Custom maxRounds: 2 updates the first command in place without adding a 3rd audit command
+    const customAuditItems = getNextExecutableCommands('foreman_draft_ready', { draftId, maxRounds: 2 })
+      .filter(item => item.command.startsWith('/ve run audit '))
+    expect(customAuditItems.map(item => item.command)).toEqual([
+      `/ve run audit ${draftId} --max-rounds 2`,
+      `/ve run audit ${draftId} --read-only`,
+    ])
+
+    // Invalid maxRounds safely fall back to 3
+    for (const invalid of [0, -1, 1.5, Number.NaN]) {
+      const fallbackAuditItems = getNextExecutableCommands('foreman_draft_ready', { draftId, maxRounds: invalid })
+        .filter(item => item.command.startsWith('/ve run audit '))
+      expect(fallbackAuditItems.map(item => item.command)).toEqual([
+        `/ve run audit ${draftId} --max-rounds 3`,
+        `/ve run audit ${draftId} --read-only`,
+      ])
+    }
+
     const foremanReady = formatNextExecutableCommands('foreman_draft_ready', {
       draftId,
       includeReview: true,
       maxRounds: 2,
     })
-    expect(foremanReady).toContain(`/ve run audit ${draftId}\n`)
-    expect(foremanReady).toContain(`/ve run audit ${draftId} --read-only\n`)
     expect(foremanReady).toContain(`/ve run audit ${draftId} --max-rounds 2\n`)
+    expect(foremanReady).toContain(`/ve run audit ${draftId} --read-only\n`)
+    expect(foremanReady).not.toContain(`/ve run audit ${draftId}\n`)
     expect(foremanReady).toContain(`/ve check ${draftId}`)
     expect(foremanReady).toContain(`/ve resume ${draftId}`)
     expect(foremanReady).toContain(`/ve freeze ${draftId}`)
     expect(foremanReady).toContain('/ve review')
+
+    // audit_read_only_fix and audit_escalated expand --max-rounds 3 by default
+    const roFixAuditCmd = getNextExecutableCommands('audit_read_only_fix', { draftId })
+      .find(item => item.command.startsWith('/ve run audit '))
+    expect(roFixAuditCmd?.command).toBe(`/ve run audit ${draftId} --max-rounds 3`)
+    const escalatedAuditCmd = getNextExecutableCommands('audit_escalated', { draftId })
+      .find(item => item.command.startsWith('/ve run audit '))
+    expect(escalatedAuditCmd?.command).toBe(`/ve run audit ${draftId} --max-rounds 3`)
 
     const auditReady = formatNextExecutableCommands('audit_ready', { draftId })
     expect(auditReady).toContain('[Current session]')
@@ -3810,6 +3848,496 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(driveBlocked.ok).toBe(false)
     if (!driveBlocked.ok) {
       expect(driveBlocked.error).toContain('Absolute paths are forbidden')
+    }
+  })
+
+  it('BUG_REPRO (Oracle 2, 3, 5): generateAuditPrompt defaults max_rounds=3, enforces startup Layer 2 gate + /tmp report link on both revisable and read-only paths, and injects Layer 2 budget warning without leaking Layer 1', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', '03-lessons.md'), `# Layer 1\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(4200)}\n`, 'utf8')
+
+    const draft = await createDraft(repo, 'oracle 2 3 5 audit prompt check', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    // 1. Default revisable audit prompt
+    const revisable = await generateAuditPrompt(repo, draft.draft_id)
+    expect(revisable.ok).toBe(true)
+    if (!revisable.ok) return
+    expect(revisable.maxRounds).toBe(3)
+    expect(revisable.content).toContain('- max_rounds: `3`')
+    expect(revisable.content).toContain('Startup mandatory Layer 2 lessons self-check & curation gate (STRICT)')
+    expect(revisable.content).toContain(`/tmp/ve-audit-report-${draft.draft_id}.md`)
+    expect(revisable.content).toContain('NEVER use `file://`')
+    expect(revisable.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+    expect(revisable.content).toContain('[Layer 2 audit-lead Lessons Budget Warning]')
+    expect(revisable.content).not.toMatch(/before closure/iu)
+    expect(revisable.content).not.toContain('CURATION REQUIRED')
+    expect(revisable.content).not.toContain('CURATION RECOMMENDED')
+    expect(revisable.content).toContain(`/ve run audit ${draft.draft_id} --max-rounds 3`)
+
+    // 2. Read-only audit prompt with custom maxRounds=2 still recommends default --max-rounds 3 for revisable handoff
+    const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true, maxRounds: 2 })
+    expect(readOnly.ok).toBe(true)
+    if (!readOnly.ok) return
+    expect(readOnly.maxRounds).toBe(2)
+    expect(readOnly.content).toContain('- max_rounds: `2`')
+    expect(readOnly.content).toContain('Startup mandatory Layer 2 lessons self-check & curation gate (STRICT)')
+    expect(readOnly.content).toContain(`/tmp/ve-audit-report-${draft.draft_id}.md`)
+    expect(readOnly.content).toContain('NEVER use `file://`')
+    expect(readOnly.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+    expect(readOnly.content).toContain('[Layer 2 audit-lead Lessons Budget Warning]')
+    expect(readOnly.content).not.toMatch(/before closure/iu)
+    expect(readOnly.content).not.toContain('CURATION REQUIRED')
+    expect(readOnly.content).not.toContain('CURATION RECOMMENDED')
+    expect(readOnly.content).toContain(`/ve run audit ${draft.draft_id} --max-rounds 3`)
+  })
+
+  it('BUG_REPRO (Oracle 8 & 10): generateAuditPrompt enforces no-self-investigation and read-only baseline pre-check with revisable Gate 2 open_blockers vs read-only Gate 3 OPEN P1 routing', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'oracle 8 and 10 baseline failure closure', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    // 1. Revisable audit prompt: Goal 6 + Goal 4 (safe read-only filtering, NOT_RUN_SIDE_EFFECT, Gate 2 open_blockers escalation)
+    const revisable = await generateAuditPrompt(repo, draft.draft_id)
+    expect(revisable.ok).toBe(true)
+    if (!revisable.ok) return
+    expect(revisable.content).toContain('Audit Team Lead MUST NEVER self-investigate root causes without delegating to subagents in either regular audit or rework phases')
+    expect(revisable.content).toContain('pre-run non-mutating read-only baseline checks locked in the draft DoD')
+    expect(revisable.content).toContain('does NOT violate anti-recursion')
+    expect(revisable.content).toContain('NOT_RUN_SIDE_EFFECT')
+    expect(revisable.content).toContain('state.json -> open_blockers')
+    expect(revisable.content).toContain('stop_reason: "human_architecture_decision"')
+    expect(revisable.content).toContain('is_final_handoff: true')
+    expect(revisable.content).not.toMatch(/before closure/iu)
+    expect(revisable.content).not.toContain('CURATION REQUIRED')
+
+    // 2. Read-only audit prompt: Goal 6 + Goal 4 (never edit state.json, OPEN P1 + read_only_report Gate 3 block)
+    const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
+    expect(readOnly.ok).toBe(true)
+    if (!readOnly.ok) return
+    expect(readOnly.content).toContain('Audit Team Lead MUST NEVER self-investigate root causes without delegating to subagents in either regular audit or rework phases')
+    expect(readOnly.content).toContain('pre-run non-mutating read-only baseline checks locked in the draft DoD')
+    expect(readOnly.content).toContain('NOT_RUN_SIDE_EFFECT')
+    expect(readOnly.content).toContain('`--read-only` mode MUST NEVER modify `state.json`')
+    expect(readOnly.content).toContain('P1 (status: "OPEN")')
+    expect(readOnly.content).toContain('stop_reason: "read_only_report"')
+    expect(readOnly.content).toContain('Gate 3')
+    expect(readOnly.content).not.toMatch(/before closure/iu)
+    expect(readOnly.content).not.toContain('CURATION REQUIRED')
+
+    // 3. Programmatic Gate 2 enforcement: out-of-whitelist baseline failure recorded in state.json -> open_blockers blocks /ve freeze
+    const blockedState: DraftState = {
+      ...draft,
+      open_blockers: ['Out-of-whitelist pre-existing test failure in verify-type-equiv requires user decision'],
+    }
+    const gate2Blocked = evaluateFreezeGates(blockedState, CLEAN_PROMPT, [], draft.frozen_basis_hashes)
+    expect(gate2Blocked.ok).toBe(false)
+    expect(gate2Blocked.failures.some(f => f.includes('Gate 2 failed:') && f.includes('open blocker'))).toBe(true)
+  })
+
+  it('BUG_REPRO (Oracle 1, 2, 3, 4): parseFrozenExport, loadFrozenDraftForRun, and checkDraftGates/freezeDraft strip presentation wrappers consistently and unify VE_FROZEN_PROOF validation fail-closed', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+
+    // 1. Standard draft with trailing design summary + embedded 3-backtick code block + inline & fenced VE_FROZEN_PROOF mentions
+    const bodySentinel = 'VE_EXEC_BODY_SENTINEL_20261209'
+    const summarySentinel = 'VE_DESIGN_SUMMARY_SENTINEL_20261209'
+    const richDraftContent = [
+      '# Rich Frozen Prompt Contract',
+      '## 目标',
+      `- ${bodySentinel}`,
+      '- 行内反引号提及 `<!-- VE_FROZEN_PROOF:BEGIN -->` 与 `<!-- VE_FROZEN_PROOF:END -->` 应合法放行。',
+      '```markdown',
+      '<!-- VE_FROZEN_PROOF:BEGIN -->',
+      '> Example fenced proof block inside body',
+      '<!-- VE_FROZEN_PROOF:END -->',
+      '```',
+      '~~~markdown',
+      '<!-- VE_FROZEN_PROOF:BEGIN -->',
+      '> Example tilde-fenced proof block inside body',
+      '<!-- VE_FROZEN_PROOF:END -->',
+      '~~~',
+      '## 非目标',
+      '- 不修改磁盘导出格式',
+      '## 写入白名单',
+      '- packages/host/command-ve/src/drafts.ts',
+      '## Oracle',
+      '- executablePrompt 剥离展示外壳与尾部摘要',
+      '## DoD',
+      '- vitest 全绿',
+      '',
+      '---',
+      '',
+      '## 二、本版 Prompt 设计要点摘要',
+      '',
+      `- ${summarySentinel}`,
+      '- 摘要内闭合代码块中的 `# not-a-heading` 允许保留：',
+      '```sh',
+      '# shell comment inside summary fence',
+      '```',
+      '',
+    ].join('\n')
+
+    const richDraft = await createDraft(repo, 'rich frozen export unwrap', {
+      initialContent: richDraftContent,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    // checkDraftGates -> freezeDraft -> loadFrozenDraftForRun must all succeed consistently
+    const checked = await checkDraftGates(repo, richDraft.draft_id, { env })
+    expect(checked.ok).toBe(true)
+    expect(checked.failures).toEqual([])
+
+    const frozen = await freezeDraft(repo, richDraft.draft_id, { env })
+    expect(frozen.ok).toBe(true)
+    if (!frozen.ok) return
+
+    // Disk export keeps presentation wrapper and summary tail
+    const diskExport = await readFile(join(repo, frozen.exportPath), 'utf8')
+    expect(diskExport).toContain('> 可直接复制使用的 Prompt')
+    expect(diskExport).toContain('> 本版 Prompt 设计要点摘要')
+    expect(diskExport).toContain(summarySentinel)
+
+    // loadFrozenDraftForRun returns unwrapped executablePrompt (proof + body, no shell/fence/summary)
+    const loaded = await loadFrozenDraftForRun(repo, richDraft.draft_id)
+    expect(loaded.ok).toBe(true)
+    if (!loaded.ok) return
+    expect(loaded.executablePrompt.startsWith('<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toBe(true)
+    expect(loaded.executablePrompt).toContain(bodySentinel)
+    expect(loaded.executablePrompt).toContain('`<!-- VE_FROZEN_PROOF:BEGIN -->`')
+    expect(loaded.executablePrompt).toContain('~~~markdown')
+    expect(loaded.executablePrompt).not.toContain('可直接复制使用的 Prompt')
+    expect(loaded.executablePrompt).not.toContain('````markdown')
+    expect(loaded.executablePrompt).not.toContain('本版 Prompt 设计要点摘要')
+    expect(loaded.executablePrompt).not.toContain(summarySentinel)
+    expect(loaded.canonicalBody).toContain('`<!-- VE_FROZEN_PROOF:BEGIN -->`')
+    expect(sha256Hex(loaded.canonicalBody)).toBe(loaded.state.final_prompt_sha256)
+
+    // 2. Legacy ## wrapper, no-summary export, and legacy unwrapped export all yield clean executablePrompt
+    const stateAbs = join(repo, '.memory', 'foreman', 'drafts', richDraft.draft_id, 'state.json')
+    const exportAbs = join(repo, frozen.exportPath)
+    const baseState = JSON.parse(await readFile(stateAbs, 'utf8')) as DraftState
+
+    const legacyHeadingExport = diskExport.replace('> 可直接复制使用的 Prompt', '## 可直接复制使用的 Prompt')
+    await writeFile(exportAbs, legacyHeadingExport, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...baseState, frozen_export_sha256: sha256Hex(legacyHeadingExport) }, null, 2))
+    const loadedLegacyHeading = await loadFrozenDraftForRun(repo, richDraft.draft_id)
+    expect(loadedLegacyHeading.ok).toBe(true)
+    if (loadedLegacyHeading.ok) {
+      expect(loadedLegacyHeading.executablePrompt).toBe(loaded.executablePrompt)
+      expect(loadedLegacyHeading.executablePrompt).not.toContain('## 可直接复制使用的 Prompt')
+    }
+
+    const noSummaryExport = formatFrozenExport(
+      loaded.executablePrompt.slice(0, loaded.executablePrompt.indexOf('<!-- VE_FROZEN_PROOF:END -->') + '<!-- VE_FROZEN_PROOF:END -->'.length),
+      loaded.canonicalBody,
+    )
+    await writeFile(exportAbs, noSummaryExport, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...baseState, frozen_export_sha256: sha256Hex(noSummaryExport) }, null, 2))
+    const loadedNoSummary = await loadFrozenDraftForRun(repo, richDraft.draft_id)
+    expect(loadedNoSummary.ok).toBe(true)
+    if (loadedNoSummary.ok) {
+      expect(loadedNoSummary.executablePrompt).toBe(loaded.executablePrompt)
+    }
+
+    const legacyUnwrappedExport = loaded.executablePrompt
+    await writeFile(exportAbs, legacyUnwrappedExport, 'utf8')
+    await writeFile(stateAbs, JSON.stringify({ ...baseState, frozen_export_sha256: sha256Hex(legacyUnwrappedExport) }, null, 2))
+    const loadedUnwrapped = await loadFrozenDraftForRun(repo, richDraft.draft_id)
+    expect(loadedUnwrapped.ok).toBe(true)
+    if (loadedUnwrapped.ok) {
+      expect(loadedUnwrapped.executablePrompt).toBe(loaded.executablePrompt)
+    }
+
+    // 3. Fail-Closed guards: prose VE_FROZEN_PROOF, unclosed fence injection, nested proof markers, invalid summary tail
+    expect(findForbiddenFrozenProofMarkers('prose <!-- VE_FROZEN_PROOF:BEGIN --> here')).toHaveLength(1)
+    expect(findForbiddenFrozenProofMarkers('prose <!-- VE_FROZEN_PROOF:END --> here')).toHaveLength(1)
+    expect(findForbiddenFrozenProofMarkers('```md\n<!-- VE_FROZEN_PROOF:BEGIN -->\n')).toHaveLength(1)
+    expect(findForbiddenFrozenProofMarkers('    ```\n<!-- VE_FROZEN_PROOF:BEGIN -->\n    ```')).toHaveLength(1)
+    expect(findForbiddenFrozenProofMarkers('```md\n<!-- VE_FROZEN_PROOF:BEGIN -->\n```')).toHaveLength(0)
+
+    expect(validateFrozenSummaryTail('').ok).toBe(false)
+    expect(validateFrozenSummaryTail('- ok `<!-- VE_FROZEN_PROOF:BEGIN -->`').ok).toBe(false)
+    expect(validateFrozenSummaryTail('- ok `<!-- VE_FROZEN_PROOF:END -->`').ok).toBe(false)
+    expect(validateFrozenSummaryTail('```sh\n# unclosed fence\n# Top Heading\n').ok).toBe(false)
+    expect(validateFrozenSummaryTail('```sh\n# closed fence comment\n```\n- ok\n').ok).toBe(true)
+
+    const nestedProofRaw = [
+      '<!-- VE_FROZEN_PROOF:BEGIN -->',
+      '> **FROZEN_PROOF**',
+      '<!-- VE_FROZEN_PROOF:BEGIN -->',
+      '> nested',
+      '<!-- VE_FROZEN_PROOF:END -->',
+      '',
+      '# Body',
+    ].join('\n')
+    const nestedParsed = parseFrozenExport(nestedProofRaw)
+    expect(nestedParsed.ok).toBe(false)
+    if (!nestedParsed.ok) {
+      expect(nestedParsed.code).toBe('malformed_proof')
+    }
+
+    // Gate rejection for prose VE_FROZEN_PROOF and bad summary tail
+    const proseMarkerDraft = await createDraft(repo, 'prose marker rejected', {
+      initialContent: `${CLEAN_PROMPT}\n<!-- VE_FROZEN_PROOF:BEGIN -->\n`,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const proseCheck = await checkDraftGates(repo, proseMarkerDraft.draft_id, { env })
+    expect(proseCheck.ok).toBe(false)
+    expect(proseCheck.failures.some(f => f.includes('VE_FROZEN_PROOF'))).toBe(true)
+    const proseFreeze = await freezeDraft(repo, proseMarkerDraft.draft_id, { env })
+    expect(proseFreeze.ok).toBe(false)
+
+    const badSummaryDraft = await createDraft(repo, 'bad summary rejected', {
+      initialContent: `${CLEAN_PROMPT}\n---\n## 二、本版 Prompt 设计要点摘要\n\n- <!-- VE_FROZEN_PROOF:END -->\n`,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const badSummaryCheck = await checkDraftGates(repo, badSummaryDraft.draft_id, { env })
+    expect(badSummaryCheck.ok).toBe(false)
+    expect(badSummaryCheck.failures.some(f => f.includes('design summary'))).toBe(true)
+
+    // Tampered export injecting duplicate VE_FROZEN_PROOF in prose (with recomputed frozen_export_sha256) fails closed
+    const tamperedDupBody = `${loaded.canonicalBody}\n<!-- VE_FROZEN_PROOF:BEGIN -->\n> forged\n<!-- VE_FROZEN_PROOF:END -->\n`
+    const tamperedDupExport = formatFrozenExport(
+      formatFrozenProof({
+        draftId: baseState.draft_id,
+        taskSlug: baseState.task_slug,
+        finalPromptPath: frozen.exportPath,
+        finalPromptSha256: sha256Hex(tamperedDupBody),
+        frozenAt: '2026-12-09T00:00:00.000Z',
+      }),
+      tamperedDupBody,
+    )
+    await writeFile(exportAbs, tamperedDupExport, 'utf8')
+    await writeFile(
+      stateAbs,
+      JSON.stringify({
+        ...baseState,
+        final_prompt_sha256: sha256Hex(tamperedDupBody),
+        frozen_export_sha256: sha256Hex(tamperedDupExport),
+      }, null, 2),
+    )
+    const dupRes = await loadFrozenDraftForRun(repo, richDraft.draft_id)
+    expect(dupRes.ok).toBe(false)
+    if (!dupRes.ok) {
+      expect(dupRes.error).toContain('stripFrozenProof')
+    }
+  })
+
+  it('BUG_REPRO (Oracle 5): foreman_draft_ready places /ve run impl <draft_id> after /ve freeze and before /ve review as a standalone fenced code block', () => {
+    const draftId = '2026-12-09_0900_standalone_impl'
+    const enItems = getNextExecutableCommands('foreman_draft_ready', { draftId, includeReview: true, locale: 'en' })
+    const freezeIdx = enItems.findIndex(item => item.command === `/ve freeze ${draftId}`)
+    const implIdx = enItems.findIndex(item => item.command === `/ve run impl ${draftId}`)
+    const reviewIdx = enItems.findIndex(item => item.command === '/ve review')
+
+    expect(freezeIdx).toBeGreaterThanOrEqual(0)
+    expect(implIdx).toBe(freezeIdx + 1)
+    expect(reviewIdx).toBe(implIdx + 1)
+    expect(enItems[implIdx]?.sessionScope).toBe('new')
+    expect(enItems[implIdx]?.description).toContain('/ve freeze')
+
+    const zhItems = getNextExecutableCommands('foreman_draft_ready', { draftId, includeReview: true, locale: 'zh' })
+    const zhImpl = zhItems.find(item => item.command === `/ve run impl ${draftId}`)
+    expect(zhImpl?.sessionScope).toBe('new')
+    expect(zhImpl?.description).toContain('/ve freeze')
+
+    const renderedEn = formatNextExecutableCommands('foreman_draft_ready', { draftId, includeReview: true, locale: 'en' })
+    expect(renderedEn).toContain('[Separate new session]')
+    expect(renderedEn).toContain(`\`\`\`text\n/ve run impl ${draftId}\n\`\`\``)
+
+    const renderedZh = formatNextExecutableCommands('foreman_draft_ready', { draftId, includeReview: true, locale: 'zh' })
+    expect(renderedZh).toContain('[独立新会话]')
+    expect(renderedZh).toContain(`\`\`\`text\n/ve run impl ${draftId}\n\`\`\``)
+  })
+
+  it('BUG_REPRO & PRESERVATION (2.18.0 Oracle 1): resumeDraft detects drifted & status-only BASIS_STALE read-only, validates human basis_override_ack, and preserves BASIS_STALE on superseded frozen drafts', async () => {
+    const ceiling = await mkdtemp(join(tmpdir(), 've-drafts-v218-oracle1-'))
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    tempDirs.push(ceiling)
+    const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+    await ensureSeeds(join(vehHome, 've'))
+
+    const draft = await createDraft(repo, 'basis stale resume detection', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    // 1. FRESH draft -> basisStale: false, driftedBasisFiles: []
+    const freshRes = await resumeDraft(repo, draft.draft_id, { env })
+    expect(freshRes.ok).toBe(true)
+    if (freshRes.ok) {
+      expect(freshRes.basisStale).toBe(false)
+      expect(freshRes.driftedBasisFiles).toEqual([])
+      expect(Object.keys(freshRes.currentBasisHashes ?? {}).length).toBeGreaterThan(0)
+    }
+
+    // 2. Live basis hash drift -> basisStale: true without mutating state.json on disk
+    const stateAbs = join(repo, '.memory/foreman/drafts', draft.draft_id, 'state.json')
+    const beforeStateRaw = await readFile(stateAbs, 'utf8')
+    await writeFile(join(vehHome, 've', '01-prompt-spec.md'), '# Drifted 01-prompt-spec\n', 'utf8')
+    const driftedHashes = await computeBasisHashes(repo, env)
+
+    const driftedRes = await resumeDraft(repo, draft.draft_id, { env })
+    expect(driftedRes.ok).toBe(true)
+    if (driftedRes.ok) {
+      expect(driftedRes.basisStale).toBe(true)
+      expect(driftedRes.driftedBasisFiles).toContain('$VEH_HOME/ve/01-prompt-spec.md')
+      expect(driftedRes.currentBasisHashes?.['$VEH_HOME/ve/01-prompt-spec.md']).toBe(driftedHashes['$VEH_HOME/ve/01-prompt-spec.md'])
+    }
+    const afterDriftedState = JSON.parse(await readFile(stateAbs, 'utf8')) as typeof draft
+    const beforeDriftedState = JSON.parse(beforeStateRaw) as typeof draft
+    expect(afterDriftedState.frozen_basis_hashes).toEqual(beforeDriftedState.frozen_basis_hashes)
+    expect(afterDriftedState.basis_status).toBe('FRESH')
+    expect(afterDriftedState.basis_override_ack).toBeNull()
+
+    // 3. Valid human basis_override_ack matching live hashes clears basisStale; mismatched hashes stay stale
+    await writeFile(
+      stateAbs,
+      JSON.stringify({
+        ...afterDriftedState,
+        basis_override_ack: {
+          acknowledged: true,
+          acknowledged_by: 'user',
+          acknowledged_at: '2026-12-09T00:00:00.000Z',
+          frozen_basis_hashes: afterDriftedState.frozen_basis_hashes,
+          current_basis_hashes: { '$VEH_HOME/ve/01-prompt-spec.md': sha256Hex('stale-mismatch') },
+        },
+      }, null, 2),
+      'utf8',
+    )
+    const mismatchedAckRes = await resumeDraft(repo, draft.draft_id, { env })
+    expect(mismatchedAckRes.ok).toBe(true)
+    if (mismatchedAckRes.ok) {
+      expect(mismatchedAckRes.basisStale).toBe(true)
+    }
+
+    await writeFile(
+      stateAbs,
+      JSON.stringify({
+        ...afterDriftedState,
+        basis_override_ack: {
+          acknowledged: true,
+          acknowledged_by: 'user',
+          acknowledged_at: '2026-12-09T00:00:00.000Z',
+          frozen_basis_hashes: afterDriftedState.frozen_basis_hashes,
+          current_basis_hashes: driftedHashes,
+        },
+      }, null, 2),
+      'utf8',
+    )
+    const validAckRes = await resumeDraft(repo, draft.draft_id, { env })
+    expect(validAckRes.ok).toBe(true)
+    if (validAckRes.ok) {
+      expect(validAckRes.basisStale).toBe(false)
+      expect(validAckRes.driftedBasisFiles).toContain('$VEH_HOME/ve/01-prompt-spec.md')
+    }
+
+    // 4. Status-only BASIS_STALE (frozen_basis_hashes matches live hashes, basis_status: 'BASIS_STALE', ack: null)
+    const statusOnlyDraft = await createDraft(repo, 'status only basis stale', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      basisStatus: 'BASIS_STALE',
+      env,
+    })
+    const statusOnlyRes = await resumeDraft(repo, statusOnlyDraft.draft_id, { env })
+    expect(statusOnlyRes.ok).toBe(true)
+    if (statusOnlyRes.ok) {
+      expect(statusOnlyRes.basisStale).toBe(true)
+      expect(statusOnlyRes.driftedBasisFiles).toEqual([])
+    }
+
+    // 5. Superseding a FROZEN draft with status-only BASIS_STALE preserves basis_status: 'BASIS_STALE' (Gate 7 fail-closed)
+    const frozenDraft = await createDraft(repo, 'frozen status only basis stale', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const freezeRes = await freezeDraft(repo, frozenDraft.draft_id, { env })
+    expect(freezeRes.ok).toBe(true)
+    const frozenStateAbs = join(repo, '.memory/foreman/drafts', frozenDraft.draft_id, 'state.json')
+    const frozenState = JSON.parse(await readFile(frozenStateAbs, 'utf8')) as typeof frozenDraft
+    await writeFile(
+      frozenStateAbs,
+      JSON.stringify({ ...frozenState, basis_status: 'BASIS_STALE', basis_override_ack: null }, null, 2),
+      'utf8',
+    )
+
+    const supersededRes = await resumeDraft(repo, frozenDraft.draft_id, { env })
+    expect(supersededRes.ok).toBe(true)
+    if (supersededRes.ok) {
+      expect(supersededRes.supersededFrom).toBe(frozenDraft.draft_id)
+      expect(supersededRes.state.basis_status).toBe('BASIS_STALE')
+      expect(supersededRes.state.basis_override_ack).toBeNull()
+      expect(supersededRes.basisStale).toBe(true)
+      const gateCheck = await checkDraftGates(repo, supersededRes.state.draft_id, { env })
+      expect(gateCheck.ok).toBe(false)
+      expect(gateCheck.failures.some(f => f.includes('BASIS_STALE'))).toBe(true)
+    }
+  })
+
+  it('BUG_REPRO & PRESERVATION (2.18.0 Oracles 2 & 3): audit prompts enforce wait_agent <= 45_000 ms loop, READY /ve freeze + /ve run impl, maxRounds forwarding, and zero [instruction] placeholders', async () => {
+    const ceiling = await mkdtemp(join(tmpdir(), 've-drafts-v218-oracle23-'))
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    tempDirs.push(ceiling)
+    const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+    await ensureSeeds(join(vehHome, 've'))
+
+    const draft = await createDraft(repo, 'audit prompt oracle 2 and 3', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const revisable = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 4 })
+    expect(revisable.ok).toBe(true)
+    if (revisable.ok) {
+      expect(revisable.content).toContain('timeout_ms <= 45_000')
+      expect(revisable.content).toContain('30_000')
+      expect(revisable.content).toContain('{ timedOut: true }')
+      expect(revisable.content).toContain(`\`\`\`text\n/ve freeze ${draft.draft_id}\n\`\`\``)
+      expect(revisable.content).toContain(`\`\`\`text\n/ve run impl ${draft.draft_id}\n\`\`\``)
+      expect(revisable.content).toContain(`/ve run audit ${draft.draft_id} --max-rounds 4`)
+      expect(revisable.content).toContain(`\`\`\`text\n/ve resume ${draft.draft_id}\n\`\`\``)
+      expect(revisable.content).not.toContain('[instruction]')
+    }
+
+    const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
+    expect(readOnly.ok).toBe(true)
+    if (readOnly.ok) {
+      expect(readOnly.content).toContain('timeout_ms <= 45_000')
+      expect(readOnly.content).toContain('{ timedOut: true }')
+      expect(readOnly.content).toContain(`\`\`\`text\n/ve freeze ${draft.draft_id}\n\`\`\``)
+      expect(readOnly.content).toContain(`\`\`\`text\n/ve run impl ${draft.draft_id}\n\`\`\``)
+      expect(readOnly.content).toContain(`/ve run audit ${draft.draft_id} --max-rounds 3`)
+      const readOnlyHeaderAndCommands = readOnly.content.split('# 任务 Prompt 独立多角色深度审查模版')[0] ?? ''
+      expect(readOnlyHeaderAndCommands).not.toContain('[instruction]')
     }
   })
 })

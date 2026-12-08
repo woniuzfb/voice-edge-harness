@@ -23,7 +23,7 @@ import type {
 } from './types.ts'
 
 /** Current bundled seed specification version. */
-export const SEED_VERSION = '2.14.0'
+export const SEED_VERSION = '2.18.0'
 
 /** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
@@ -552,7 +552,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
   if (result.status === 'ok') {
     return [
       `[Layer 2 ${result.role} Lessons (${result.path})]`,
-      '- Apply relevant lessons below during this run and record which lesson items were applied or skipped (with brief rationale).',
+      `- STARTUP MANDATORY GATE: before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; if near or over the 4 KiB budget or containing stale backlog, back up to \`.memory/ve/history/\` and compact/archive older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\` right away so it stays <= 4 KiB). Apply relevant lessons below during this run and record which lesson items were applied or skipped (with brief rationale).`,
       result.content.trimEnd(),
     ].join('\n')
   }
@@ -604,6 +604,24 @@ export interface Layer2RoleLessonsHealth {
   readonly truncated: boolean
   /** Diagnostic reason when `status` is `oversized` or `unsafe`. */
   readonly reason?: string
+}
+
+/**
+ * Format a startup-gate budget warning for a role-exclusive Layer 2 lessons file
+ * when it approaches or exceeds the 4 KiB inline injection cap.
+ *
+ * @param layer2 - Optional Layer 2 role lessons health snapshot from `inspectRepoLessonsHealth`.
+ * @returns Formatted startup-gate budget warning string, or `null` when healthy or absent.
+ */
+export function formatLayer2BudgetWarning(layer2: Layer2RoleLessonsHealth | undefined): string | null {
+  if (layer2 === undefined) return null
+  if (layer2.status === 'oversized' || layer2.truncated) {
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (exceeds the ${layer2.budgetBytes}-byte inline cap and was truncated). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 4 KiB) before entering Stage 0 / drafting / external audit.`
+  }
+  if (layer2.nearBudget) {
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (nearing the ${layer2.budgetBytes}-byte inline cap, threshold ${layer2.warnBytes} bytes). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 4 KiB) before entering Stage 0 / drafting / external audit.`
+  }
+  return null
 }
 
 /** Aggregated read-only health snapshot for repo-local Layer 1 and optional Layer 2 lessons. */

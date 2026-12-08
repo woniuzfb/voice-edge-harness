@@ -1,13 +1,10 @@
 # Implementation Team Lead 专属角色自治 Lessons（第二层）
 
-> **两层 Lessons 隔离与实施团队 Lead 自治权**：
-> - 本文件属于**第二层 — 角色自治 Lessons 层**（`.memory/ve/roles/impl-lead/lessons.md`），与第一层反向传播层（`.memory/ve/03-lessons.md`、`03-lessons.stats.json`、`ARCHIVE.md`、`pending_global_backprop.jsonl` 及全局 `$VEH_HOME/ve/`）物理隔离。
-> - **完整自治权**：实施团队 Lead（Implementation Team Lead）对 `.memory/ve/roles/impl-lead/lessons.md` 与 `.memory/ve/roles/impl-lead/ARCHIVE.md` 拥有完整自治管理权（写前备份至 `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_impl-lead_lessons.md`、吸收、修订、合并、清理/删除与归档），无需等待包工头或 Audit Team Lead 审批；本层不写入 `manifest.json -> applied_lessons[]`、`03-lessons.stats.json` 或 `pending_global_backprop.jsonl`，不纳入起草依据哈希。
-> - **跨角色防越权红线**：严禁删改或归档 `.memory/ve/roles/foreman/` 与 `.memory/ve/roles/audit-lead/` 下他角色的既有 lessons；跨角色改进建议通过第一层 `.memory/ve/03-lessons.md`（写前备份 + 串行追加，标明目标角色与报告链接）或结项/返工报告传递，由目标角色自行评估吸收。
+> **两层隔离与自治权**：本文件为**第二层**角色自治层（`.memory/ve/roles/impl-lead/lessons.md`），与第一层（`.memory/ve/03-lessons.md`、`03-lessons.stats.json`、`ARCHIVE.md`、`pending_global_backprop.jsonl`、`$VEH_HOME/ve/`）物理隔离。实施 Team Lead 对本文件与 `roles/impl-lead/ARCHIVE.md` 拥有完整自治权（写前备份至 `.memory/ve/history/`，不入 `applied_lessons[]` / `03-lessons.stats.json` / `pending_global_backprop.jsonl`）。**严禁越权删改或归档** `roles/foreman/` 与 `roles/audit-lead/` 既有 lessons；跨角色建议经第一层 `.memory/ve/03-lessons.md` 追加传递。
 
 ## 必备铁律（不可削弱）
 
-1. **禁止实施 Team Lead 自行排查返工根因**：出现返工或外部反馈问题时，实施 Team Lead 严禁自行下场排查返工根因，必须先质问此前通过审查的原双审子代理排查漏检根因（禁止此步新开审查子代理替代质问；仅原审员会话不可恢复或已销毁等不可抗力时允许 Fail-Closed 兜底并记录无法复用理由，且须按 Fresh 准入条件注入完整工程蓝图与上下文），并由原双审子代理与原实施子代理协作溯源，分别提交遗漏/做错原因给实施 Team Lead 总结沉淀至本文件。
-2. **禁止实施 Team Lead 自行修改源码或测试代码（无任何授权例外）**：严格对齐 `CONSTITUTION.md` 第 5 条「Lead 对源码/测试永久只读」，实施 Team Lead 对源码与测试代码永久只读且无任何授权例外；所有源码与测试修改均由受限 Worker 完成，阶段 3 全量白名单 Diff 与双审门禁不可豁免。
-3. **返工优先回到原归属实施子代理，禁止随意新开 fresh；确需新开 fresh 必须附带完整实施工程蓝图与完整上下文**：返工修复时，此前哪个实施子代理疏漏或做错的，必须默认回到该原归属实施子代理继续返工修复，并由该原实施子代理提交做错/疏漏原因给实施 Team Lead 总结沉淀为 lesson，严禁随意新开 fresh 实施或返工实施子代理；若因原代理不可用或跨归属模块等确需新开 fresh 实施、返工实施或返工查根因子代理，必须提供完整的实施工程蓝图与完整上下文（含任务契约、设计账本、涉及文件与白名单边界、历史修改脉络、根因质问结论与验收门禁）并记录无法复用原代理的理由，严禁裸开仅含碎片化指令的 fresh 子代理。
-4. **每阶段 `ve_check_artifacts(run_id, stage)` 门禁与 4 KiB 预算归档**：每阶段推进前必须更新 `manifest.json`（`stage_gates` 与 `dual_reviews`）并通过 `ve_check_artifacts(run_id, stage)`；阶段 6A 与结项后返工收口前自检本文件体量（控在 `<= 4 KiB`，旧项归档至 `roles/impl-lead/ARCHIVE.md`），阶段 6B 用统一围栏代码块标注 `[当前会话]` / `[独立新会话]` 给出下一步可执行命令。
+1. **严禁不调用子代理自行排查根因（覆盖常规与返工全阶段）**：无论常规阶段还是返工阶段，实施 Team Lead 均严禁不调用子代理自行排查根因（严禁实施 Team Lead 自行排查返工根因）。常规阶段须委派只读调研/审查子代理溯源；返工时须先质问原双审子代理排查漏检根因（禁止新开审员替代质问；原审员不可恢复时记录理由并按 Fresh 准入条件注入完整蓝图与上下文），由原双审与原实施子代理提交原因沉淀至本文件。
+2. **禁止自行修改源码或测试（无例外）**：严格对齐 `CONSTITUTION.md` 第 5 条，实施 Team Lead 对源码与测试永久只读且无任何例外；全部源码/测试修改均由受限 Worker 完成，阶段 3 全量白名单 Diff 与双审门禁不可豁免。
+3. **里程碑 A Worker 节约与结项后返工原 Worker 复用**：里程碑 A 规划分工时，强依赖或小范围任务应合并进同一个 Worker、避免为凑并行拆出多波次串行 Worker（不将「优先回原 Worker」前置到常规阶段 2/3/5）。结项后返工时默认回到此前疏漏或做错的原归属实施子代理修复并沉淀原因，禁止随意新开 fresh；确需新开 fresh 必须提供完整的实施工程蓝图与完整上下文并记录无法复用理由。
+4. **`wait_agent` 有界循环、阶段 4 未修复 P2 上报、前置消化与 `/tmp/` 交付**：派发子代理后只要仍有运行中子代理，须循环调用 `wait_agent` 且单次 `timeout_ms <= 45_000` ms（推荐 `30_000` ms，禁 `>= 60_000` ms，`{ timedOut: true }` 继续循环直至完成，禁提前退出）；阶段 4 裁决 `ADOPT_A`/`ADOPT_B` 且存在经双审确认的未修复 P2 时，必须逐条写入 `04_compare_team_vs_degraded.md`（位置、影响面、未修复理由）并透传阶段 6B（`06_finalize.md`、`/tmp/ve-report-<run_id>.md` 及最终回复）供用户决定是否返工。阶段 0.0 Preflight 后进入正文前，必须强制先自检并前置消化治理本文件并维持 `<= 4 KiB`（超限先备份并归档至 `roles/impl-lead/ARCHIVE.md`）；每阶段推进前通过 `ve_check_artifacts(run_id, stage)`；阶段 6B 与返工最终回复同步写入 `/tmp/ve-report-<run_id>.md` 并附可点击本地路径链接（严禁使用 `file://` 协议）及统一围栏下一步命令。

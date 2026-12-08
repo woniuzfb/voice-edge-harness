@@ -1240,7 +1240,12 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
           ? '2026-12-08_1200_ve_impl_snapshot'
           : '2026-12-08_1200_ve_audit_snapshot'
         const expectedBodyMarkers = scenario.name === 've-run-impl'
-          ? ['VE_IMPL_CONTRACT_SENTINEL', '[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]']
+          ? [
+            '<!-- VE_FROZEN_PROOF:BEGIN -->',
+            'VE_IMPL_CONTRACT_SENTINEL',
+            '[VE Implementation Team Lead Startup & Final Report Requirements]',
+            '[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]',
+          ]
           : [expectedDraftId, 'versions/v001.md', '[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]']
         const expectedSystemMarker = scenario.name === 've-run-impl'
           ? '[VE Implementation Team Lead Runtime Redlines]'
@@ -1258,6 +1263,21 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
         const serializedMessages = JSON.stringify(requestMessages)
         for (const marker of expectedBodyMarkers) {
           expect(serializedMessages).toContain(marker)
+        }
+        if (scenario.name === 've-run-impl') {
+          for (const forbidden of [
+            '可直接复制使用的 Prompt',
+            '````markdown',
+            '本版 Prompt 设计要点摘要',
+            'VE_IMPL_SUMMARY_SENTINEL',
+          ]) {
+            expect(serializedMessages).not.toContain(forbidden)
+          }
+          const titleEvents = events.filter(event => event.type === 'session/title')
+          expect(titleEvents.length).toBeGreaterThanOrEqual(1)
+          for (const titleEvent of titleEvents) {
+            expect(String(titleEvent.data.title ?? '')).not.toContain('可直接复制使用的 Prompt')
+          }
         }
         const systemText = assembledSystem(parent)
         expect(systemText).toContain(expectedSystemMarker)

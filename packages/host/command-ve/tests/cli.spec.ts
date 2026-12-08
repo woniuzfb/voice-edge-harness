@@ -84,6 +84,28 @@ describe('CLI parser & attachment gate (Oracle 1, 12, 13)', () => {
     expect(parseVeCommand('revise').ok).toBe(false)
   })
 
+  it('BUG_REPRO (Oracle 5): defaults DEFAULT_AUDIT_MAX_ROUNDS to 3 for /ve audit and /ve run audit while keeping --max-rounds and --read-only orthogonal', () => {
+    expect(DEFAULT_AUDIT_MAX_ROUNDS).toBe(3)
+    expect(parseVeCommand('audit d-1')).toEqual({
+      ok: true,
+      command: { kind: 'audit', draftId: 'd-1', readOnly: false, maxRounds: 3 },
+    })
+    expect(parseVeCommand('run audit d-1')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'audit', draftId: 'd-1', readOnly: false, maxRounds: 3 },
+    })
+    expect(parseVeCommand('run audit d-1 --read-only')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'audit', draftId: 'd-1', readOnly: true, maxRounds: 3 },
+    })
+    expect(parseVeCommand('run audit d-1 --max-rounds 5 --read-only')).toEqual({
+      ok: true,
+      command: { kind: 'run', mode: 'audit', draftId: 'd-1', readOnly: true, maxRounds: 5 },
+    })
+    expect(parseVeCommand('audit d-1 --loop').ok).toBe(false)
+    expect(parseVeCommand('run audit d-1 --loop').ok).toBe(false)
+  })
+
   it('BUG_REPRO (Oracle 12): parses /ve audit [--max-rounds N] [--read-only] orthogonally, rejects removed --loop, and blocks attachments', () => {
     expect(parseVeCommand('audit d-1')).toEqual({
       ok: true,

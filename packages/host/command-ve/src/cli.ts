@@ -23,7 +23,7 @@ export const VE_USAGE = [
 ].join('\n')
 
 /** Default maximum rounds for `/ve audit` and `/ve run audit`. */
-export const DEFAULT_AUDIT_MAX_ROUNDS = 5
+export const DEFAULT_AUDIT_MAX_ROUNDS = 3
 
 /** Result of resolving a CLI token against a controlled candidate list by unique prefix. */
 export type PrefixResolution<T extends string> =
@@ -177,11 +177,17 @@ function parseAuditOptions(
   commandLabel: '/ve audit' | '/ve run audit',
 ): ParsedAuditOptionsResult {
   if (rest.length === 0) {
-    return { ok: false, error: `Missing <draft_id> for ${commandLabel}.` }
+    return {
+      ok: false,
+      error: `Missing <draft_id> for ${commandLabel}. Usage: ${commandLabel} <draft_id> [--max-rounds N] [--read-only]`,
+    }
   }
   const [draftId, ...flagTokens] = rest.split(/\s+/u) as [string, ...string[]]
   if (!isSafeDraftId(draftId)) {
-    return { ok: false, error: `Invalid draft_id: ${draftId}` }
+    return {
+      ok: false,
+      error: `Invalid draft_id: ${draftId}. Expected a single safe identifier (alphanumeric start; letters, digits, ".", "_", "-"; no ".." or path separators).`,
+    }
   }
   let readOnly = false
   let maxRounds = DEFAULT_AUDIT_MAX_ROUNDS
@@ -201,13 +207,19 @@ function parseAuditOptions(
     if (token === '--max-rounds') {
       const value = flagTokens[i + 1]
       if (value === undefined || !/^[1-9]\d*$/u.test(value)) {
-        return { ok: false, error: 'Invalid --max-rounds value: expected a positive integer.' }
+        return {
+          ok: false,
+          error: `Invalid --max-rounds value: expected a positive integer (>= 1). Usage: ${commandLabel} <draft_id> [--max-rounds N] [--read-only]`,
+        }
       }
       maxRounds = Number(value)
       i += 1
       continue
     }
-    return { ok: false, error: `Unknown argument for ${commandLabel}: ${String(token)}` }
+    return {
+      ok: false,
+      error: `Unknown argument for ${commandLabel}: ${String(token)}. Usage: ${commandLabel} <draft_id> [--max-rounds N] [--read-only]`,
+    }
   }
 
   return {
@@ -250,7 +262,7 @@ function parseRunArgs(rest: string): VeCliParseResult {
   if (rest.length === 0) {
     return {
       ok: false,
-      error: 'Missing target mode (impl|audit) and <draft_id> for /ve run.',
+      error: 'Missing target mode (impl|audit) and <draft_id> for /ve run. Usage: /ve run impl <draft_id> | /ve run audit <draft_id> [--max-rounds N] [--read-only]',
     }
   }
   const [modeRaw, afterMode] = splitFirstToken(rest)
@@ -258,14 +270,17 @@ function parseRunArgs(rest: string): VeCliParseResult {
     modeRaw,
     VE_RUN_MODES,
     '/ve run target',
-    `Unknown /ve run target "${modeRaw}": expected impl or audit.`,
+    `Unknown /ve run target "${modeRaw}": expected impl or audit. Usage: /ve run impl <draft_id> | /ve run audit <draft_id> [--max-rounds N] [--read-only]`,
   )
   if (!resolvedMode.ok) {
     return resolvedMode
   }
   if (resolvedMode.value === 'impl') {
     if (afterMode.length === 0 || /\s/u.test(afterMode)) {
-      return { ok: false, error: 'Expected exactly one <draft_id> for /ve run impl.' }
+      return {
+        ok: false,
+        error: 'Expected exactly one <draft_id> for /ve run impl. Usage: /ve run impl <draft_id>',
+      }
     }
     if (!isSafeDraftId(afterMode)) {
       return { ok: false, error: `Invalid draft_id: ${afterMode}` }
@@ -299,11 +314,17 @@ function parseRunArgs(rest: string): VeCliParseResult {
  */
 function parseDecideArgs(rest: string): VeCliParseResult {
   if (rest.length === 0) {
-    return { ok: false, error: 'Missing <prop_id> and <decision> for /ve decide.' }
+    return {
+      ok: false,
+      error: 'Missing <prop_id> and <decision> for /ve decide. Usage: /ve decide <prop_id> <merged_global|local_only|rejected|deferred> [--next-review-at <ISO>] [note]',
+    }
   }
   const [propId, afterProp] = splitFirstToken(rest)
   if (afterProp.length === 0) {
-    return { ok: false, error: 'Missing <decision> for /ve decide.' }
+    return {
+      ok: false,
+      error: 'Missing <decision> for /ve decide. Allowed: merged_global | local_only | rejected | deferred. Usage: /ve decide <prop_id> <decision> [--next-review-at <ISO>] [note]',
+    }
   }
   const [decisionRaw, afterDecision] = splitFirstToken(afterProp)
   const resolvedDecision = resolveControlledToken(
@@ -322,21 +343,33 @@ function parseDecideArgs(rest: string): VeCliParseResult {
   const [firstNoteToken, afterFlag] = splitFirstToken(noteRemainder)
   if (firstNoteToken === '--next-review-at') {
     if (afterFlag.length === 0) {
-      return { ok: false, error: 'Missing ISO timestamp after --next-review-at.' }
+      return {
+        ok: false,
+        error: 'Missing ISO timestamp after --next-review-at (e.g. --next-review-at 2026-12-31T00:00:00Z).',
+      }
     }
     const [isoCandidate, afterIso] = splitFirstToken(afterFlag)
     if (!isValidIsoTimestamp(isoCandidate)) {
-      return { ok: false, error: `Invalid --next-review-at ISO timestamp: ${isoCandidate}` }
+      return {
+        ok: false,
+        error: `Invalid --next-review-at ISO timestamp: ${isoCandidate}. Expected ISO-8601 format (e.g. 2026-12-31 or 2026-12-31T00:00:00Z).`,
+      }
     }
     nextReviewAt = isoCandidate
     noteRemainder = afterIso
   }
 
   if (decision === 'deferred' && nextReviewAt === undefined) {
-    return { ok: false, error: 'Decision "deferred" requires --next-review-at <ISO>.' }
+    return {
+      ok: false,
+      error: 'Decision "deferred" requires --next-review-at <ISO> (e.g. /ve decide <prop_id> deferred --next-review-at 2026-12-31T00:00:00Z).',
+    }
   }
   if (decision !== 'deferred' && nextReviewAt !== undefined) {
-    return { ok: false, error: '--next-review-at is only allowed when decision is "deferred".' }
+    return {
+      ok: false,
+      error: '--next-review-at is only allowed when decision is "deferred"; remove --next-review-at or use decision "deferred".',
+    }
   }
 
   return {
@@ -406,11 +439,17 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
     }
     case 'resume': {
       if (rest.length === 0) {
-        return { ok: false, error: 'Missing <draft_id> for /ve resume.' }
+        return {
+          ok: false,
+          error: 'Missing <draft_id> for /ve resume. Usage: /ve resume <draft_id> [instruction]',
+        }
       }
       const [draftId, instruction] = splitFirstToken(rest)
       if (!isSafeDraftId(draftId)) {
-        return { ok: false, error: `Invalid draft_id: ${draftId}` }
+        return {
+          ok: false,
+          error: `Invalid draft_id: ${draftId}. Expected a single safe identifier (alphanumeric start; letters, digits, ".", "_", "-"; no ".." or path separators).`,
+        }
       }
       return {
         ok: true,
@@ -425,19 +464,31 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
       return parseAuditArgs(rest)
     case 'check': {
       if (rest.length === 0 || /\s/u.test(rest)) {
-        return { ok: false, error: 'Expected exactly one <draft_id> for /ve check.' }
+        return {
+          ok: false,
+          error: 'Expected exactly one <draft_id> for /ve check. Usage: /ve check <draft_id>',
+        }
       }
       if (!isSafeDraftId(rest)) {
-        return { ok: false, error: `Invalid draft_id: ${rest}` }
+        return {
+          ok: false,
+          error: `Invalid draft_id: ${rest}. Expected a single safe identifier (alphanumeric start; letters, digits, ".", "_", "-"; no ".." or path separators).`,
+        }
       }
       return { ok: true, command: { kind: 'check', draftId: rest } }
     }
     case 'freeze': {
       if (rest.length === 0 || /\s/u.test(rest)) {
-        return { ok: false, error: 'Expected exactly one <draft_id> for /ve freeze.' }
+        return {
+          ok: false,
+          error: 'Expected exactly one <draft_id> for /ve freeze. Usage: /ve freeze <draft_id>',
+        }
       }
       if (!isSafeDraftId(rest)) {
-        return { ok: false, error: `Invalid draft_id: ${rest}` }
+        return {
+          ok: false,
+          error: `Invalid draft_id: ${rest}. Expected a single safe identifier (alphanumeric start; letters, digits, ".", "_", "-"; no ".." or path separators).`,
+        }
       }
       return { ok: true, command: { kind: 'freeze', draftId: rest } }
     }
@@ -450,13 +501,19 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
       if (rest === '--include-deferred') {
         return { ok: true, command: { kind: 'review', includeDeferred: true } }
       }
-      return { ok: false, error: `Unknown argument for /ve review: ${rest}` }
+      return {
+        ok: false,
+        error: `Unknown argument for /ve review: ${rest}. Usage: /ve review [--include-deferred]`,
+      }
     }
     case 'decide':
       return parseDecideArgs(rest)
     case 'status': {
       if (rest.length > 0) {
-        return { ok: false, error: `/ve status does not accept arguments: ${rest}` }
+        return {
+          ok: false,
+          error: `/ve status does not accept arguments: ${rest}. Usage: /ve status`,
+        }
       }
       return { ok: true, command: { kind: 'status' } }
     }

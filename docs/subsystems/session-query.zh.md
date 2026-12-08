@@ -224,7 +224,7 @@ interface SessionEventSearchHit extends SessionEventRecord {
 ```
 
 ```ts type-equiv
-/** One grouped cross-session hit, ranked by its strongest matching event. */
+/** One grouped cross-session hit, ordered newest-first by latest session activity time and then ranked by its strongest matching event. */
 interface SessionSearchHit extends SessionRecord {
   /** Strongest matching event for this session. */
   bestMatch: SessionEventSearchHit

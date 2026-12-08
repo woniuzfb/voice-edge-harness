@@ -34,11 +34,11 @@ import { formatNextExecutableCommands } from './next-commands.ts'
 import { sha256Hex } from './path-safety.ts'
 import {
   ensureSeeds,
+  formatLayer2BudgetWarning,
   formatRoleLessonsSection,
   inspectRepoLessonsHealth,
   readRoleLessons,
   tryEnsureRepoRoleLessons,
-  type Layer2RoleLessonsHealth,
   type RepoLessonsHealthReport,
 } from './seeds.ts'
 import { assignVeSessionRole, getVeSessionRoleState } from './session-role.ts'
@@ -48,6 +48,10 @@ import type {
   RoleLessonsReadResult,
   StatusSnapshot,
 } from './types.ts'
+import {
+  formatDraftGateFailures,
+  formatInlineArtifactIssuesForFollowup,
+} from './validation-format.ts'
 
 const MAX_INLINE_ARTIFACT_ISSUES = 5
 
@@ -87,10 +91,10 @@ export function formatStatusSnapshot(snapshot: StatusSnapshot): string {
     `VEH Home: ${snapshot.vehHome}`,
     `Repo Root: ${snapshot.repoRoot}`,
     `Seed Version: ${snapshot.seedVersion ?? 'uninitialized'}`,
-    ...draftLines,
     `Pending journal entries: ${snapshot.pendingJournalCount}`,
     `Pending proposals: ${snapshot.pendingProposalCount}`,
     `Active deferred proposals: ${snapshot.deferredProposalCount}`,
+    ...draftLines,
   ].join('\n')
 }
 
@@ -112,7 +116,7 @@ export function formatDraftGateCheckResult(result: DraftGateCheckResult): string
   }
   return [
     `VE Draft Gate Check FAILED for ${result.draft_id}${metaSuffix} (${result.failures.length} issue(s)):`,
-    ...result.failures.map(f => `- ${f}`),
+    ...formatDraftGateFailures(result.failures),
   ].join('\n')
 }
 
@@ -126,17 +130,6 @@ function hashAttachments(invocation: CommandInvocation): string[] {
   return invocation.attachments.map(block => sha256Hex(JSON.stringify(block)))
 }
 
-function formatLayer2BudgetWarning(layer2: Layer2RoleLessonsHealth | undefined): string | null {
-  if (layer2 === undefined) return null
-  if (layer2.status === 'oversized' || layer2.truncated) {
-    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (exceeds the ${layer2.budgetBytes}-byte inline cap and was truncated). Read the full file now if needed, and before closure compact and archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` (with pre-write backup to \`.memory/ve/history/\`) so it stays <= ${layer2.warnBytes} bytes.`
-  }
-  if (layer2.nearBudget) {
-    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (nearing the ${layer2.budgetBytes}-byte inline cap, threshold ${layer2.warnBytes} bytes). Before closure, compact and archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` (with pre-write backup to \`.memory/ve/history/\`).`
-  }
-  return null
-}
-
 function formatForemanLessonsHealthLines(health: RepoLessonsHealthReport | undefined): string[] {
   if (health === undefined) return []
   const lines: string[] = []
@@ -144,14 +137,14 @@ function formatForemanLessonsHealthLines(health: RepoLessonsHealthReport | undef
   if (layer1.status === 'ok') {
     if (layer1.needsCuration) {
       lines.push(
-        `- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes, ${layer1.entryCount} entry/entries — CURATION RECOMMENDED: review and absorb cross-role feedback, archive obsolete items to \`.memory/ve/ARCHIVE.md\` (back up to \`.memory/ve/history/\` first), and clean duplicate keys in \`.memory/ve/03-lessons.stats.json\`.`,
+        `- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes, ${layer1.entryCount} entry/entries — CURATION REQUIRED (STARTUP GATE): before advancing draft discussion/drafting/revision, back up to \`.memory/ve/history/\`, review and absorb cross-role feedback, archive obsolete items to \`.memory/ve/ARCHIVE.md\`, merge duplicate keys in \`.memory/ve/03-lessons.stats.json\`, evaluate proposals by admission thresholds, and run \`ve_check_artifacts\` until Foreman-owned issues are cleared.`,
       )
     } else {
       lines.push(`- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes, ${layer1.entryCount} entry/entries (healthy).`)
     }
   } else if (layer1.status === 'oversized') {
     lines.push(
-      `- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes (exceeds 1 MiB safe inspection cap — CURATION REQUIRED): inspect selectively and archive obsolete items to \`.memory/ve/ARCHIVE.md\` (back up to \`.memory/ve/history/\` first).`,
+      `- Layer 1 lessons health (${layer1.path}): ${layer1.totalBytes} bytes (exceeds 1 MiB safe inspection cap — CURATION REQUIRED (STARTUP GATE)): before advancing draft work, inspect selectively, back up to \`.memory/ve/history/\`, archive obsolete items to \`.memory/ve/ARCHIVE.md\`, and run \`ve_check_artifacts\`.`,
     )
   } else if (layer1.status === 'unsafe') {
     lines.push(`- Layer 1 lessons health (${layer1.path}): UNSAFE (${layer1.reason}). Run \`ve_check_artifacts\` to inspect path-safety issues.`)
@@ -183,6 +176,10 @@ export function buildForemanFollowupPrompt(params: {
   readonly repoArtifactIssues?: readonly ArtifactValidationIssue[]
   readonly roleLessons?: RoleLessonsReadResult
   readonly lessonsHealth?: RepoLessonsHealthReport
+  readonly basisDrift?: {
+    readonly driftedBasisFiles: readonly string[]
+    readonly currentBasisHashes: Readonly<Record<string, string>>
+  }
 }): string {
   const proposalLine = params.pendingProposalCount > 0
     ? `Pending unreviewed global backprop proposals: ${params.pendingProposalCount} (remind the user to run \`/ve review\` before finalizing).`
@@ -190,6 +187,32 @@ export function buildForemanFollowupPrompt(params: {
 
   const hasDraft = params.draftId !== undefined && params.draftDir !== undefined && params.versionFile !== undefined
   const lessonsHealthLines = formatForemanLessonsHealthLines(params.lessonsHealth)
+
+  const basisDriftLines: string[] = []
+  if (params.basisDrift !== undefined && hasDraft) {
+    const driftedList = params.basisDrift.driftedBasisFiles.length > 0
+      ? params.basisDrift.driftedBasisFiles.map(file => `\`${file}\``).join(', ')
+      : '`state.json.basis_status === "BASIS_STALE"` (status-only drift)'
+    const hashEntries = Object.entries(params.basisDrift.currentBasisHashes)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([file, hash]) => `  - \`${file}\`: \`${hash}\``)
+    basisDriftLines.push(
+      '',
+      '[BASIS_STALE Auto-Rebase Directive (MANDATORY — Do NOT Ask User)]',
+      `- Detected VE basis drift on draft \`${params.draftId}\`: ${driftedList}.`,
+      '- Measured current basis SHA-256 hashes:',
+      ...(hashEntries.length > 0 ? hashEntries : ['  - (none measured)']),
+      '- VE-authorized carve-out: syncing ONLY §2–§4 VE workflow/template boilerplate to the latest VE basis while 100% preserving §0 (effective lessons) and §1 (shared task contract / audited business clauses) is VE-authorized and does NOT violate the audit-confirmed draft integrity redline.',
+      '- Execute automatic rebase immediately WITHOUT asking the user to choose between rebasing vs. writing `basis_override_ack`:',
+      '  1. Read the drifted VE basis file(s) and the current draft version.',
+      '  2. **100% preserve §0 (effective lessons) and §1 (shared task contract / audited business clauses)** with zero deletions or semantic edits (unless the user explicitly provided a separate revision instruction).',
+      '  3. Sync ONLY §2–§4 VE workflow/template sections to the latest VE basis.',
+      `  4. Write a new immutable version \`versions/v(NNN+1).md\` under \`${params.draftDir}\` (preserving the \`DRAFT_ONLY\` header; NEVER overwrite \`${params.versionFile}\` in place).`,
+      '  5. Refresh `state.json` atomically: `revision`, `current_version_file`, `current_version_sha256`, `frozen_basis_hashes` (set to the measured current basis hashes above), `template_sha256` (set from `currentBasisHashes["$VEH_HOME/ve/templates/team-task-prompt.template.md"]` when present), `basis_status: "FRESH"`, `basis_override_ack: null`, and `updated_at`.',
+      '  6. **NEVER fabricate `basis_override_ack`** (`acknowledged_by: "user"` is strictly reserved for explicit human confirmation) and NEVER mark `basis_status: "FRESH"` without actually rebasing §2–§4 into `versions/v(NNN+1).md`.',
+      `  7. Run read-only \`ve_check_draft\` (passing \`draft_id: "${params.draftId}"\`) to confirm Gate 7 clears (\`ok: true\`) before replying with standalone fenced \`/ve freeze ${params.draftId}\` (\`[Current session]\`) and post-freeze \`/ve run impl ${params.draftId}\` (\`[Separate new session]\`).`,
+    )
+  }
 
   const draftLines = hasDraft
     ? [
@@ -205,7 +228,7 @@ export function buildForemanFollowupPrompt(params: {
       ].join(' '),
       `- ${proposalLine}`,
       ...lessonsHealthLines,
-      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, present exact copy-pasteable commands in fenced code blocks with explicit session ownership (no optional bracket placeholders). After \`/ve freeze ${params.draftId}\`, remind the user to start a separate new session and run \`/ve run impl ${params.draftId}\` to launch Implementation Team Lead (NEVER run \`/ve run\` inside the current Foreman session).`,
+      `- Draft planning only: refine requirements, acceptance criteria, write whitelist, and risks in the draft; when ready for the next step, present exact copy-pasteable commands in standalone fenced code blocks with explicit session ownership (no optional bracket placeholders), placing \`/ve freeze ${params.draftId}\` (\`[Current session]\`) and, after freezing, \`/ve run impl ${params.draftId}\` (\`[Separate new session]\`) in their own standalone fenced code blocks to launch Implementation Team Lead (NEVER run \`/ve run\` inside the current Foreman session).`,
       '',
       formatNextExecutableCommands('foreman_draft_ready', {
         draftId: params.draftId,
@@ -232,13 +255,7 @@ export function buildForemanFollowupPrompt(params: {
       artifactLines.push(
         `- Detected ${actionable.length} Foreman-actionable repo-local VE artifact validation issue(s) under ${join(params.repoRoot, '.memory')}.`,
         '- You are authorized and required to call read-only `ve_check_artifacts` and repair these Foreman-actionable repo-local VE artifacts in place under `.memory/` (`.memory/DEGRADED_REVIEW/*/manifest.json`, `.memory/ve/pending_global_backprop.jsonl`, `.memory/ve/03-lessons.stats.json`, `.memory/foreman/drafts/**`, top-level `.memory/ve/roles/` structure, and Foreman-owned `.memory/ve/roles/foreman/`) until Foreman-actionable issues are cleared to 0, while strictly obeying all 7 Hard Redlines (NEVER touch production source/tests, `.memory/prompt/`, other repositories, `$VEH_HOME/ve/`, or `CONSTITUTION.md`).',
-        ...actionable.slice(0, MAX_INLINE_ARTIFACT_ISSUES).map((issue) => {
-          const loc = issue.line !== undefined ? `${issue.file}:${issue.line}` : issue.file
-          return `  - [${issue.code}] ${loc}: ${issue.message}`
-        }),
-        ...(actionable.length > MAX_INLINE_ARTIFACT_ISSUES
-          ? [`  - ... and ${actionable.length - MAX_INLINE_ARTIFACT_ISSUES} more issue(s); call \`ve_check_artifacts\` to inspect the full list.`]
-          : []),
+        ...formatInlineArtifactIssuesForFollowup(actionable, MAX_INLINE_ARTIFACT_ISSUES),
       )
     }
     if (deferredToOtherOwners.length > 0) {
@@ -261,6 +278,7 @@ export function buildForemanFollowupPrompt(params: {
 
   return [
     params.headline,
+    ...basisDriftLines,
     '',
     '[VE Foreman Role & Hard Redlines]',
     `- You are acting as the VE Foreman for repo: ${params.repoRoot}.`,
@@ -268,16 +286,17 @@ export function buildForemanFollowupPrompt(params: {
     `  - Global VE weights & templates: ${params.globalVeDir} (CONSTITUTION.md, 00-kickoff.md, 01-prompt-spec.md, 02-team-workflow.md, 03-lessons.md, 04-compare-backprop.md, templates/)`,
     `  - Repo VE weights (if present): Layer 1 backprop lessons at ${join(params.repoRoot, '.memory', 've')} (\`03-lessons.md\`, \`ARCHIVE.md\`, \`03-lessons.stats.json\`, \`pending_global_backprop.jsonl\`) and Layer 2 role-autonomous lessons at ${join(params.repoRoot, '.memory', 've', 'roles')} (\`foreman/\`, \`impl-lead/\`, \`audit-lead/\`)`,
     `  - Repo instructions (if present): ${join(params.repoRoot, 'AGENTS.md')}`,
-    '- Root-cause & user-question boundary (STRICT): read-only code inspection is ONLY for defining scope, write whitelists, and acceptance contracts; NEVER overstep to diagnose root causes or prescribe fix plans on behalf of the Team Lead, and pass 100% of the user\'s questions, doubts, and original requirements verbatim to the downstream Team Lead for independent root-cause investigation.',
+    '- Root-cause & user-question boundary (STRICT): read-only code inspection is ONLY for defining scope, write whitelists, and acceptance contracts; NEVER overstep to diagnose root causes or prescribe fix plans on behalf of the Team Lead (NEVER self-investigate root causes or write your own implementation solution into the draft), and pass 100% of the user\'s questions, doubts, and original requirements verbatim to the downstream Team Lead for independent root-cause investigation.',
     '- User-questioning discipline (STRICT): NEVER ask the user pointless/filler questions (不得向用户问废话) and NEVER ask the user obvious choices whose answer is self-evident from the repository or task context (不得提问任何显而易见的选择给用户); adopt sensible defaults directly and only escalate genuine architectural trade-offs or truly missing business requirements.',
     '- 7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):',
     '  1. NEVER modify production source or test code.',
     '  2. NEVER run tests or reproduction commands.',
-    '  3. NEVER pre-prescribe concrete code implementations or fix plans in advance (leave implementation, testing, and dual review to the downstream Team Lead).',
+    '  3. NEVER pre-prescribe concrete code implementations or fix plans in advance (NEVER self-investigate root causes or write your own implementation solution into the draft; leave implementation, testing, and dual review to the downstream Team Lead).',
     '  4. NEVER spawn or start Team Lead.',
     '  5. NEVER write directly to `.memory/prompt/` (only `/ve freeze` exports).',
     '  6. NEVER modify global `~/.veh/ve/` weights.',
     '  7. NEVER modify `CONSTITUTION.md`.',
+    '- Audit-confirmed draft integrity redline (STRICTLY FORBIDDEN for Foreman): NEVER alter the Audit Team / externally confirmed draft body to generate a new draft — preserve 100% of previously audited and confirmed clauses with zero deletions or edits unless the user explicitly approves (exception: when `/ve resume` detects `BASIS_STALE`, automatically rebase ONLY §2–§4 VE workflow/template boilerplate to the latest VE basis while 100% preserving §0/§1 audited business contract clauses, write immutable `versions/v(NNN+1).md`, refresh `frozen_basis_hashes`/`template_sha256`/`basis_status: "FRESH"`, and NEVER fabricate `basis_override_ack`).',
     '- Three-Tier Write Permission Boundary & Persistent Multi-Turn Constraint (STRICT):',
     '  - Tier 1 (第一层 — Permanent Hard Redlines / 永久绝对红线): NEVER spawn or start Team Lead; NEVER write directly to `.memory/prompt/`; NEVER modify global `~/.veh/ve/` weights (Host Broker exclusive, updated only via `/ve decide`); NEVER modify `CONSTITUTION.md` (human exclusive) or external repos; NEVER run Git write operations or stage/commit `.memory/`.',
     '  - Tier 2 (第二层 — No Unauthorized Repo File Modifications / 无用户明确授权严禁自行修改仓库文件): without explicit user authorization in the current turn (未经用户明确授权), NEVER modify any repository file (production source, tests, configs, docs, scripts, or any non-VE-governance file). This constraint persists across multi-turn conversations even when the user does not repeat `给我 task 命令` or repeat the reminder in subsequent turns (即使后续多轮对话中用户未重复说 `给我 task 命令` 或未再次提醒，本约束仍持续生效，严禁遗忘红线而越权改文件).',
@@ -287,6 +306,7 @@ export function buildForemanFollowupPrompt(params: {
     '    - Props submission & user disclosure (`.memory/ve/pending_global_backprop.jsonl`): ONLY escalate genuinely hard-to-decide, high-value cross-repo proposals to `.memory/ve/pending_global_backprop.jsonl` (when no implementation `run_id` exists, use `draft:<draft_id>` or `foreman:<YYYY-MM-DD_HHMM>`; append only single-line `status: "unreviewed"` records and NEVER rewrite historical lines containing `decision_id`; run `ve_check_artifacts` after writing; and clearly disclose each prop\'s `prop_id`, `target_file`, core change summary, high-value rationale, and explicit `merged_global` vs `local_only` recommendation with rationale to the user);',
     '    - Syncing long `/ve task` commands to `/tmp/` temporary files.',
     '- Long `/ve task` command delivery: whenever providing a long `/ve task <refined_requirement>` command to the user, in addition to providing the full command text in your reply, also write the full command to a local temporary file under `/tmp/` (e.g. `.md`) wrapped inside a Markdown fenced code block (dynamically increasing the outer backtick count if the command itself contains backticks) for one-click copy, and include a clickable file path link in your reply.',
+    '- Startup mandatory lessons self-check & curation gate (STRICT): BEFORE advancing draft discussion, drafting, or revision, you MUST inspect and curate: (1) Layer 1 `.memory/ve/03-lessons.md` backlog and cross-role feedback (back up to `.memory/ve/history/`, absorb valid items, archive obsolete items to `.memory/ve/ARCHIVE.md`, and evaluate cross-repo proposals by admission thresholds), (2) `.memory/ve/03-lessons.stats.json` for duplicate keys (merge duplicates in place), and (3) Foreman-owned Layer 2 `.memory/ve/roles/foreman/lessons.md` 4 KiB budget (back up to `.memory/ve/history/` and compact/archive older items to `.memory/ve/roles/foreman/ARCHIVE.md` if near/over 4 KiB or containing stale backlog); then run read-only `ve_check_artifacts` until all Foreman-owned issues are cleared to 0 (NEVER edit other roles\' Layer 2 lessons).',
     ...draftLines,
     ...roleLessonsLines,
     ...artifactLines,
@@ -452,13 +472,27 @@ export async function executeVeCommand(
         : command.instruction === undefined
           ? `Resumed draft ${resumed.state.draft_id} (${resumed.state.current_version_file})${editText}.`
           : `Resumed draft ${resumed.state.draft_id} -> ${resumed.state.current_version_file}${editText}.`
-      const followupHeadline = resumed.importedReviewId !== undefined
-        ? `${summary} Imported review: ${resumed.importedReviewId}.`
-        : command.instruction !== undefined
-          ? `${summary} Revision instruction: ${command.instruction}`
-          : invocation.attachments.length > 0
-            ? `${summary} No text revision instruction was provided, but attachment(s) are included; inspect the attachment(s) first and ask concise clarifying questions only if needed before revising the draft.`
-            : `${summary} No revision instruction was provided yet; proactively ask the user concisely what they want to revise or supplement, and wait for their reply before modifying the draft.`
+      const basisDrift = resumed.basisStale === true
+        ? {
+          driftedBasisFiles: resumed.driftedBasisFiles ?? [],
+          currentBasisHashes: resumed.currentBasisHashes ?? {},
+        }
+        : undefined
+      const followupHeadline = basisDrift !== undefined
+        ? resumed.importedReviewId !== undefined
+          ? `${summary} Imported review: ${resumed.importedReviewId}. BASIS_STALE detected — execute the mandatory §2–§4 automatic basis rebase immediately without asking the user, then process the imported review.`
+          : command.instruction !== undefined
+            ? `${summary} Revision instruction: ${command.instruction}. BASIS_STALE detected — execute the mandatory §2–§4 automatic basis rebase immediately without asking the user while applying the revision instruction.`
+            : invocation.attachments.length > 0
+              ? `${summary} BASIS_STALE detected with attachment(s) — execute the mandatory §2–§4 automatic basis rebase immediately without asking the user, inspect the attachment(s), and run \`ve_check_draft\` before delivering ready-to-run \`/ve freeze\` + \`/ve run impl\` commands.`
+              : `${summary} BASIS_STALE detected — execute the mandatory §2–§4 automatic basis rebase immediately without asking the user (preserve §0/§1 100%, write next immutable version, refresh basis hashes + \`basis_status: "FRESH"\`, run \`ve_check_draft\`), and deliver ready-to-run \`/ve freeze\` + \`/ve run impl\` commands.`
+        : resumed.importedReviewId !== undefined
+          ? `${summary} Imported review: ${resumed.importedReviewId}.`
+          : command.instruction !== undefined
+            ? `${summary} Revision instruction: ${command.instruction}`
+            : invocation.attachments.length > 0
+              ? `${summary} No text revision instruction was provided, but attachment(s) are included; inspect the attachment(s) first and ask concise clarifying questions only if needed before revising the draft.`
+              : `${summary} No revision instruction was provided yet; proactively ask the user concisely what they want to revise or supplement, and wait for their reply before modifying the draft.`
       const status = await getVeStatus(repoRoot, env)
       const artifactCheck = await checkRepoArtifacts(repoRoot)
       if (currentRoleState.role !== 'foreman' || currentRoleState.draftId !== resumed.state.draft_id) {
@@ -480,6 +514,7 @@ export async function executeVeCommand(
               repoArtifactIssues: artifactCheck.issues,
               roleLessons,
               lessonsHealth,
+              ...(basisDrift === undefined ? {} : { basisDrift }),
             }),
           },
         ],
@@ -502,7 +537,13 @@ export async function executeVeCommand(
           assignVeSessionRole(invocation.agent.session, 'impl-lead', loaded.state.draft_id)
         }
         const promptWithLessons = [
-          loaded.rawExport.trimEnd(),
+          loaded.executablePrompt.trimEnd(),
+          '',
+          '[VE Implementation Team Lead Startup & Final Report Requirements]',
+          '- STARTUP MANDATORY GATE (Layer 2 Lessons): right after Stage 0.0 Preflight and BEFORE entering Stage 0 / implementation work, inspect and curate your role-exclusive Layer 2 `.memory/ve/roles/impl-lead/lessons.md` first (read the full file if truncated; if near or over 4 KiB or containing stale backlog, back up to `.memory/ve/history/` and compact/archive older items to `.memory/ve/roles/impl-lead/ARCHIVE.md` right away so it stays <= 4 KiB). NEVER touch other roles\' Layer 2 lessons (`.memory/ve/roles/foreman/`, `.memory/ve/roles/audit-lead/`) or archive/prune Layer 1 `.memory/ve/03-lessons.md`.',
+          '- MANDATORY `wait_agent` BOUNDED LOOP (STRICT): whenever any spawned subagent is still running, call `wait_agent` with single-call `timeout_ms <= 45_000` ms (recommended `30_000` ms; STRICTLY FORBIDDEN to pass `>= 60_000` ms, especially `300_000` / `600_000` ms); when `wait_agent` returns `{ timedOut: true }`, keep looping `wait_agent` until all running subagents finish — NEVER exit the current turn prematurely.',
+          '- STAGE 4 `ADOPT_A` / `ADOPT_B` CONFIRMED UNFIXED P2 MANDATORY RECORD & USER REPORT: whenever Stage 4 resolves as `ADOPT_A` or `ADOPT_B` with dual-review confirmed unfixed P2 findings, record every unfixed P2 (location, impact, unfixed rationale) in `04_compare_team_vs_degraded.md` and propagate them to Stage 6B (`06_finalize.md`, `/tmp/ve-report-<run_id>.md`, and your final user reply) so the user can decide whether to rework.',
+          '- Final response work report `/tmp/` delivery (Stage 6B & post-finalize rework): whenever delivering your final response work report to the user, in addition to chat text and `.memory/` report artifacts, write the complete final response work report to a local `/tmp/` `.md` file (e.g., `/tmp/ve-report-<run_id>.md`) and include a clickable local file path link in your final reply (NEVER use `file://`).',
           '',
           formatRoleLessonsSection(implLessons),
           ...(implBudgetWarning !== null ? ['', implBudgetWarning] : []),
@@ -524,16 +565,11 @@ export async function executeVeCommand(
       if (!audit.ok) {
         return { kind: 'error', text: audit.error }
       }
-      const auditHealth = await inspectRepoLessonsHealth(repoRoot, 'audit-lead')
-      const auditBudgetWarning = formatLayer2BudgetWarning(auditHealth.layer2)
-      const auditFollowupText = auditBudgetWarning !== null
-        ? `${audit.content.trimEnd()}\n\n${auditBudgetWarning}`
-        : audit.content
       if (currentRoleState.role !== 'audit-lead' || currentRoleState.draftId !== command.draftId) {
         assignVeSessionRole(invocation.agent.session, 'audit-lead', command.draftId)
       }
       invocation.agent.followup(createUserMessage({
-        content: [{ type: 'text', text: auditFollowupText }],
+        content: [{ type: 'text', text: audit.content }],
         source: { kind: 'user' },
       }))
       const modeLabel = audit.readOnly
@@ -577,7 +613,7 @@ export async function executeVeCommand(
       if (!frozen.ok) {
         return {
           kind: 'error',
-          text: `Freeze rejected for ${command.draftId}:\n${frozen.failures.map(f => `- ${f}`).join('\n')}`,
+          text: `Freeze rejected for ${command.draftId}:\n${formatDraftGateFailures(frozen.failures).join('\n')}`,
         }
       }
       return {

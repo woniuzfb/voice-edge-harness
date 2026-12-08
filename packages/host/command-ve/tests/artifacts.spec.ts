@@ -1143,4 +1143,117 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(unboundRes.ok).toBe(false)
     expect(unboundRes.issues.some(i => i.code === 'stage_gate_dual_review_unbound')).toBe(true)
   })
+
+  it('BUG_REPRO & PRESERVATION (Oracle 2, 3, 4): enforces stage_1_milestone_a <= 3 rounds, Fresh-Pair disjointness, defect-driven Fresh-Pair, round 3 closure without deadlock, and historical compatibility', async () => {
+    const repo = await makeTempDir('ve-art-ma-cap-')
+    const runId = 'run-ma-cap'
+    const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const reportDir = join(repo, '.memory', 'report', runId)
+    await mkdir(degradedDir, { recursive: true })
+    await mkdir(reportDir, { recursive: true })
+
+    await writeNonEmpty(join(degradedDir, 'task_contract.frozen.md'))
+    await writeNonEmpty(join(degradedDir, 'compare_protocol.frozen.md'))
+    await writeNonEmpty(join(reportDir, '00_workflow_patch.md'))
+    await writeNonEmpty(join(reportDir, '01_milestone_a_design.md'))
+    const maReport = `.memory/report/${runId}/01_milestone_a_design.md`
+
+    const writeMaManifest = async (
+      dualReviews: readonly Record<string, unknown>[],
+      boundIds: readonly string[],
+    ): Promise<void> => {
+      await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
+        ...makeValidManifest({ run_id: runId, lifecycle_state: 'active' }),
+        dual_reviews: dualReviews,
+        stage_gates: [
+          { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+          { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [maReport], dual_review_ids: boundIds },
+        ],
+      }, null, 2), 'utf8')
+    }
+
+    // 1. PRESERVATION (historical manifest): round 1 (0/0/0) + round 2 (is_fresh_pair: true, 0/0/0, disjoint reviewers) -> PASS
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2-fp', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', report_ref: maReport }),
+    ], ['dr-ma-r1', 'dr-ma-r2-fp'])
+    expect((await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })).ok).toBe(true)
+
+    // 2. BUG_REPRO (Oracle 2): round > 3 (round 4) -> FAIL with dual_review_invalid
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r4', phase: 'milestone_a', round: 4, is_fresh_pair: true, reviewer_a: 'rev-g', reviewer_b: 'rev-h', report_ref: maReport }),
+    ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3', 'dr-ma-r4'])
+    const r4Res = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(r4Res.ok).toBe(false)
+    expect(r4Res.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('round 4'))).toBe(true)
+
+    // 3. BUG_REPRO (Oracle 3): Fresh-Pair reviewer overlap (case-insensitive) -> FAIL with dual_review_fresh_pair_overlap
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'REV-A', reviewer_b: 'rev-d', report_ref: maReport }),
+    ], ['dr-ma-r1', 'dr-ma-r2'])
+    const overlapRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(overlapRes.ok).toBe(false)
+    expect(overlapRes.issues.some(i => i.code === 'dual_review_fresh_pair_overlap')).toBe(true)
+
+    // 4. BUG_REPRO (Oracle 4): round 1 with defects as final round -> FAIL (stage_gate_fresh_pair_missing + stage_gate_defects_open)
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+    ], ['dr-ma-r1'])
+    const r1DefectsRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(r1DefectsRes.ok).toBe(false)
+    expect(r1DefectsRes.issues.some(i => i.code === 'stage_gate_fresh_pair_missing')).toBe(true)
+    expect(r1DefectsRes.issues.some(i => i.code === 'stage_gate_defects_open')).toBe(true)
+
+    // 5. BUG_REPRO (Oracle 4): round 2 with defects as final round -> FAIL (stage_gate_fresh_pair_missing + stage_gate_defects_open)
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+    ], ['dr-ma-r1', 'dr-ma-r2'])
+    const r2DefectsRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(r2DefectsRes.ok).toBe(false)
+    expect(r2DefectsRes.issues.some(i => i.code === 'stage_gate_fresh_pair_missing')).toBe(true)
+    expect(r2DefectsRes.issues.some(i => i.code === 'stage_gate_defects_open')).toBe(true)
+
+    // 6. BUG_REPRO (Oracle 4): non-Fresh-Pair round 2 masked by round 3 -> FAIL (stage_gate_fresh_pair_missing)
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: false, reviewer_a: 'rev-c', reviewer_b: 'rev-d', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', report_ref: maReport }),
+    ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3'])
+    const nonFpR2Res = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(nonFpR2Res.ok).toBe(false)
+    expect(nonFpR2Res.issues.some(i => i.code === 'stage_gate_fresh_pair_missing')).toBe(true)
+
+    // 7. BUG_REPRO (Oracle 4): isolated round 3 without round 1/2 -> FAIL (stage_gate_dual_review_missing)
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+    ], ['dr-ma-r3'])
+    const orphanR3Res = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(orphanR3Res.ok).toBe(false)
+    expect(orphanR3Res.issues.some(i => i.code === 'stage_gate_dual_review_missing')).toBe(true)
+
+    // 8. BUG_REPRO (Oracle 4): valid R1 -> R2 (Fresh-Pair) -> R3 (Fresh-Pair) with defects & cross_exam_completed: true -> PASS
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+    ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3'])
+    const r3PassRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(r3PassRes.ok).toBe(true)
+
+    // 9. BUG_REPRO (Oracle 4): round 3 with defects and cross_exam_completed: false -> FAIL
+    await writeMaManifest([
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p2_count: 1, cross_exam_completed: false, report_ref: maReport }),
+    ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3'])
+    const r3NoCrossExam = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(r3NoCrossExam.ok).toBe(false)
+    expect(r3NoCrossExam.issues.some(i => i.code === 'dual_review_cross_exam_missing')).toBe(true)
+    expect(r3NoCrossExam.issues.some(i => i.code === 'stage_gate_defects_open')).toBe(true)
+  })
 })

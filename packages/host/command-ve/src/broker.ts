@@ -35,7 +35,6 @@ import type {
   DecideResult,
   DecisionJournalEntry,
   DecisionJournalStage,
-  DraftState,
   LessonStatEntry,
   LessonStatsFile,
   ProposalRecord,
@@ -1086,11 +1085,66 @@ export async function decideProposal(
   return result
 }
 
+interface SortableActiveDraftEntry {
+  readonly item: StatusSnapshot['activeDrafts'][number]
+  readonly updatedAtMs: number | null
+  readonly createdAtMs: number | null
+}
+
+/**
+ * Parse an ISO-8601 timestamp string into UTC epoch milliseconds, returning
+ * `null` when the input is unparseable or non-finite.
+ *
+ * @param raw - Raw timestamp string from `state.json`.
+ * @returns Finite UTC epoch milliseconds, or `null` if invalid.
+ */
+function parseTimestampMs(raw: string): number | null {
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * Compare two nullable UTC millisecond timestamps in descending order,
+ * placing valid timestamps strictly before `null` without producing `NaN`.
+ *
+ * @param a - Left timestamp in milliseconds or `null`.
+ * @param b - Right timestamp in milliseconds or `null`.
+ * @returns Negative if `a` sorts before `b`, positive if after, or `0` if tied.
+ */
+function compareTimestampDesc(a: number | null, b: number | null): number {
+  if (a !== null && b !== null) {
+    return a === b ? 0 : b - a
+  }
+  if (a !== null) return -1
+  if (b !== null) return 1
+  return 0
+}
+
+/**
+ * Strict weak-ordering comparator for active drafts:
+ * `updated_at` descending, then `created_at` descending, then deterministic
+ * UTF-16 code-unit `draftId` descending (locale-independent).
+ *
+ * @param a - Left sortable draft entry.
+ * @param b - Right sortable draft entry.
+ * @returns Negative if `a` sorts before `b`, positive if after, or `0` if equal.
+ */
+function compareActiveDraftEntries(a: SortableActiveDraftEntry, b: SortableActiveDraftEntry): number {
+  const updatedCmp = compareTimestampDesc(a.updatedAtMs, b.updatedAtMs)
+  if (updatedCmp !== 0) return updatedCmp
+  const createdCmp = compareTimestampDesc(a.createdAtMs, b.createdAtMs)
+  if (createdCmp !== 0) return createdCmp
+  if (a.item.draftId === b.item.draftId) return 0
+  return a.item.draftId > b.item.draftId ? -1 : 1
+}
+
 /**
  * Collect a strictly read-only status snapshot for `/ve status` (zero disk writes).
  *
  * Does not create directories, initialize seeds, register workspaces, or update stats.
  * Isolates corrupted drafts or malformed JSON/JSONL records via Fail-Soft skipping.
+ * Active drafts are ordered by `updated_at` descending, then `created_at` descending,
+ * then `draftId` descending.
  *
  * @param cwd - Current working directory.
  * @param env - Environment dictionary.
@@ -1108,12 +1162,7 @@ export async function getVeStatus(
   const meta = await readSeedMeta(veDir)
 
   const draftsDir = join(repoRoot, '.memory', 'foreman', 'drafts')
-  const activeDrafts: {
-    readonly draftId: string
-    readonly status: DraftState['status']
-    readonly revision: number
-    readonly basisStatus: DraftState['basis_status']
-  }[] = []
+  const activeDraftEntries: SortableActiveDraftEntry[] = []
 
   if (existsSync(draftsDir)) {
     const entries = (await readdir(draftsDir)).sort()
@@ -1127,15 +1176,23 @@ export async function getVeStatus(
       if (!validated.ok) continue
       const state = validated.value
       if (state.status !== 'SUPERSEDED' && state.status !== 'CLOSED') {
-        activeDrafts.push({
-          draftId: state.draft_id,
-          status: state.status,
-          revision: state.revision,
-          basisStatus: state.basis_status,
+        activeDraftEntries.push({
+          item: {
+            draftId: state.draft_id,
+            status: state.status,
+            revision: state.revision,
+            basisStatus: state.basis_status,
+          },
+          updatedAtMs: parseTimestampMs(state.updated_at),
+          createdAtMs: parseTimestampMs(state.created_at),
         })
       }
     }
   }
+
+  const activeDrafts = activeDraftEntries
+    .sort(compareActiveDraftEntries)
+    .map(entry => entry.item)
 
   const journalResult = await readJsonlSafe(join(veDir, 'decision_journal.jsonl'), validateDecisionJournalEntry)
   const latestStageByDecision = new Map<string, DecisionJournalStage>()
