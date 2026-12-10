@@ -672,6 +672,7 @@ export type ExternalReviewKind = 'initial_dual' | 'rework_recheck' | 'fresh_pair
 /** Allowed stop reason recorded when an external audit batch terminates or hands off. */
 export type ExternalReviewStopReason =
   | 'converged_zero_defects'
+  | 'terminal_round_recheck_closed'
   | 'max_rounds_reached'
   | 'human_architecture_decision'
   | 'basis_stale'

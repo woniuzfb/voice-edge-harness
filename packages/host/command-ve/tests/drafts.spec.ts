@@ -4340,4 +4340,258 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       expect(readOnlyHeaderAndCommands).not.toContain('[instruction]')
     }
   })
+
+  it('BUG_REPRO & PRESERVATION (2.19.0): terminal-round recheck-closed READY passes all 7 freeze gates, fake-green READY and P0/P1 DEFERRED remain blocked, and revisable prompt requires terminal READY + /ve freeze + /ve run impl', async () => {
+    const ceiling = await mkdtemp(join(tmpdir(), 've-drafts-v219-terminal-'))
+    const vehHome = join(ceiling, 'veh')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    tempDirs.push(ceiling)
+    const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+    await ensureSeeds(join(vehHome, 've'))
+
+    const draft = await createDraft(repo, 'terminal round recheck closed', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    // Prompt SSOT check
+    const revisablePrompt = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 3 })
+    expect(revisablePrompt.ok).toBe(true)
+    if (revisablePrompt.ok) {
+      expect(revisablePrompt.content).toContain('terminal_round_recheck_closed')
+      expect(revisablePrompt.content).toContain('NEVER downgrade a closed terminal round to `FIX_BEFORE_FREEZE` / `max_rounds_reached`')
+      expect(revisablePrompt.content).toContain(`\`\`\`text\n/ve freeze ${draft.draft_id}\n\`\`\``)
+      expect(revisablePrompt.content).toContain(`\`\`\`text\n/ve run impl ${draft.draft_id}\n\`\`\``)
+      expect(revisablePrompt.content).not.toMatch(/before closure/iu)
+    }
+
+    // Simulate v001 -> v002 -> v003 -> v004 across rounds 1, 2, 3 (max_rounds = 3)
+    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draft.draft_id)
+    const versionsDir = join(draftDir, 'versions')
+    const v1Sha = draft.current_version_sha256
+    const v2Content = normalizeDraftContent(`${CLEAN_PROMPT}\n- v2 fix\n`)
+    const v3Content = normalizeDraftContent(`${CLEAN_PROMPT}\n- v3 fix\n`)
+    const v4Content = normalizeDraftContent(`${CLEAN_PROMPT}\n- v4 terminal fix\n`)
+    const v2Sha = sha256Hex(v2Content)
+    const v4Sha = sha256Hex(v4Content)
+    await writeFile(join(versionsDir, 'v002.md'), v2Content, 'utf8')
+    await writeFile(join(versionsDir, 'v003.md'), v3Content, 'utf8')
+    await writeFile(join(versionsDir, 'v004.md'), v4Content, 'utf8')
+    await writeFile(
+      join(draftDir, 'state.json'),
+      JSON.stringify({
+        ...draft,
+        revision: 4,
+        current_version_file: 'versions/v004.md',
+        current_version_sha256: v4Sha,
+      }, null, 2),
+      'utf8',
+    )
+    const v2State = { current_version_sha256: v2Sha }
+    const v3State = { revision: 3 }
+    const v4State = { current_version_sha256: v4Sha }
+
+    const reviewsDir = join(repo, '.memory', 'foreman', 'drafts', draft.draft_id, 'reviews')
+    await mkdir(reviewsDir, { recursive: true })
+
+    await writeFile(
+      join(reviewsDir, 'rev-20261210-0301-r1.json'),
+      JSON.stringify({
+        review_id: 'rev-20261210-0301-r1',
+        draft_id: draft.draft_id,
+        target_state: 'DRAFT',
+        prompt_sha256: v1Sha,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: 'batch-term-e2e',
+        audit_mode: 'revisable',
+        round: 1,
+        max_rounds: 3,
+        review_kind: 'initial_dual',
+        is_final_handoff: false,
+        findings: [
+          {
+            finding_id: 'F-01',
+            severity: 'P1',
+            location: 'versions/v001.md:1',
+            summary: 'Round 1 issue',
+            evidence: 'v001',
+            suggestion: 'Fix in v002',
+            status: 'OPEN',
+            fixed_in_version: null,
+            rationale: '',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    await writeFile(
+      join(reviewsDir, 'rev-20261210-0302-r2.json'),
+      JSON.stringify({
+        review_id: 'rev-20261210-0302-r2',
+        draft_id: draft.draft_id,
+        target_state: 'DRAFT',
+        prompt_sha256: v2State.current_version_sha256,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: 'batch-term-e2e',
+        audit_mode: 'revisable',
+        round: 2,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        is_final_handoff: false,
+        findings: [
+          {
+            finding_id: 'F-02',
+            severity: 'P1',
+            location: 'versions/v002.md:1',
+            summary: 'Round 2 issue',
+            evidence: 'v002',
+            suggestion: 'Fix in v003',
+            status: 'OPEN',
+            fixed_in_version: null,
+            rationale: '',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    // Terminal round 3: 2 findings found on v003, fixed into v004, re-reviewed CLOSED by original 2 reviewers
+    const r3Path = join(reviewsDir, 'rev-20261210-0303-r3.json')
+    await writeFile(
+      r3Path,
+      JSON.stringify({
+        review_id: 'rev-20261210-0303-r3',
+        draft_id: draft.draft_id,
+        target_state: 'DRAFT',
+        prompt_sha256: v4State.current_version_sha256,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-term-e2e',
+        audit_mode: 'revisable',
+        round: 3,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        stop_reason: 'terminal_round_recheck_closed',
+        is_final_handoff: true,
+        findings: [
+          {
+            finding_id: 'F-03',
+            severity: 'P1',
+            location: 'versions/v003.md:1',
+            summary: 'Terminal issue 1',
+            evidence: 'v003',
+            suggestion: 'Fix in v004',
+            status: 'FIXED',
+            fixed_in_version: 'versions/v004.md',
+            rationale: 'Re-reviewed CLOSED by original 2 reviewers',
+          },
+          {
+            finding_id: 'F-04',
+            severity: 'P2',
+            location: 'versions/v003.md:2',
+            summary: 'Terminal issue 2',
+            evidence: 'v003',
+            suggestion: 'Fix in v004',
+            status: 'FIXED',
+            fixed_in_version: 'versions/v004.md',
+            rationale: 'Re-reviewed CLOSED by original 2 reviewers',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    // All 7 freeze gates must pass
+    const passCheck = await checkDraftGates(repo, draft.draft_id, { env })
+    expect(passCheck.ok).toBe(true)
+    expect(passCheck.failures).toEqual([])
+
+    // PRESERVATION: P1 DEFERRED on current version READY is still blocked by Gate 3
+    await writeFile(
+      r3Path,
+      JSON.stringify({
+        review_id: 'rev-20261210-0303-r3',
+        draft_id: draft.draft_id,
+        target_state: 'DRAFT',
+        prompt_sha256: v4State.current_version_sha256,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-term-e2e',
+        audit_mode: 'revisable',
+        round: 3,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        stop_reason: 'terminal_round_recheck_closed',
+        is_final_handoff: true,
+        findings: [
+          {
+            finding_id: 'F-03',
+            severity: 'P1',
+            location: 'versions/v003.md:1',
+            summary: 'Deferred P1',
+            evidence: 'v003',
+            suggestion: 'Must not defer P1',
+            status: 'DEFERRED',
+            fixed_in_version: null,
+            rationale: 'Deferred P1 should still fail Gate 3',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+    const deferredP1Check = await checkDraftGates(repo, draft.draft_id, { env })
+    expect(deferredP1Check.ok).toBe(false)
+    expect(deferredP1Check.failures.some(f => f.includes('Gate 3 failed'))).toBe(true)
+
+    // BUG_REPRO: active OPEN P1 on current version READY is rejected by Gate 3 schema check
+    await writeFile(
+      r3Path,
+      JSON.stringify({
+        review_id: 'rev-20261210-0303-r3',
+        draft_id: draft.draft_id,
+        target_state: 'DRAFT',
+        prompt_sha256: v4State.current_version_sha256,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-term-e2e',
+        audit_mode: 'revisable',
+        round: 3,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        stop_reason: 'terminal_round_recheck_closed',
+        is_final_handoff: true,
+        findings: [
+          {
+            finding_id: 'F-03',
+            severity: 'P1',
+            location: 'versions/v003.md:1',
+            summary: 'Open P1',
+            evidence: 'v003',
+            suggestion: 'Still open',
+            status: 'OPEN',
+            fixed_in_version: null,
+            rationale: '',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+    const fakeGreenCheck = await checkDraftGates(repo, draft.draft_id, { env })
+    expect(fakeGreenCheck.ok).toBe(false)
+    expect(fakeGreenCheck.failures.some(f => f.includes('forbids active finding status "OPEN"'))).toBe(true)
+
+    // Suppress unused variable warning for v3State
+    expect(v3State.revision).toBe(3)
+  })
 })

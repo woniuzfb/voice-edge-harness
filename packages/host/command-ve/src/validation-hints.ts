@@ -259,6 +259,7 @@ export const REVIEW_KINDS: readonly ExternalReviewKind[] = [
 /** Allowed `ExternalReviewRecord.stop_reason` enum values. */
 export const STOP_REASONS: readonly ExternalReviewStopReason[] = [
   'converged_zero_defects',
+  'terminal_round_recheck_closed',
   'max_rounds_reached',
   'human_architecture_decision',
   'basis_stale',
@@ -273,7 +274,7 @@ export const REVISABLE_STOP_REASONS: readonly ExternalReviewStopReason[] = STOP_
 
 /** Allowed `stop_reason` values when `audit_mode === 'read_only'` (derived from `STOP_REASONS`). */
 export const READ_ONLY_STOP_REASONS: readonly ExternalReviewStopReason[] = STOP_REASONS.filter(
-  reason => reason !== 'oscillation',
+  reason => reason !== 'oscillation' && reason !== 'terminal_round_recheck_closed',
 )
 
 /** Allowed escalation `stop_reason` values for revisable final handoff. */
@@ -639,7 +640,7 @@ export const ARTIFACT_SHARED_HINTS = {
   externalReviewSchemaInvalid:
     'Update the review JSON to match ExternalReviewRecord (see Minimal Valid Example below) and re-run ve_check_artifacts.',
   externalReviewBatchInvalid:
-    'Fix the cross-round audit batch invariant violation (consistent audit_mode/max_rounds, unique rounds <= max_rounds, fresh_pair closure after defects, no post-convergence rounds, valid escalation stop_reason) and re-run ve_check_artifacts.',
+    'Fix the cross-round audit batch invariant violation (consistent audit_mode/max_rounds, unique rounds <= max_rounds, fresh_pair closure after defects, terminal round recheck closure READY via terminal_round_recheck_closed when all defects are closed, no post-convergence rounds, valid escalation stop_reason) and re-run ve_check_artifacts.',
 } as const
 
 /** Failure categories recognized by `formatDraftGateFailures`. */
@@ -686,7 +687,7 @@ export const DRAFT_GATE_FIXES: Readonly<Record<DraftGateFailureCategory, string>
   gate_3_review_schema:
     'Gate 3 (review JSON/schema): repair the invalid `reviews/*.json` file to match `ExternalReviewRecord` (see Minimal Valid Example below; do not overwrite completed historical rounds) and re-run `ve_check_draft`.',
   gate_3_review_batch:
-    'Gate 3 (audit batch invariants): fix the cross-round `audit_batch_id` violation (consistent `audit_mode`/`max_rounds`, unique rounds `<= max_rounds`, `fresh_pair` closure after defects, no post-convergence rounds, valid escalation `stop_reason`).',
+    'Gate 3 (audit batch invariants): fix the cross-round `audit_batch_id` violation (consistent `audit_mode`/`max_rounds`, unique rounds `<= max_rounds`, `fresh_pair` closure after defects, terminal round recheck closure `READY` via `terminal_round_recheck_closed` when all defects are closed, no post-convergence rounds, valid escalation `stop_reason`).',
   gate_3_review_hash:
     'Gate 3 (review hash verification): re-audit the current `versions/vNNN.md` and persist a new review JSON with matching `prompt_sha256`, `start_sha256_verified: true`, `end_sha256_verified: true`, and non-mismatch `verdict`.',
   gate_3_review_findings:

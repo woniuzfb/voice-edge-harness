@@ -118,7 +118,8 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).toContain('Minimize Worker count along true independent parallel boundaries')
     expect(implLead).toContain('merge strongly dependent or small-scope tasks into a single Worker')
     expect(implLead).toContain('NEVER split multi-wave serial Workers just to simulate parallelism')
-    expect(implLead).toContain('NEVER in regular stages 2/3/5')
+    expect(implLead).not.toContain('regular stages 2/3/5')
+    expect(implLead).not.toContain('prefer returning to original Worker')
     expect(implLead).toContain('Stage 3')
     expect(implLead).toContain('NEVER self-investigate root causes without delegating to subagents across all regular workflow and rework phases')
     expect(implLead).toContain('rework root causes')
@@ -443,5 +444,25 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).toContain('ADOPT_B')
     expect(implLead).toContain('04_compare_team_vs_degraded.md')
     expect(implLead).toContain('06_finalize.md')
+  })
+
+  it('BUG_REPRO (2.19.0): enforces terminal-round recheck READY closure (terminal_round_recheck_closed) and mandatory /ve freeze + /ve run impl commands in audit-lead redlines without forbidden phrasing', () => {
+    const auditLead = buildVeRoleSystemPromptSection('audit-lead')
+    expect(auditLead).toContain('terminal_round_recheck_closed')
+    expect(auditLead).toContain('round === max_rounds')
+    expect(auditLead).toContain('NEVER downgrade to `FIX_BEFORE_FREEZE` / `max_rounds_reached`')
+    expect(auditLead).toContain('NEVER hand back `FIX_BEFORE_FREEZE` while `round < max_rounds`')
+    expect(auditLead).toContain('/ve freeze <draft_id>')
+    expect(auditLead).toContain('/ve run impl <draft_id>')
+    expect(auditLead).not.toMatch(/before closure/iu)
+  })
+
+  it('BUG_REPRO & PRESERVATION (2.20.0): removes misleading regular stages 2/3/5 parenthetical from impl-lead redlines while preserving Worker economy', () => {
+    const implLead = buildVeRoleSystemPromptSection('impl-lead')
+    expect(implLead).not.toContain('regular stages 2/3/5')
+    expect(implLead).not.toContain('prefer returning to original Worker')
+    expect(implLead).toContain(
+      '- Minimize Worker count along true independent parallel boundaries: merge strongly dependent or small-scope tasks into a single Worker, and NEVER split multi-wave serial Workers just to simulate parallelism.',
+    )
   })
 })

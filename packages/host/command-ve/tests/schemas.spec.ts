@@ -7,6 +7,7 @@ import {
   validateDecisionJournalEntry,
   validateDeferredProposalEntry,
   validateDraftState,
+  validateExternalReviewBatches,
   validateExternalReviewRecord,
   validateLessonStatsFile,
   validateManifestForStats,
@@ -875,5 +876,293 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     const vDup = validateExternalReviewBatches([dupR1A, dupR1B])
     expect(vDup.some(x => x.code === 'audit_duplicate_round')).toBe(true)
     expect(vDup.some(x => x.code === 'audit_max_rounds_exceeded')).toBe(true)
+  })
+
+  it('BUG_REPRO & PRESERVATION (2.19.0): supports terminal_round_recheck_closed READY closure, blocks fake-green READY and misuse, and preserves intermediate/read_only/max_rounds guards', () => {
+    const sha1 = '1'.repeat(64)
+    const sha2 = '2'.repeat(64)
+    const sha3 = '3'.repeat(64)
+    const sha4 = '4'.repeat(64)
+
+    const makeFinding = (
+      id: string,
+      status: 'OPEN' | 'ACCEPTED' | 'REJECTED' | 'DEFERRED' | 'FIXED' | 'NEEDS_RECONFIRM',
+      severity: 'P0' | 'P1' | 'P2' = 'P1',
+      fixedInVersion: string | null = status === 'FIXED' ? 'versions/v004.md' : null,
+    ) => ({
+      finding_id: id,
+      severity,
+      location: 'versions/v003.md:12-18',
+      summary: `Finding ${id}`,
+      evidence: 'Concrete evidence',
+      suggestion: 'Concrete fix',
+      status,
+      fixed_in_version: fixedInVersion,
+      rationale: status === 'OPEN' ? '' : 'Verified closed',
+    })
+
+    // BUG_REPRO-1a: max_rounds=3 terminal round
+    // (r1 defect -> r2 fresh_pair defect -> r3 terminal fresh_pair READY + terminal_round_recheck_closed + FIXED)
+    const r1 = validateExternalReviewRecord({
+      review_id: 'rev-term-r1',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha1,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      audit_batch_id: 'batch-term-3',
+      audit_mode: 'revisable',
+      round: 1,
+      max_rounds: 3,
+      review_kind: 'initial_dual',
+      is_final_handoff: false,
+      findings: [makeFinding('F-01', 'OPEN')],
+    }, 'term-r1.json')
+    expect(r1.ok).toBe(true)
+
+    const r2 = validateExternalReviewRecord({
+      review_id: 'rev-term-r2',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha2,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      audit_batch_id: 'batch-term-3',
+      audit_mode: 'revisable',
+      round: 2,
+      max_rounds: 3,
+      review_kind: 'fresh_pair',
+      is_final_handoff: false,
+      findings: [makeFinding('F-02', 'OPEN')],
+    }, 'term-r2.json')
+    expect(r2.ok).toBe(true)
+
+    const r3 = validateExternalReviewRecord({
+      review_id: 'rev-term-r3',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha4,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-term-3',
+      audit_mode: 'revisable',
+      round: 3,
+      max_rounds: 3,
+      review_kind: 'fresh_pair',
+      stop_reason: 'terminal_round_recheck_closed',
+      is_final_handoff: true,
+      findings: [
+        makeFinding('F-03', 'FIXED', 'P1', 'versions/v004.md'),
+        makeFinding('F-04', 'FIXED', 'P2', 'versions/v004.md'),
+        makeFinding('F-05', 'DEFERRED', 'P2', null),
+        makeFinding('F-06', 'REJECTED', 'P2', null),
+      ],
+    }, 'term-r3.json')
+    expect(r3.ok).toBe(true)
+
+    if (r1.ok && r2.ok && r3.ok) {
+      const batchViolations = validateExternalReviewBatches(
+        [
+          { sourceLabel: 'term-r1.json', record: r1.record },
+          { sourceLabel: 'term-r2.json', record: r2.record },
+          { sourceLabel: 'term-r3.json', record: r3.record },
+        ],
+        { currentVersionSha256: sha4 },
+      )
+      expect(batchViolations).toEqual([])
+    }
+
+    // BUG_REPRO-1b: max_rounds=1 terminal round initial_dual READY + terminal_round_recheck_closed
+    const maxOne = validateExternalReviewRecord({
+      review_id: 'rev-max1-r1',
+      draft_id: '2026-12-10_0300_max1',
+      target_state: 'DRAFT',
+      prompt_sha256: sha2,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-max1',
+      audit_mode: 'revisable',
+      round: 1,
+      max_rounds: 1,
+      review_kind: 'initial_dual',
+      stop_reason: 'terminal_round_recheck_closed',
+      is_final_handoff: true,
+      findings: [makeFinding('F-01', 'FIXED', 'P1', 'versions/v002.md')],
+    }, 'max1-r1.json')
+    expect(maxOne.ok).toBe(true)
+    if (maxOne.ok) {
+      expect(validateExternalReviewBatches([{ sourceLabel: 'max1-r1.json', record: maxOne.record }], { currentVersionSha256: sha2 })).toEqual([])
+    }
+
+    // BUG_REPRO-2a: fake-green READY with escalation stop_reasons must fail
+    for (const badStop of ['max_rounds_reached', 'human_architecture_decision', 'basis_stale', 'oscillation'] as const) {
+      const fakeGreenStop = validateExternalReviewRecord({
+        review_id: `rev-fake-${badStop}`,
+        draft_id: '2026-12-10_0300_term',
+        target_state: 'DRAFT',
+        prompt_sha256: sha3,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-fake-stop',
+        audit_mode: 'revisable',
+        round: 3,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        stop_reason: badStop,
+        is_final_handoff: true,
+        findings: [],
+      }, `fake-${badStop}.json`)
+      expect(fakeGreenStop.ok).toBe(false)
+    }
+
+    // BUG_REPRO-2b: fake-green READY with active findings (OPEN / ACCEPTED / NEEDS_RECONFIRM) must fail
+    for (const activeStatus of ['OPEN', 'ACCEPTED', 'NEEDS_RECONFIRM'] as const) {
+      const fakeGreenFinding = validateExternalReviewRecord({
+        review_id: `rev-fake-${activeStatus}`,
+        draft_id: '2026-12-10_0300_term',
+        target_state: 'DRAFT',
+        prompt_sha256: sha3,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-fake-finding',
+        audit_mode: 'revisable',
+        round: 3,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        stop_reason: 'terminal_round_recheck_closed',
+        is_final_handoff: true,
+        findings: [makeFinding('F-ACT', activeStatus)],
+      }, `fake-${activeStatus}.json`)
+      expect(fakeGreenFinding.ok).toBe(false)
+    }
+
+    // BUG_REPRO-3: misuse of terminal_round_recheck_closed (round < max_rounds, read_only, or FIX_BEFORE_FREEZE) must fail
+    const earlyTerminal = validateExternalReviewRecord({
+      review_id: 'rev-early-term',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha2,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-early',
+      audit_mode: 'revisable',
+      round: 2,
+      max_rounds: 3,
+      review_kind: 'fresh_pair',
+      stop_reason: 'terminal_round_recheck_closed',
+      is_final_handoff: true,
+      findings: [],
+    }, 'early-term.json')
+    expect(earlyTerminal.ok).toBe(false)
+
+    const readOnlyTerminal = validateExternalReviewRecord({
+      review_id: 'rev-ro-term',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha1,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-ro-term',
+      audit_mode: 'read_only',
+      round: 1,
+      max_rounds: 1,
+      review_kind: 'read_only_dual',
+      stop_reason: 'terminal_round_recheck_closed',
+      is_final_handoff: true,
+      findings: [],
+    }, 'ro-term.json')
+    expect(readOnlyTerminal.ok).toBe(false)
+    if (!readOnlyTerminal.ok) {
+      expect(readOnlyTerminal.errors[0]).toContain(
+        'Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | read_only_report.',
+      )
+    }
+
+    const fixBeforeFreezeTerminal = validateExternalReviewRecord({
+      review_id: 'rev-fbf-term',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha3,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      audit_batch_id: 'batch-fbf-term',
+      audit_mode: 'revisable',
+      round: 3,
+      max_rounds: 3,
+      review_kind: 'fresh_pair',
+      stop_reason: 'terminal_round_recheck_closed',
+      is_final_handoff: true,
+      findings: [makeFinding('F-01', 'OPEN')],
+    }, 'fbf-term.json')
+    expect(fixBeforeFreezeTerminal.ok).toBe(false)
+
+    // PRESERVATION: round < max_rounds non-fresh_pair closure, premature FIX_BEFORE_FREEZE, round > max_rounds, max_rounds=1 fresh_pair
+    const nonFpR2 = validateExternalReviewRecord({
+      review_id: 'rev-nonfp-r2',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha2,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-term-3',
+      audit_mode: 'revisable',
+      round: 2,
+      max_rounds: 3,
+      review_kind: 'rework_recheck',
+      is_final_handoff: true,
+      findings: [],
+    }, 'nonfp-r2.json')
+    expect(nonFpR2.ok).toBe(true)
+    if (r1.ok && nonFpR2.ok) {
+      const vNonFp = validateExternalReviewBatches([
+        { sourceLabel: 'term-r1.json', record: r1.record },
+        { sourceLabel: 'nonfp-r2.json', record: nonFpR2.record },
+      ])
+      expect(vNonFp.some(x => x.code === 'audit_fresh_pair_required')).toBe(true)
+    }
+
+    expect(validateExternalReviewRecord({
+      review_id: 'rev-over',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha4,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-over',
+      audit_mode: 'revisable',
+      round: 4,
+      max_rounds: 3,
+      review_kind: 'fresh_pair',
+      is_final_handoff: true,
+      findings: [],
+    }, 'over.json').ok).toBe(false)
+
+    expect(validateExternalReviewRecord({
+      review_id: 'rev-max1-fp',
+      draft_id: '2026-12-10_0300_term',
+      target_state: 'DRAFT',
+      prompt_sha256: sha2,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-max1-fp',
+      audit_mode: 'revisable',
+      round: 1,
+      max_rounds: 1,
+      review_kind: 'fresh_pair',
+      is_final_handoff: true,
+      findings: [],
+    }, 'max1-fp.json').ok).toBe(false)
   })
 })

@@ -1256,4 +1256,159 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(r3NoCrossExam.issues.some(i => i.code === 'dual_review_cross_exam_missing')).toBe(true)
     expect(r3NoCrossExam.issues.some(i => i.code === 'stage_gate_defects_open')).toBe(true)
   })
+
+  it('BUG_REPRO & PRESERVATION (2.19.0): checkRepoArtifacts accepts terminal_round_recheck_closed READY batches and flags fake-green READY or non-terminal misuse as audit-lead owned', async () => {
+    const repo = await makeTempDir('ve-artifacts-v219-terminal-')
+    const draftId = '2026-12-10_0310_term_artifact'
+    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draftId)
+    const reviewsDir = join(draftDir, 'reviews')
+    await mkdir(reviewsDir, { recursive: true })
+
+    const sha1 = '1'.repeat(64)
+    const sha2 = '2'.repeat(64)
+    const sha3 = '3'.repeat(64)
+    await writeFile(
+      join(draftDir, 'state.json'),
+      JSON.stringify({
+        schema_version: 2,
+        draft_id: draftId,
+        task_slug: 'term_artifact',
+        status: 'EXTERNAL_REVIEW',
+        basis_status: 'FRESH',
+        revision: 3,
+        current_version_file: 'versions/v003.md',
+        current_version_sha256: sha3,
+        requirement: 'Test terminal round recheck closed in artifacts',
+        requirement_sha256: SHA,
+        attachment_hashes: [],
+        frozen_basis_hashes: {},
+        basis_override_ack: null,
+        effective_lessons_sha256: SHA,
+        template_sha256: SHA,
+        open_blockers: [],
+        head_sha: null,
+        created_at: '2026-12-10T03:00:00.000Z',
+        updated_at: '2026-12-10T03:10:00.000Z',
+        frozen_export_path: null,
+        frozen_at: null,
+        superseded_by: null,
+        archived_export_path: null,
+        parent_draft_id: null,
+      }, null, 2),
+      'utf8',
+    )
+
+    // Round 1 (defects) -> Round 2 (terminal max_rounds=2, fresh_pair, FIXED findings, READY + terminal_round_recheck_closed)
+    await writeFile(
+      join(reviewsDir, 'rev-20261210-0311-r1.json'),
+      JSON.stringify({
+        review_id: 'rev-20261210-0311-r1',
+        draft_id: draftId,
+        target_state: 'DRAFT',
+        prompt_sha256: sha1,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: 'batch-art-2',
+        audit_mode: 'revisable',
+        round: 1,
+        max_rounds: 2,
+        review_kind: 'initial_dual',
+        is_final_handoff: false,
+        findings: [
+          {
+            finding_id: 'F-01',
+            severity: 'P1',
+            location: 'versions/v001.md:1',
+            summary: 'r1 defect',
+            evidence: 'e1',
+            suggestion: 's1',
+            status: 'OPEN',
+            fixed_in_version: null,
+            rationale: '',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    const r2Path = join(reviewsDir, 'rev-20261210-0312-r2.json')
+    await writeFile(
+      r2Path,
+      JSON.stringify({
+        review_id: 'rev-20261210-0312-r2',
+        draft_id: draftId,
+        target_state: 'DRAFT',
+        prompt_sha256: sha3,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-art-2',
+        audit_mode: 'revisable',
+        round: 2,
+        max_rounds: 2,
+        review_kind: 'fresh_pair',
+        stop_reason: 'terminal_round_recheck_closed',
+        is_final_handoff: true,
+        findings: [
+          {
+            finding_id: 'F-02',
+            severity: 'P1',
+            location: 'versions/v002.md:1',
+            summary: 'r2 defect fixed',
+            evidence: 'e2',
+            suggestion: 's2',
+            status: 'FIXED',
+            fixed_in_version: 'versions/v003.md',
+            rationale: 'Re-reviewed CLOSED',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    const validRes = await checkRepoArtifacts(repo)
+    expect(validRes.ok).toBe(true)
+    expect(validRes.issues).toEqual([])
+
+    // Fake-green READY with OPEN finding must fail and be owned by audit-lead
+    await writeFile(
+      r2Path,
+      JSON.stringify({
+        review_id: 'rev-20261210-0312-r2',
+        draft_id: draftId,
+        target_state: 'DRAFT',
+        prompt_sha256: sha2,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-art-2',
+        audit_mode: 'revisable',
+        round: 2,
+        max_rounds: 2,
+        review_kind: 'fresh_pair',
+        stop_reason: 'terminal_round_recheck_closed',
+        is_final_handoff: true,
+        findings: [
+          {
+            finding_id: 'F-02',
+            severity: 'P1',
+            location: 'versions/v002.md:1',
+            summary: 'r2 defect still open',
+            evidence: 'e2',
+            suggestion: 's2',
+            status: 'OPEN',
+            fixed_in_version: null,
+            rationale: '',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    const fakeGreenRes = await checkRepoArtifacts(repo)
+    expect(fakeGreenRes.ok).toBe(false)
+    const auditIssues = fakeGreenRes.issues.filter(i => i.owner === 'audit_team_lead')
+    expect(auditIssues.some(i => i.message.includes('forbids active finding status "OPEN"'))).toBe(true)
+  })
 })

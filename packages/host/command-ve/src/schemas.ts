@@ -1255,8 +1255,10 @@ export function validateExternalReviewRecord(
       if (VALID_REVIEW_KINDS.has(raw.review_kind) && raw.review_kind !== 'read_only_dual') {
         errors.push(`${sourceLabel}: audit_mode "read_only" requires review_kind "read_only_dual" (got "${String(raw.review_kind)}").`)
       }
-      if (raw.stop_reason === 'oscillation') {
-        errors.push(`${sourceLabel}: audit_mode "read_only" forbids stop_reason "oscillation". ${formatAllowedValues(READ_ONLY_STOP_REASONS)}`)
+      if (raw.stop_reason === 'oscillation' || raw.stop_reason === 'terminal_round_recheck_closed') {
+        errors.push(
+          `${sourceLabel}: audit_mode "read_only" forbids stop_reason "${raw.stop_reason}". ${formatAllowedValues(READ_ONLY_STOP_REASONS)}`,
+        )
       }
     }
 
@@ -1266,6 +1268,36 @@ export function validateExternalReviewRecord(
       }
       if (raw.stop_reason === 'read_only_report') {
         errors.push(`${sourceLabel}: audit_mode "revisable" forbids stop_reason "read_only_report". ${formatAllowedValues(REVISABLE_STOP_REASONS)}`)
+      }
+      if (raw.stop_reason === 'terminal_round_recheck_closed') {
+        if (raw.verdict !== 'READY') {
+          errors.push(
+            `${sourceLabel}: stop_reason "terminal_round_recheck_closed" requires verdict "READY" (got "${String(raw.verdict)}").`,
+          )
+        }
+        if (isPositiveInt(raw.round) && isPositiveInt(raw.max_rounds) && raw.round !== raw.max_rounds) {
+          errors.push(
+            `${sourceLabel}: stop_reason "terminal_round_recheck_closed" requires round (${raw.round}) === max_rounds (${raw.max_rounds}). Continue to the next Fresh-Pair round while round < max_rounds.`,
+          )
+        }
+      }
+      if (raw.verdict === 'READY') {
+        if (VALID_REVISABLE_ESCALATION_STOP_REASONS.has(raw.stop_reason)) {
+          errors.push(
+            `${sourceLabel}: revisable verdict "READY" forbids escalation stop_reason "${String(raw.stop_reason)}". Use "converged_zero_defects" or "terminal_round_recheck_closed" (or omit stop_reason).`,
+          )
+        }
+        if (Array.isArray(raw.findings)) {
+          for (let i = 0; i < raw.findings.length; i += 1) {
+            const item: unknown = raw.findings[i]
+            if (!isPlainRecord(item)) continue
+            if (item.status === 'OPEN' || item.status === 'ACCEPTED' || item.status === 'NEEDS_RECONFIRM') {
+              errors.push(
+                `${sourceLabel}: revisable verdict "READY" forbids active finding status "${item.status}" at findings[${i}]. Close all active findings before emitting READY, or emit FIX_BEFORE_FREEZE.`,
+              )
+            }
+          }
+        }
       }
       if (raw.verdict === 'FIX_BEFORE_FREEZE' && raw.is_final_handoff === true) {
         if (!VALID_REVISABLE_ESCALATION_STOP_REASONS.has(raw.stop_reason)) {

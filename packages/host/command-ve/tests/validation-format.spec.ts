@@ -371,7 +371,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
     expect(revisableRes.ok).toBe(false)
     if (!revisableRes.ok) {
       expect(revisableRes.errors[0]).toBe(
-        'revisable.json: audit_mode "revisable" forbids stop_reason "read_only_report". Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | oscillation.',
+        'revisable.json: audit_mode "revisable" forbids stop_reason "read_only_report". Allowed: converged_zero_defects | terminal_round_recheck_closed | max_rounds_reached | human_architecture_decision | basis_stale | oscillation.',
       )
     }
 

@@ -271,7 +271,7 @@ describe('validation-contract [BUG_REPRO]', () => {
     expect(reviewRes.ok).toBe(false)
     if (!reviewRes.ok) {
       expect(reviewRes.errors[0]).toContain(
-        'Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | oscillation | read_only_report.',
+        'Allowed: converged_zero_defects | terminal_round_recheck_closed | max_rounds_reached | human_architecture_decision | basis_stale | oscillation | read_only_report.',
       )
     }
   })
@@ -492,7 +492,7 @@ describe('validation-contract [BUG_REPRO]', () => {
     expect(
       countOccurrences(
         formattedCheck,
-        'Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | oscillation | read_only_report.',
+        'Allowed: converged_zero_defects | terminal_round_recheck_closed | max_rounds_reached | human_architecture_decision | basis_stale | oscillation | read_only_report.',
       ),
     ).toBe(1)
     expect(countOccurrences(formattedCheck, '- reviews/<review_id>.json (ExternalReviewRecord):')).toBe(1)

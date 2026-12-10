@@ -3,7 +3,7 @@
 1. **阶段 0.0 Preflight（早停不建 run 目录）与启动期强制前置消化第二层角色 Lessons**：依次核验定稿冻结守门（含 `DRAFT_ONLY / NOT_FROZEN` 拦截报 `DRAFT_NOT_FROZEN` 与 `FROZEN_PROOF` 磁盘状态/SHA-256 校验报 `PROMPT_NOT_FROZEN`）以及 Agent Teams 工具可用性（不可用报 `TEAM_MODE_REQUIRED`）；任一未过均直接停机，不建空 run 目录、不写 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` 与 `06_finalize.md`。Preflight 通过后、进入正文实施前，实施 Team Lead **必须强制先自检并前置消化治理**本角色专属第二层 `.memory/ve/roles/impl-lead/lessons.md`（若临近或超出 4 KiB 预算或存在待整理堆积，先读全文、写前备份至 `.memory/ve/history/` 并精简归档旧项至 `roles/impl-lead/ARCHIVE.md`，控在 ≤ 4 KiB 后再进入正文执行；经 `/ve run impl <draft_id>` 启动已附带于消息尾部时直接核对筛选），并在结项报告与阶段 6B 汇报中记录采用情况（不写入 `manifest.json -> applied_lessons[]` 或 `03-lessons.stats.json`）。
 2. **子代理角色边界、实施 Team Lead 两条硬红线、`wait_agent` 强制等待、里程碑 A Worker 节约设计与里程碑 A / B 5 步强闭环**：
    - **里程碑 A 与后续阶段轮次上限区分（对齐 `audit --max-rounds 3`）**：**里程碑 A** 明确定义「每调用一次双审并完成对应问题修正（含原 2 位审员复审闭环）」为 **1 轮**，总上限固定 **≤ 3 轮**（R1 初始双盲审 → R2 Fresh-Pair → R3 Fresh-Pair，严禁执行第 4 轮；任一轮 0 P0/P1/P2 提前收敛；若第 3 轮仍检出问题，完成交叉盘问、修正与原 2 位审员复审闭环即结束里程碑 A，**不设**超限停机标 `HUMAN_DECISION_REQUIRED` 熔断）；**里程碑 B** 上限 **≤ 3 轮**、**阶段 5 返工**上限 **≤ 2 轮**、**结项后返工**上限 **≤ 2 轮**（三者超限即停机标 `HUMAN_DECISION_REQUIRED` 交人工裁决）。
-   - **里程碑 A Worker 节约设计约束**：里程碑 A 规划实施分工时，**强依赖或小范围任务应合并进同一个 Worker、避免为凑并行拆出多波次串行 Worker**，仅按真实独立并行与互斥写域边界最小化 Worker 数量（注：「优先回原归属实施子代理」仅归属结项后返工流程，严禁前置到常规阶段 2/3/5）。
+   - **里程碑 A Worker 节约设计约束**：里程碑 A 规划实施分工时，**强依赖或小范围任务应合并进同一个 Worker、避免为凑并行拆出多波次串行 Worker**，仅按真实独立并行与互斥写域边界最小化 Worker 数量。
    - **子代理角色边界（严禁混用）**：
      - **审查子代理（Reviewer / Auditor / Comparator）**：全程严格只读、禁止修改源码/测试/草稿、禁止再派生子代理；严格区分「原 2 位审员（复审修复闭环 / 返工质问溯源）」与「全新 Fresh-Pair 盲审员（零历史问题与零修正历史脉络泄漏，除 Focus 划分本身外严禁额外限制审查重点）」。
      - **实施子代理（Worker / 诊断与实施子代理）**：负责按实施工程蓝图与 `write_scopes` 执行代码/测试/文档实施、修复与本地门禁实跑；结项后返工时默认绑定此前疏漏或做错的原归属实施子代理。
