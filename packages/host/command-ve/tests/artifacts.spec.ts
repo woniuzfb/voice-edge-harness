@@ -1412,3 +1412,55 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(auditIssues.some(i => i.message.includes('forbids active finding status "OPEN"'))).toBe(true)
   })
 })
+
+describe('dual_review_swap_missing and dual_review_cross_exam_missing 2.22.0 hints & v2 compatibility', () => {
+  it('emits updated Pass 1/2/3 hints for missing swap and cross-examination while keeping historical v2 manifest compatibility', async () => {
+    const repo = await makeTempDir('ve-artifacts-dual-review-hints-')
+    const runId = '2026-12-12_0231_demo'
+    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    await mkdir(runDir, { recursive: true })
+    const manifest = makeValidManifest({
+      run_id: runId,
+      dual_reviews: [
+        {
+          review_round_id: 'dr-s3-r1',
+          phase: 'stage_3_initial',
+          round: 1,
+          reviewer_a: 'rev-a',
+          reviewer_b: 'rev-b',
+          focus_a: 'arch',
+          focus_b: 'security',
+          mode: 'swapped_focus',
+          swapped_focus_completed: false,
+          small_scope_exemption: null,
+          is_fresh_pair: false,
+          p0_count: 0,
+          p1_count: 1,
+          p2_count: 0,
+          cross_exam_completed: false,
+          report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+        },
+      ],
+    })
+    await writeFile(join(runDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
+    const res = await checkRepoArtifacts(repo)
+    const swapIssue = res.issues.find(i => i.code === 'dual_review_swap_missing')
+    const crossIssue = res.issues.find(i => i.code === 'dual_review_cross_exam_missing')
+    expect(swapIssue?.hint).toContain('Pass 1')
+    expect(swapIssue?.hint).toContain('send_message')
+    expect(crossIssue?.hint).toContain('bidirectional')
+    expect(crossIssue?.hint).toContain('one-sided spot-check')
+    expect(validateRunManifest(manifest, 'manifest.json').ok).toBe(true)
+
+    // Historical v2 manifest omitting dual_reviews remains valid with zero dual_review_* issues
+    const historicalRepo = await makeTempDir('ve-artifacts-v2-no-dual-reviews-')
+    const historicalRunId = '2026-12-01_0900_legacy_v2'
+    const historicalRunDir = join(historicalRepo, '.memory', 'DEGRADED_REVIEW', historicalRunId)
+    await mkdir(historicalRunDir, { recursive: true })
+    const { dual_reviews: _omittedDualReviews, ...historicalManifest } = makeValidManifest({ run_id: historicalRunId })
+    await writeFile(join(historicalRunDir, 'manifest.json'), JSON.stringify(historicalManifest, null, 2), 'utf8')
+    expect(validateRunManifest(historicalManifest, 'manifest.json').ok).toBe(true)
+    const historicalRes = await checkRepoArtifacts(historicalRepo)
+    expect(historicalRes.issues.filter(i => i.code.startsWith('dual_review_'))).toEqual([])
+  })
+})

@@ -1684,13 +1684,13 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     // 2. UTF-8 multi-byte truncation, strict total byte cap, tiny budget (< footerBytes), and zero budget
     const roleDir = join(repo, '.memory', 've', 'roles', 'impl-lead')
     await mkdir(roleDir, { recursive: true })
-    const longCjk = '中'.repeat(2000) // 6000 UTF-8 bytes > 4096
+    const longCjk = '中'.repeat(4000) // 12000 UTF-8 bytes > 10240
     await writeFile(join(roleDir, 'lessons.md'), longCjk, 'utf8')
     const truncated = await readRoleLessons(repo, 'impl-lead')
     expect(truncated.status).toBe('ok')
     if (truncated.status === 'ok') {
       expect(truncated.truncated).toBe(true)
-      expect(truncated.totalBytes).toBe(6000)
+      expect(truncated.totalBytes).toBe(12000)
       expect(Buffer.byteLength(truncated.content, 'utf8')).toBeLessThanOrEqual(MAX_ROLE_LESSONS_INJECT_BYTES)
       expect(truncated.content).toContain(`Truncated to ${MAX_ROLE_LESSONS_INJECT_BYTES} bytes`)
       expect(truncated.content.includes('\uFFFD')).toBe(false)
@@ -1788,7 +1788,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(uninitStatus).toContain('Seed Version: uninitialized')
   })
 
-  it('BUG_REPRO (d) & (e): injects lessons health/4 KiB budget warnings across all 3 roles and renders explicit fenced next commands without bracket placeholders', async () => {
+  it('BUG_REPRO (d) & (e): injects lessons health/10 KiB budget warnings across all 3 roles and renders explicit fenced next commands without bracket placeholders', async () => {
     const ceiling = await makeTempDir('ve-handler-bugrepro-de-')
     const vehHome = join(ceiling, 'veh')
     const repo = join(ceiling, 'repo')
@@ -1796,11 +1796,11 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     await mkdir(join(repo, '.memory', 've', 'roles', 'impl-lead'), { recursive: true })
     await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
 
-    // Create oversized Layer 1 (> 16 KiB) and near/over 4 KiB Layer 2 files for all 3 roles
+    // Create oversized Layer 1 (> 16 KiB) and near/over 10 KiB Layer 2 files for all 3 roles
     await writeFile(join(repo, '.memory', 've', '03-lessons.md'), `# Lessons\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n${'F'.repeat(3700)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n${'I'.repeat(4300)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(4200)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n${'F'.repeat(9416)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n${'I'.repeat(10440)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(10440)}\n`, 'utf8')
     await writeFile(join(repo, '.memory', 've', 'pending_global_backprop.jsonl'), `${JSON.stringify({
       prop_id: 'PROP-DE-1',
       run_id: 'run-de-1',
@@ -1851,7 +1851,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(taskText).not.toContain('[--read-only]')
     expect(taskText).not.toContain('[--max-rounds N]')
 
-    // 3. /ve run audit injects Layer 2 audit-lead 4 KiB budget warning STRICTLY ONCE and never leaks Layer 1 warning
+    // 3. /ve run audit injects Layer 2 audit-lead 10 KiB budget warning STRICTLY ONCE and never leaks Layer 1 warning
     const runAuditCall = makeInvocation(`run audit ${draftId}`)
     const runAuditRes = await executeVeCommand(ctx, runAuditCall.invocation, env)
     expect(runAuditRes.kind).toBe('success')
@@ -1979,9 +1979,9 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       role: 'impl-lead',
       path: '.memory/ve/roles/impl-lead/lessons.md',
       status: 'ok',
-      totalBytes: 3700,
-      budgetBytes: 4096,
-      warnBytes: 3584,
+      totalBytes: 9400,
+      budgetBytes: 10240,
+      warnBytes: 9216,
       nearBudget: true,
       truncated: false,
     })
@@ -1994,9 +1994,9 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       role: 'audit-lead',
       path: '.memory/ve/roles/audit-lead/lessons.md',
       status: 'ok',
-      totalBytes: 4500,
-      budgetBytes: 4096,
-      warnBytes: 3584,
+      totalBytes: 10800,
+      budgetBytes: 10240,
+      warnBytes: 9216,
       nearBudget: true,
       truncated: true,
     })

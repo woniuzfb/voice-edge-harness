@@ -77,7 +77,7 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(foreman).toContain('STARTUP MANDATORY GATE')
     expect(foreman).toContain('03-lessons.stats.json')
     expect(foreman).toContain('ve_check_artifacts')
-    expect(foreman).toContain('4 KiB')
+    expect(foreman).toContain('10 KiB')
     expect(foreman).toContain('/ve review')
     expect(foreman).toContain('/ve run audit <draft_id> --max-rounds 3')
     expect(foreman).toContain('/ve run audit <draft_id> --read-only')
@@ -103,11 +103,18 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(auditLead).toContain('--max-rounds N')
     expect(auditLead).toContain('NEVER hand back `FIX_BEFORE_FREEZE` while `round < max_rounds`')
     expect(auditLead).toContain('completed historical `reviews/*.json`')
+    expect(auditLead).toContain('Tool-call-level Pass 1 / Pass 2 physical separation (STRICT)')
+    expect(auditLead).toContain('initial concurrent `subagent` dispatch for Pass 1 MUST contain ONLY each reviewer\'s single Pass 1 Focus')
+    expect(auditLead).toContain('STRICTLY FORBIDDEN to merge, append, embed, or preview Pass 2 (swapped-focus) instructions inside the Pass 1 `subagent` prompt')
+    expect(auditLead).toContain('First collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms), THEN concurrently call `send_message` to the same two reviewers to dispatch Pass 2')
+    expect(auditLead).toContain('Pass 3 mandatory bidirectional concurrent cross-examination (STRICT)')
+    expect(auditLead).toContain('concurrently call `send_message` to BOTH reviewer A and reviewer B')
+    expect(auditLead).toContain('STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking')
     expect(auditLead).toContain('STARTUP MANDATORY GATE')
     expect(auditLead).not.toMatch(/before closure/iu)
     expect(auditLead).toContain('/tmp/')
     expect(auditLead).toContain('NEVER use `file://`')
-    expect(auditLead).toContain('4 KiB')
+    expect(auditLead).toContain('10 KiB')
     expect(auditLead).toContain('fenced code blocks')
 
     const implLead = buildVeRoleSystemPromptSection('impl-lead')
@@ -115,12 +122,20 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).toContain('Permanently read-only')
     expect(implLead).toContain('no authorization exception')
     expect(implLead).toContain('scoped Worker')
-    expect(implLead).toContain('Minimize Worker count along true independent parallel boundaries')
-    expect(implLead).toContain('merge strongly dependent or small-scope tasks into a single Worker')
-    expect(implLead).toContain('NEVER split multi-wave serial Workers just to simulate parallelism')
+    expect(implLead).toContain('Balance Worker count and wall-clock time (minimize Worker count, maximize time utilization)')
+    expect(implLead).toContain('keep strongly dependent, small-scope, or simple tasks in a single Worker (NEVER force-split into multi-wave serial Workers)')
+    expect(implLead).toContain('ALWAYS parallelize extra-long or independent disjoint-scope tasks across multiple Workers')
+    expect(implLead).not.toContain('Minimize Worker count along true independent parallel boundaries')
     expect(implLead).not.toContain('regular stages 2/3/5')
     expect(implLead).not.toContain('prefer returning to original Worker')
     expect(implLead).toContain('Stage 3')
+    expect(implLead).toContain('Tool-call-level Pass 1 / Pass 2 physical separation (STRICT')
+    expect(implLead).toContain('initial concurrent `subagent` dispatch for Pass 1 MUST contain ONLY each reviewer\'s single Pass 1 Focus')
+    expect(implLead).toContain('STRICTLY FORBIDDEN to merge, append, embed, or preview Pass 2 (swapped-focus) instructions inside the Pass 1 `subagent` prompt')
+    expect(implLead).toContain('First collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms), THEN concurrently call `send_message` to the same two reviewers to dispatch Pass 2')
+    expect(implLead).toContain('Pass 3 mandatory bidirectional concurrent cross-examination (STRICT')
+    expect(implLead).toContain('concurrently call `send_message` to BOTH reviewer A and reviewer B')
+    expect(implLead).toContain('STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking')
     expect(implLead).toContain('NEVER self-investigate root causes without delegating to subagents across all regular workflow and rework phases')
     expect(implLead).toContain('rework root causes')
     expect(implLead).toContain('ve_check_artifacts(run_id, stage)')
@@ -130,7 +145,7 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).toContain('STARTUP MANDATORY GATE')
     expect(implLead).toContain('/tmp/')
     expect(implLead).toContain('NEVER use `file://`')
-    expect(implLead).toContain('4 KiB')
+    expect(implLead).toContain('10 KiB')
     expect(implLead).toContain('new_proposal_ids: []')
     expect(implLead).toContain('fenced code blocks')
 
@@ -462,7 +477,41 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).not.toContain('regular stages 2/3/5')
     expect(implLead).not.toContain('prefer returning to original Worker')
     expect(implLead).toContain(
-      '- Minimize Worker count along true independent parallel boundaries: merge strongly dependent or small-scope tasks into a single Worker, and NEVER split multi-wave serial Workers just to simulate parallelism.',
+      '- Balance Worker count and wall-clock time (minimize Worker count, maximize time utilization): keep strongly dependent, small-scope, or simple tasks in a single Worker (NEVER force-split into multi-wave serial Workers), and ALWAYS parallelize extra-long or independent disjoint-scope tasks across multiple Workers instead of degenerating into a single serial Worker.',
     )
+  })
+
+  it('BUG_REPRO & PRESERVATION (2.21.0): enforces dual-objective Worker balance and strict 4-rule post-finalize rework sequence in impl-lead redlines', () => {
+    const implLead = buildVeRoleSystemPromptSection('impl-lead')
+
+    // Oracle 1: dual-objective Worker balance + old one-sided phrasing negative sentinel
+    expect(implLead).not.toContain('Minimize Worker count along true independent parallel boundaries')
+    expect(implLead).toContain('minimize Worker count, maximize time utilization')
+    expect(implLead).toContain('keep strongly dependent, small-scope, or simple tasks in a single Worker (NEVER force-split into multi-wave serial Workers)')
+    expect(implLead).toContain('ALWAYS parallelize extra-long or independent disjoint-scope tasks across multiple Workers instead of degenerating into a single serial Worker')
+
+    // Oracle 2 (2.1): 100% unguided Fresh-Pair identical to pre-rework
+    expect(implLead).toContain('100% unguided Fresh-Pair dual blind review')
+    expect(implLead).toContain('NEVER disclose fix checklists, change focus, or edit history')
+    expect(implLead).toContain('Pass 1 + Swapped-Focus Pass 2 + Pass 3 cross-examination on findings/disagreements, identical to pre-rework')
+
+    // Oracle 3 (2.2): strict pre-gate forbidding premature Fresh-Pair
+    expect(implLead).toContain('NEVER spawn a Fresh-Pair prematurely')
+    expect(implLead).toContain('pre-rework Stage 3 dual reviewers diagnose root causes and record omission/error lessons')
+    expect(implLead).toContain('route fixes to the pre-rework owning Worker and re-run local gates')
+    expect(implLead).toContain('have the pre-rework Stage 3 dual reviewers re-review and confirm closure -> ONLY THEN launch a 100% unguided Fresh-Pair')
+
+    // Oracle 4 (2.3): upstream defects reconvene Milestone A + separate user-plan copy without overwriting original
+    expect(implLead).toContain('defects in the task contract, design ledger/finalized design, engineering blueprint, or user-provided initial plan')
+    expect(implLead).toContain('reconvene Milestone A subagents to produce new rework contract/design/blueprint (never overwriting frozen docs)')
+    expect(implLead).toContain('save a separate revised copy of the user-provided plan (NEVER overwrite the original)')
+
+    // Oracle 5 (2.4): repeated identically across every rework round
+    expect(implLead).toContain('repeated identically across every rework round')
+
+    // PRESERVATION: zero conflicting authorization exception patterns
+    expect(implLead).not.toMatch(/without explicit human authorization/iu)
+    expect(implLead).not.toMatch(/除非[^\n]{0,20}(?:人类|用户)[^\n]{0,12}授权/u)
+    expect(implLead).not.toMatch(/即使获得人类[^\n]{0,12}授权/u)
   })
 })

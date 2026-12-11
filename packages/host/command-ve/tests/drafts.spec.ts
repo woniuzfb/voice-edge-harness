@@ -3856,7 +3856,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     const env = await makeIsolatedEnv()
     await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
     await writeFile(join(repo, '.memory', 've', '03-lessons.md'), `# Layer 1\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(4200)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(10440)}\n`, 'utf8')
 
     const draft = await createDraft(repo, 'oracle 2 3 5 audit prompt check', {
       initialContent: CLEAN_PROMPT,
@@ -3872,6 +3872,9 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.maxRounds).toBe(3)
     expect(revisable.content).toContain('- max_rounds: `3`')
     expect(revisable.content).toContain('Startup mandatory Layer 2 lessons self-check & curation gate (STRICT)')
+    expect(revisable.content).toContain('10 KiB')
+    expect(revisable.content).toContain('Tool-call-level Pass 1 / Pass 2 physical separation (STRICT)')
+    expect(revisable.content).toContain('Pass 3 mandatory bidirectional concurrent cross-examination (STRICT)')
     expect(revisable.content).toContain(`/tmp/ve-audit-report-${draft.draft_id}.md`)
     expect(revisable.content).toContain('NEVER use `file://`')
     expect(revisable.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
@@ -3881,6 +3884,27 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.content).not.toContain('CURATION RECOMMENDED')
     expect(revisable.content).toContain(`/ve run audit ${draft.draft_id} --max-rounds 3`)
 
+    // Isolated Step 5c Fresh-Pair & Step 9c post-completion rework Fresh-Pair 2.22.0 assertions
+    const step5cStart = revisable.content.indexOf('(c) While `round < max_rounds`')
+    const step5cEnd = revisable.content.indexOf('(d) On intermediate rounds', step5cStart)
+    expect(step5cStart).toBeGreaterThan(-1)
+    expect(step5cEnd).toBeGreaterThan(step5cStart)
+    const step5c = revisable.content.slice(step5cStart, step5cEnd)
+    expect(step5c).toContain('tool-call-level physically separated Pass 1 / Pass 2 swapped-focus re-audit')
+    expect(step5c).toContain('Pass 1 首次并发 `subagent` 仅含各自首轮单一 Focus、严禁合并/夹带/预告 Pass 2')
+    expect(step5c).toContain('`wait_agent` 收齐双方 Pass 1 报告')
+    expect(step5c).toContain('并发 `send_message` 下发 Pass 2 互换单一 Focus')
+    expect(step5c).toContain('并发向 A/B 双向 `send_message` 互发对方完整发现清单交叉质询、严禁单向抽查')
+
+    const step9cStart = revisable.content.indexOf('(c) On mutable drafts')
+    const step9cEnd = revisable.content.indexOf('(d) Mandatory two-layer post-rework lessons', step9cStart)
+    expect(step9cStart).toBeGreaterThan(-1)
+    expect(step9cEnd).toBeGreaterThan(step9cStart)
+    const step9c = revisable.content.slice(step9cStart, step9cEnd)
+    expect(step9c).toContain('Pass 1 single-Focus `subagent` without Pass 2 preview')
+    expect(step9c).toContain('`wait_agent` -> concurrent `send_message` Pass 2 swapped Focus')
+    expect(step9c).toContain('Pass 3 bidirectional concurrent `send_message` to both A and B on any defect/disagreement, never one-sided spot-check')
+
     // 2. Read-only audit prompt with custom maxRounds=2 still recommends default --max-rounds 3 for revisable handoff
     const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true, maxRounds: 2 })
     expect(readOnly.ok).toBe(true)
@@ -3888,6 +3912,13 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(readOnly.maxRounds).toBe(2)
     expect(readOnly.content).toContain('- max_rounds: `2`')
     expect(readOnly.content).toContain('Startup mandatory Layer 2 lessons self-check & curation gate (STRICT)')
+    expect(readOnly.content).toContain('10 KiB')
+    expect(readOnly.content).toContain('Tool-call-level Pass 1 / Pass 2 physical separation (STRICT)')
+    expect(readOnly.content).toContain('initial concurrent `subagent` dispatch for Pass 1 MUST contain ONLY each reviewer\'s single Pass 1 Focus')
+    expect(readOnly.content).toContain('first collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms), THEN concurrently call `send_message` to the same 2 reviewers to dispatch Pass 2')
+    expect(readOnly.content).toContain('Pass 3 mandatory bidirectional concurrent cross-examination for confirmed findings (STRICT)')
+    expect(readOnly.content).toContain('concurrently call `send_message` to BOTH reviewer A and reviewer B')
+    expect(readOnly.content).toContain('STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking')
     expect(readOnly.content).toContain(`/tmp/ve-audit-report-${draft.draft_id}.md`)
     expect(readOnly.content).toContain('NEVER use `file://`')
     expect(readOnly.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')

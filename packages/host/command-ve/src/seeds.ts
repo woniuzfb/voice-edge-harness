@@ -23,7 +23,7 @@ import type {
 } from './types.ts'
 
 /** Current bundled seed specification version. */
-export const SEED_VERSION = '2.20.0'
+export const SEED_VERSION = '2.22.0'
 
 /** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
@@ -294,10 +294,10 @@ export async function ensureRepoRoleLessons(
 }
 
 /** Maximum UTF-8 byte budget for inline Layer 2 role lessons injection. */
-export const MAX_ROLE_LESSONS_INJECT_BYTES = 4096
+export const MAX_ROLE_LESSONS_INJECT_BYTES = 10240
 
-/** Soft warning threshold in UTF-8 bytes when Layer 2 role lessons approach the 4 KiB cap. */
-export const ROLE_LESSONS_WARN_BYTES = 3584
+/** Soft warning threshold in UTF-8 bytes when Layer 2 role lessons approach the 10 KiB cap. */
+export const ROLE_LESSONS_WARN_BYTES = 9216
 
 /** Maximum regular-file size in bytes (1 MiB) read during read-only lessons health inspection. */
 export const MAX_LESSONS_HEALTH_READ_BYTES = 1_048_576
@@ -409,7 +409,7 @@ function decodeUtf8DropIncompleteTail(buf: Buffer): string {
  *
  * @param repoRoot - Absolute or relative path to the target repository root.
  * @param role - Target Layer 2 role (`foreman`, `impl-lead`, or `audit-lead`).
- * @param options - Optional byte budget override (`maxBytes`, default `4096`).
+ * @param options - Optional byte budget override (`maxBytes`, default `10240`).
  * @returns Discriminated read result (`ok`, `missing`, or `unsafe`).
  */
 export async function readRoleLessons(
@@ -552,7 +552,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
   if (result.status === 'ok') {
     return [
       `[Layer 2 ${result.role} Lessons (${result.path})]`,
-      `- STARTUP MANDATORY GATE: before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; if near or over the 4 KiB budget or containing stale backlog, back up to \`.memory/ve/history/\` and compact/archive older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\` right away so it stays <= 4 KiB). Apply relevant lessons below during this run and record which lesson items were applied or skipped (with brief rationale).`,
+      `- STARTUP MANDATORY GATE: before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; if near or over the 10 KiB budget or containing stale backlog, back up to \`.memory/ve/history/\` and compact/archive older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\` right away so it stays <= 10 KiB). Apply relevant lessons below during this run and record which lesson items were applied or skipped (with brief rationale).`,
       result.content.trimEnd(),
     ].join('\n')
   }
@@ -594,13 +594,13 @@ export interface Layer2RoleLessonsHealth {
   readonly status: 'ok' | 'missing' | 'oversized' | 'unsafe'
   /** Total regular-file size in bytes (`0` when missing or unsafe before stat). */
   readonly totalBytes: number
-  /** Inline injection byte budget (`4096`). */
+  /** Inline injection byte budget (`10240`). */
   readonly budgetBytes: number
-  /** Soft warning byte threshold (`3584`). */
+  /** Soft warning byte threshold (`9216`). */
   readonly warnBytes: number
-  /** Whether `totalBytes >= warnBytes` (`>= 3584` B). */
+  /** Whether `totalBytes >= warnBytes` (`>= 9216` B). */
   readonly nearBudget: boolean
-  /** Whether `totalBytes > budgetBytes` (`> 4096` B) and inline injection will truncate. */
+  /** Whether `totalBytes > budgetBytes` (`> 10240` B) and inline injection will truncate. */
   readonly truncated: boolean
   /** Diagnostic reason when `status` is `oversized` or `unsafe`. */
   readonly reason?: string
@@ -608,7 +608,7 @@ export interface Layer2RoleLessonsHealth {
 
 /**
  * Format a startup-gate budget warning for a role-exclusive Layer 2 lessons file
- * when it approaches or exceeds the 4 KiB inline injection cap.
+ * when it approaches or exceeds the 10 KiB inline injection cap.
  *
  * @param layer2 - Optional Layer 2 role lessons health snapshot from `inspectRepoLessonsHealth`.
  * @returns Formatted startup-gate budget warning string, or `null` when healthy or absent.
@@ -616,10 +616,10 @@ export interface Layer2RoleLessonsHealth {
 export function formatLayer2BudgetWarning(layer2: Layer2RoleLessonsHealth | undefined): string | null {
   if (layer2 === undefined) return null
   if (layer2.status === 'oversized' || layer2.truncated) {
-    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (exceeds the ${layer2.budgetBytes}-byte inline cap and was truncated). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 4 KiB) before entering Stage 0 / drafting / external audit.`
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (exceeds the ${layer2.budgetBytes}-byte inline cap and was truncated). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 9 KiB, cap 10 KiB) before entering Stage 0 / drafting / external audit.`
   }
   if (layer2.nearBudget) {
-    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (nearing the ${layer2.budgetBytes}-byte inline cap, threshold ${layer2.warnBytes} bytes). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 4 KiB) before entering Stage 0 / drafting / external audit.`
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (nearing the ${layer2.budgetBytes}-byte inline cap, threshold ${layer2.warnBytes} bytes). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 9 KiB, cap 10 KiB) before entering Stage 0 / drafting / external audit.`
   }
   return null
 }

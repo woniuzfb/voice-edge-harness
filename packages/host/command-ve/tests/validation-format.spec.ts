@@ -477,3 +477,50 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
     expect(validateProposalRecord(proposalParsed, 'pending_global_backprop.jsonl:1').ok).toBe(true)
   })
 })
+
+describe('2.22.0 dual_review shared hints Layer 2 folding', () => {
+  it('folds ARTIFACT_SHARED_HINTS.dualReviewSwapMissing and dualReviewCrossExamMissing into Shared Fixes without Layer 1 interference', () => {
+    const report = formatRepoArtifactsReport({
+      ok: false,
+      repoRoot: '/tmp/repo',
+      checkedCount: 2,
+      issues: [
+        {
+          kind: 'run_manifest',
+          owner: 'team_lead',
+          file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
+          code: 'dual_review_swap_missing',
+          message: '.memory/DEGRADED_REVIEW/r1/manifest.json: dual_reviews[0] (stage3-r1): mode "swapped_focus" requires swapped_focus_completed === true.',
+          hint: ARTIFACT_SHARED_HINTS.dualReviewSwapMissing,
+        },
+        {
+          kind: 'run_manifest',
+          owner: 'team_lead',
+          file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
+          code: 'dual_review_swap_missing',
+          message: '.memory/DEGRADED_REVIEW/r2/manifest.json: dual_reviews[0] (stage3-r2): mode "swapped_focus" requires swapped_focus_completed === true.',
+          hint: ARTIFACT_SHARED_HINTS.dualReviewSwapMissing,
+        },
+        {
+          kind: 'run_manifest',
+          owner: 'team_lead',
+          file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
+          code: 'dual_review_cross_exam_missing',
+          message: '.memory/DEGRADED_REVIEW/r1/manifest.json: dual_reviews[0] (stage3-r1): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
+          hint: ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing,
+        },
+        {
+          kind: 'run_manifest',
+          owner: 'team_lead',
+          file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
+          code: 'dual_review_cross_exam_missing',
+          message: '.memory/DEGRADED_REVIEW/r2/manifest.json: dual_reviews[0] (stage3-r2): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
+          hint: ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing,
+        },
+      ],
+    })
+    expect(report).toContain('Shared Fixes:')
+    expect(countOccurrences(report, ARTIFACT_SHARED_HINTS.dualReviewSwapMissing)).toBe(1)
+    expect(countOccurrences(report, ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing)).toBe(1)
+  })
+})

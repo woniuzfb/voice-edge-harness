@@ -432,7 +432,7 @@ async function validateManifestDualReviewsAndStageGates(
         file: relManifestPath,
         code: 'dual_review_swap_missing',
         message: `${label}: mode "swapped_focus" requires swapped_focus_completed === true.`,
-        hint: 'Complete the mandatory swapped-focus blind review before recording this round as passed.',
+        hint: ARTIFACT_SHARED_HINTS.dualReviewSwapMissing,
       })
     }
 
@@ -444,7 +444,7 @@ async function validateManifestDualReviewsAndStageGates(
         file: relManifestPath,
         code: 'dual_review_cross_exam_missing',
         message: `${label}: defects found (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}) require cross_exam_completed === true.`,
-        hint: 'Run concurrent cross-examination whenever any defect is reported.',
+        hint: ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing,
       })
     }
 

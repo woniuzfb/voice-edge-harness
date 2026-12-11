@@ -595,6 +595,10 @@ export const ARTIFACT_SHARED_HINTS = {
     'Fix the reported RunManifest Schema v2 field types, enum values, or unexpected keys (see Minimal Valid Example below) and re-run ve_check_artifacts.',
   manifestStateMachineInvalid:
     'Align status dimensions, comparisons[].verdict/evidence_gap, selected_candidate, and final_outcome with the VE state machine and re-run ve_check_artifacts.',
+  dualReviewSwapMissing:
+    'Unless a verified Fail-Closed small-scope single-round exemption applies, dispatch Pass 1 via concurrent subagent calls with ONLY each reviewer\'s single Pass 1 Focus (strictly forbidden to merge, embed, or preview Pass 2), collect both Pass 1 reports via wait_agent (timeout_ms <= 45_000 ms), then concurrently call send_message to dispatch Pass 2 (swapped single Focus) in a separate round before recording swapped_focus_completed: true.',
+  dualReviewCrossExamMissing:
+    'Whenever either reviewer reports any P0/P1/P2 defect or any disagreement/open question exists, concurrently call send_message to BOTH reviewer A and reviewer B exchanging each other\'s complete findings list for bidirectional cross-examination (strictly forbidden to send a one-sided spot-check message to only one reviewer) before recording cross_exam_completed: true.',
   dualReviewReportInvalid:
     'Write a non-empty regular review report inside .memory/report/<run_id>/ or .memory/DEGRADED_REVIEW/<run_id>/ and point report_ref to it.',
   stageGateArtifactInvalid:
