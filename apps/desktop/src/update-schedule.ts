@@ -9,12 +9,14 @@ export interface DesktopUpdateScheduleConfig {
   readonly intervalMs: number
   readonly maxBackoffMs: number
   readonly jitter: number
+  /** Whether completed checks arm the next periodic poll. Defaults to `false`. */
+  readonly autoSchedule?: boolean
 }
 
 /**
  * Resolve ordinary-update polling settings without changing mandatory-policy scheduling.
  * @param env - Desktop process environment.
- * @returns Validated durations and fractional jitter.
+ * @returns Validated durations, fractional jitter, and automatic scheduling flag.
  */
 export function resolveDesktopUpdateScheduleConfig(env: NodeJS.ProcessEnv): DesktopUpdateScheduleConfig {
   const intervalMs = resolveDurationMs(env, 'DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS', 600_000)
@@ -23,7 +25,8 @@ export function resolveDesktopUpdateScheduleConfig(env: NodeJS.ProcessEnv): Desk
   if (!Number.isFinite(jitter) || jitter < 0 || jitter > 1 || maxBackoffMs < intervalMs) {
     throw new Error('desktop update: check jitter must be in [0, 1] and max backoff must cover the check interval')
   }
-  return { intervalMs, maxBackoffMs, jitter }
+  const autoSchedule = env.DSH_DESKTOP_AUTO_UPDATE_ENABLED === '1' || env.DSH_DESKTOP_AUTO_UPDATE_ENABLED === 'true'
+  return { intervalMs, maxBackoffMs, jitter, autoSchedule }
 }
 
 /** One completion-based deadline shared by periodic, foreground, resume, and explicit checks. */
@@ -87,7 +90,7 @@ export class DesktopUpdateSchedule {
     // Joined manual callers publish through the coordinator but advance the retry delay only once.
     if (--this.activeChecks !== 0) return
     this.pending = undefined
-    this.schedule(failed)
+    if (this.config.autoSchedule === true) this.schedule(failed)
   }
 
   private schedule(failed: boolean): void {

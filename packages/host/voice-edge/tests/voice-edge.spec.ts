@@ -19,6 +19,8 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Session, SessionEvent, SessionSeedEventState } from '@deepseek-ai/dsh-session'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent, AgentHandle, AgentSetup } from '@deepseek-ai/dsh-agent'
+import { HarnessError, MessageId } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import WebServer from '@deepseek-ai/dsh-host-webserver'
@@ -1704,4 +1706,446 @@ describe('voice-edge bridge over a real Loader composition', () => {
     expect(extractorsB.has('voice-edge/model-event')).toBe(true)
     expect(ctxB.sessionProjections.summaryKeys()).toContain('voiceEdgeActivity')
   })
+})
+
+/** Build a minimal UserMessage carrying a custom source kind for inbox tests. */
+function makeInboxMessage(id: string, kind: string): UserMessage {
+  return {
+    id: MessageId(id),
+    role: 'user',
+    content: [{ type: 'text', text: `msg:${id}` }],
+    source: { kind } as unknown as UserMessage['source'],
+  }
+}
+
+/** Register a faithful stub of `wait_agent` observing only `nextStep` and `exec.signal`. */
+function registerStubWaitAgent(
+  ctx: Context,
+  hooks?: {
+    onStart?: (timeoutMs: number) => void
+  },
+): void {
+  ctx.tools.register(defineTool({
+    name: 'wait_agent',
+    description: 'Stub wait_agent mirroring tool-subagent-control semantics.',
+    parameters: {
+      timeout_ms: {
+        type: 'integer',
+        description: 'Wait duration in milliseconds, from 10000 through 3600000.',
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { timedOut: { type: 'boolean', required: true } },
+      },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+    },
+    execute(args, exec) {
+      const timeoutMs = args.timeout_ms ?? 30_000
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 10_000 || timeoutMs > 3_600_000) {
+        return Promise.reject(
+          new HarnessError('timeout_ms must be an integer from 10000 through 3600000', 'WAIT_INVALID_TIMEOUT'),
+        )
+      }
+      const agent = exec.agent
+      if (agent === undefined) {
+        return Promise.reject(new HarnessError('wait_agent requires a calling agent', 'WAIT_UNAVAILABLE'))
+      }
+      hooks?.onStart?.(timeoutMs)
+      return new Promise((resolve, reject) => {
+        const finish = (settle: () => void): void => {
+          clearTimeout(timer)
+          offInbox()
+          exec.signal.removeEventListener('abort', onAbort)
+          settle()
+        }
+        const checkNextStep = (): void => {
+          if (agent.inbox.nextStep.length > 0) {
+            finish(() => { resolve({ timedOut: false }) })
+          }
+        }
+        const onAbort = (): void => {
+          const reason: unknown = exec.signal.reason
+          finish(() => { reject(reason instanceof Error ? reason : new Error('aborted')) })
+        }
+        const offInbox = ctx.on('agent/inbox/inserted', ({ agent: recipient }) => {
+          if (recipient === agent) checkNextStep()
+        })
+        exec.signal.addEventListener('abort', onAbort, { once: true })
+        const timer = setTimeout(() => { finish(() => { resolve({ timedOut: true }) }) }, timeoutMs)
+        if (exec.signal.aborted) onAbort()
+        else checkNextStep()
+      })
+    },
+  }))
+}
+
+describe('wait_agent bridged nextTurn settlement wake', () => {
+  it('BUG_REPRO: short-circuits on pre-existing nextTurn subagent-settled and deduplicates to prevent spinning', async () => {
+    const ctx = await boot()
+    const observedTimeouts: number[] = []
+    let secondWaitStarted!: () => void
+    const secondWaitReady = new Promise<void>((resolve) => { secondWaitStarted = resolve })
+    registerStubWaitAgent(ctx, {
+      onStart: (timeoutMs) => {
+        observedTimeouts.push(timeoutMs)
+        secondWaitStarted()
+      },
+    })
+
+    const key = 'conv-wait-sync-dedup'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    const firstMsg = makeInboxMessage('settle-1', 'subagent-settled')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(firstMsg)
+
+    // First wait_agent short-circuits synchronously without invoking ctx.tools.execute.
+    const t0 = Date.now()
+    const first = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-1',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(first.status).toBe(200)
+    expect(first.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+    expect(observedTimeouts).toEqual([])
+    // Inbox is never consumed by the bridge.
+    expect(agent.inbox.nextTurn).toHaveLength(1)
+
+    // Session log records a strict tool-call / tool-result pair.
+    const events = sessionOf(ctx, key).snapshotEvents()
+    const toolCalls = events.filter(event => event.type === 'voice-edge/tool-call')
+    const toolResults = events.filter(event => event.type === 'voice-edge/tool-result')
+    expect(toolCalls).toHaveLength(1)
+    expect(toolResults).toHaveLength(1)
+    expect(toolResults[0]?.data).toMatchObject({
+      callId: 'call-wait-1',
+      name: 'wait_agent',
+      isError: false,
+      text: '{"timedOut":false}',
+    })
+
+    // Second wait_agent does NOT spin on the already-reported settle-1; it enters
+    // the real wait with native 120_000 ms timeout and wakes when settle-2 arrives.
+    const secondPromise = post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-2',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+    await secondWaitReady
+    expect(observedTimeouts).toEqual([120_000])
+
+    const secondMsg = makeInboxMessage('settle-2', 'subagent-settled')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(secondMsg)
+    ctx.emit('agent/inbox/inserted', { agent, message: secondMsg })
+
+    const second = await secondPromise
+    expect(second.status).toBe(200)
+    expect(second.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+  }, 30_000)
+
+  it('BUG_REPRO: wakes in-flight wait_agent within milliseconds on nextTurn subagent-settled and overrides TOOL_ABORTED', async () => {
+    const ctx = await boot()
+    let waitStarted!: () => void
+    const waitReady = new Promise<void>((resolve) => { waitStarted = resolve })
+    registerStubWaitAgent(ctx, { onStart: () => { waitStarted() } })
+
+    const key = 'conv-wait-inflight'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    const startedAt = Date.now()
+    const pending = post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-inflight',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+    await waitReady
+
+    await new Promise(resolve => setTimeout(resolve, 25))
+    const msg = makeInboxMessage('settle-live-1', 'subagent-settled')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(msg)
+    ctx.emit('agent/inbox/inserted', { agent, message: msg })
+
+    const result = await pending
+    expect(Date.now() - startedAt).toBeLessThan(2000)
+    expect(result.status).toBe(200)
+    expect(result.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+
+    const toolResults = sessionOf(ctx, key).snapshotEvents().filter(event => event.type === 'voice-edge/tool-result')
+    expect(toolResults).toHaveLength(1)
+    expect(toolResults[0]?.data).toMatchObject({
+      callId: 'call-wait-inflight',
+      name: 'wait_agent',
+      isError: false,
+      text: '{"timedOut":false}',
+    })
+  }, 30_000)
+
+  it('PRESERVATION: preserves ToolNotFoundError when wait_agent is not registered', async () => {
+    const ctx = await boot()
+    const key = 'conv-wait-unregistered'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    ;(agent.inbox.nextTurn as UserMessage[]).push(makeInboxMessage('settle-unreg', 'subagent-settled'))
+
+    const response = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-unreg',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 30_000 },
+    })
+    expect(response.status).toBe(200)
+    const toolResult = response.payload['tool_result'] as { isError: boolean; text: string }
+    expect(toolResult.isError).toBe(true)
+    expect(toolResult.text).toMatch(/wait_agent|not found|unknown/i)
+  }, 30_000)
+
+  it('PRESERVATION: preserves WAIT_INVALID_TIMEOUT for invalid timeout_ms without consuming settlement cursor', async () => {
+    const ctx = await boot()
+    registerStubWaitAgent(ctx)
+    const key = 'conv-wait-invalid-timeout'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    ;(agent.inbox.nextTurn as UserMessage[]).push(makeInboxMessage('settle-invalid-guard', 'subagent-settled'))
+
+    for (const [idx, badArgs] of [
+      { timeout_ms: 9_999 },
+      { timeout_ms: 3_600_001 },
+      { timeout_ms: 10_000.5 },
+      '{"timeout_ms":"bad"}',
+      'not-json',
+    ].entries()) {
+      const response = await post(ctx, '/tool/execute', {
+        conversation_key: key,
+        call_id: `call-bad-${String(idx)}`,
+        name: 'wait_agent',
+        arguments: badArgs,
+      })
+      expect(response.status).toBe(200)
+      const toolResult = response.payload['tool_result'] as { isError: boolean; text: string }
+      expect(toolResult.isError).toBe(true)
+      if (typeof badArgs === 'object' && typeof badArgs.timeout_ms === 'number' && Number.isInteger(badArgs.timeout_ms)) {
+        expect(toolResult.text).toContain('10000')
+      }
+    }
+
+    // Settlement message was not consumed by invalid calls; a valid call wakes immediately.
+    const valid = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-valid-after-bad',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 30_000 },
+    })
+    expect(valid.status).toBe(200)
+    expect(valid.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+  }, 30_000)
+
+  it('BUG_REPRO: does not short-circuit or consume settlement cursor for whitespace-only string arguments', async () => {
+    const ctx = await boot()
+    registerStubWaitAgent(ctx)
+    const key = 'conv-wait-whitespace-args'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    ;(agent.inbox.nextTurn as UserMessage[]).push(makeInboxMessage('settle-whitespace-guard', 'subagent-settled'))
+
+    const bad = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-whitespace',
+      name: 'wait_agent',
+      arguments: '   ',
+    })
+    expect(bad.status).toBe(200)
+    const badResult = bad.payload['tool_result'] as { isError: boolean; text: string }
+    expect(badResult.isError).toBe(true)
+    expect(badResult.text).not.toBe('{"timedOut":false}')
+
+    // Whitespace-only invalid arguments must not consume reportedNextTurnIds;
+    // a subsequent valid wait_agent still short-circuits immediately.
+    const valid = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-valid-after-whitespace',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 30_000 },
+    })
+    expect(valid.status).toBe(200)
+    expect(valid.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+  }, 30_000)
+
+  it('PRESERVATION: supports both string and object rawArgs forms for wait_agent', async () => {
+    const ctx = await boot()
+    registerStubWaitAgent(ctx)
+    const key = 'conv-wait-rawargs-forms'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    const cases: readonly { id: string; args: unknown }[] = [
+      { id: 'form-1', args: '' },
+      { id: 'form-2', args: '{"timeout_ms":60000}' },
+      { id: 'form-3', args: {} },
+      { id: 'form-4', args: { timeout_ms: 3_600_000 } },
+    ]
+    for (const item of cases) {
+      ;(agent.inbox.nextTurn as UserMessage[]).push(makeInboxMessage(item.id, 'subagent-settled'))
+      const response = await post(ctx, '/tool/execute', {
+        conversation_key: key,
+        call_id: `call-${item.id}`,
+        name: 'wait_agent',
+        arguments: item.args,
+      })
+      expect(response.status).toBe(200)
+      expect(response.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+    }
+  }, 30_000)
+
+  it('PRESERVATION: ignores non-subagent-settled nextTurn messages and preserves native nextStep wake', async () => {
+    const ctx = await boot()
+    let waitStarted!: () => void
+    const waitReady = new Promise<void>((resolve) => { waitStarted = resolve })
+    registerStubWaitAgent(ctx, { onStart: () => { waitStarted() } })
+
+    const key = 'conv-wait-non-settlement'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    // Pre-existing non-settlement message in nextTurn must NOT short-circuit.
+    ;(agent.inbox.nextTurn as UserMessage[]).push(makeInboxMessage('user-nextturn-1', 'user'))
+
+    let resolved = false
+    const pending = post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-non-settle',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 60_000 },
+    }).then((result) => {
+      resolved = true
+      return result
+    })
+    await waitReady
+
+    // Live non-settlement message in nextTurn must NOT wake the bridge.
+    const liveUserMsg = makeInboxMessage('user-nextturn-2', 'user')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(liveUserMsg)
+    ctx.emit('agent/inbox/inserted', { agent, message: liveUserMsg })
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(resolved).toBe(false)
+
+    // Native nextStep arrival wakes wait_agent normally.
+    const stepMsg = makeInboxMessage('steer-step-1', 'user')
+    ;(agent.inbox.nextStep as UserMessage[]).push(stepMsg)
+    ctx.emit('agent/inbox/inserted', { agent, message: stepMsg })
+
+    const response = await pending
+    expect(response.status).toBe(200)
+    expect(response.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+  }, 30_000)
+
+  it('PRESERVATION: client disconnect before wait_agent starts does not consume reportedNextTurnIds', async () => {
+    const ctx = await boot()
+    let blockerStarted!: () => void
+    const blockerReady = new Promise<void>((resolve) => { blockerStarted = resolve })
+    let releaseBlocker!: () => void
+    const blockerGate = new Promise<void>((resolve) => { releaseBlocker = resolve })
+
+    ctx.tools.register(defineTool({
+      name: 've_blocker',
+      description: 'Blocks convo.chain until released.',
+      parameters: {},
+      output: {
+        schema: { type: 'object', additionalProperties: false, properties: {} },
+        render: () => [{ type: 'text', text: 'unblocked' }],
+      },
+      async execute() {
+        blockerStarted()
+        await blockerGate
+        return {}
+      },
+    }))
+
+    let waitExecuteCount = 0
+    registerStubWaitAgent(ctx, {
+      onStart: () => { waitExecuteCount += 1 },
+    })
+
+    const key = 'conv-wait-disconnect-race'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    // 1. Hold convo.chain with ve_blocker.
+    const blockerReq = post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-blocker',
+      name: 've_blocker',
+      arguments: {},
+    })
+    await blockerReady
+
+    // 2. Queue a wait_agent request behind ve_blocker, then disconnect its HTTP client.
+    const disconnectController = new AbortController()
+    const disconnectedReq = fetch(`http://127.0.0.1:${String(ctx.webServer.port)}/api/voice-edge/tool/execute`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify({
+        conversation_key: key,
+        call_id: 'call-wait-disconnected',
+        name: 'wait_agent',
+        arguments: { timeout_ms: 60_000 },
+      }),
+      signal: disconnectController.signal,
+    }).catch(() => undefined)
+
+    // Give the server time to parse the request and enqueue it on convo.chain.
+    await new Promise(resolve => setTimeout(resolve, 40))
+    disconnectController.abort()
+    await disconnectedReq
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // 3. Deliver a subagent-settled message BEFORE releasing ve_blocker.
+    ;(agent.inbox.nextTurn as UserMessage[]).push(makeInboxMessage('settle-after-disconnect', 'subagent-settled'))
+
+    // 4. Release ve_blocker so the disconnected wait_agent runs its aborted entry path.
+    releaseBlocker()
+    expect((await blockerReq).status).toBe(200)
+
+    // 5. A subsequent live wait_agent must still observe settle-after-disconnect immediately.
+    const beforeFollowupCount = waitExecuteCount
+    const followup = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-followup',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 60_000 },
+    })
+    expect(followup.status).toBe(200)
+    expect(followup.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+    expect(waitExecuteCount).toBe(beforeFollowupCount)
+  }, 30_000)
 })

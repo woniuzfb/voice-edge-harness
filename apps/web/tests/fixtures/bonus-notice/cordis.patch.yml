@@ -13,5 +13,6 @@
     step: done
     completion: completed
 - id: ui-account-notifications
+  disabled: false
   config:
     notificationPollIntervalMs: 7200000

@@ -16,7 +16,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function fixture(jitter = 0, random = () => 0.5) {
+function fixture(jitter = 0, random = () => 0.5, autoSchedule = true) {
   const checkForUpdates = vi.fn(async () => ({ isUpdateAvailable: false, updateInfo: { version: '1.0.0' } }))
   const events = new EventEmitter()
   const downloadUpdate = vi.fn(async () => {
@@ -27,7 +27,7 @@ function fixture(jitter = 0, random = () => 0.5) {
   const states: DesktopUpdateState[] = []
   const coordinator = new DesktopUpdateCoordinator((state) => { states.push(state); return state }, async () => true,
     updater, () => true, () => '1.0.0')
-  const schedule = new DesktopUpdateSchedule(coordinator, { intervalMs: 10_000, maxBackoffMs: 40_000, jitter }, random)
+  const schedule = new DesktopUpdateSchedule(coordinator, { intervalMs: 10_000, maxBackoffMs: 40_000, jitter, autoSchedule }, random)
   cleanup.push(() => { schedule.dispose(); coordinator.dispose() })
   return { schedule, coordinator, states, checkForUpdates, downloadUpdate }
 }
@@ -171,9 +171,24 @@ describe('ordinary update polling disposal', () => {
 
 describe('ordinary update polling configuration', () => {
   it('resolves defaults and supports an explicit interval longer than the default backoff cap', () => {
-    expect(resolveDesktopUpdateScheduleConfig({})).toEqual({ intervalMs: 600_000, maxBackoffMs: 3_600_000, jitter: 0.2 })
+    expect(resolveDesktopUpdateScheduleConfig({})).toEqual({
+      intervalMs: 600_000, maxBackoffMs: 3_600_000, jitter: 0.2, autoSchedule: false,
+    })
     expect(resolveDesktopUpdateScheduleConfig({ DSH_DESKTOP_UPDATE_CHECK_INTERVAL_MS: '7200000' }))
-      .toEqual({ intervalMs: 7_200_000, maxBackoffMs: 7_200_000, jitter: 0.2 })
+      .toEqual({ intervalMs: 7_200_000, maxBackoffMs: 7_200_000, jitter: 0.2, autoSchedule: false })
+    expect(resolveDesktopUpdateScheduleConfig({ DSH_DESKTOP_AUTO_UPDATE_ENABLED: '1' }).autoSchedule).toBe(true)
+    expect(resolveDesktopUpdateScheduleConfig({ DSH_DESKTOP_AUTO_UPDATE_ENABLED: 'true' }).autoSchedule).toBe(true)
+    expect(resolveDesktopUpdateScheduleConfig({ DSH_DESKTOP_AUTO_UPDATE_ENABLED: 'false' }).autoSchedule).toBe(false)
+    expect(resolveDesktopUpdateScheduleConfig({ DSH_DESKTOP_AUTO_UPDATE_ENABLED: '0' }).autoSchedule).toBe(false)
+  })
+
+  it('does not rearm periodic polling after a manual check when autoSchedule is false', async () => {
+    const f = fixture(0, () => 0.5, false)
+    await f.schedule.check(true)
+    expect(f.checkForUpdates).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(f.checkForUpdates).toHaveBeenCalledOnce()
   })
 
   it.each([

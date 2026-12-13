@@ -87,6 +87,9 @@
   - `comparison_status`：`NOT_RUN` | `VALID` | `BASE_MISMATCH` | `EVIDENCE_UNAVAILABLE` | `DEGRADED_FAILED` | `DEGRADED_PROTOCOL_VIOLATION`
   - 另在 `comparisons[]` 设独立字段 `root_cause_verifiability: "VERIFIED" | "ROOT_CAUSE_UNVERIFIABLE"` 与 `evidence_gap: boolean`。
 - **双审轮次上限与熔断边界**：**里程碑 A**（对齐 `audit --max-rounds 3`）明确定义「每调用一次双审并完成对应问题修正（含原 2 位审员复审闭环）」为 1 轮，总上限固定 **≤ 3 轮**（R1 初始双盲审 → R2 Fresh-Pair → R3 Fresh-Pair，严禁执行第 4 轮；任一轮 0 P0/P1/P2 提前收敛；第 3 轮若仍检出问题则完成交叉盘问、修正与原 2 位审员复审闭环即结束里程碑 A，**不触发**超限停机标 `HUMAN_DECISION_REQUIRED`）；**里程碑 B**（含阶段 3 回流）≤ **3 轮**；**阶段 5 返工**独立 ≤ **2 轮**；**结项后返工**独立 ≤ **2 轮**；后三者任一超限即标 `HUMAN_DECISION_REQUIRED` 进入阶段 6。
+- **白名单与门禁冲突禁反问 + 子代理连续报错原地熔断停机（强制红线）**：
+  - **白名单与门禁冲突禁反问**：严禁因写入白名单与测试/lint/typecheck/门禁范围冲突停机询问用户、写 `HUMAN_DECISION_REQUIRED` 或向用户发选择题，须当场以定向门禁 + 基线差量核验 + 白名单内清零 + 双审与终验报告留痕白名单外既有基线状态闭环；
+  - **子代理连续调用报错熔断原地停机**：当调用 `subagent` / `subagent_fork` / `send_message` / `wait_agent` 连续报错达阈值（默认 `>= 2` 次）时，**必须立即原地停机**并向用户汇报当前进度、已完成阶段与连续报错详情，在 `manifest.json` 落盘 `subagent_failure_guard`（`tripped: true`、`consecutive_failures >= threshold`、`halted_at_stage === events.at(-1).stage`、`progress_reported_to_user: true`、`last_error`、`events`），保持 `lifecycle_state: "active"` 与 `final_outcome: "BLOCKED"`（`status.implementation_status` 保持 `"IN_PROGRESS"` 或 `"BLOCKED"`，严禁 `"LOCAL_PASS"`），严禁推进阶段、伪造下游报告或 `finalized`。
 
 ---
 

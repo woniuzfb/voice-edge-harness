@@ -29,6 +29,7 @@ import type {
   ArtifactIssuesPartition,
   ArtifactOwnerRole,
   ArtifactValidationIssue,
+  CandidateKind,
   CheckRepoArtifactsOptions,
   ComparisonVerdict,
   DualReviewPhase,
@@ -44,6 +45,7 @@ import type {
 import { formatRepoArtifactsReport } from './validation-format.ts'
 import {
   ARTIFACT_SHARED_HINTS,
+  CANDIDATE_KINDS,
   COMPARISON_VERDICTS,
   formatAllowedValues,
   ROLE_LESSON_ALLOWED_FILE_LIST,
@@ -53,11 +55,12 @@ import {
 export { formatRepoArtifactsReport }
 
 const VALID_COMPARISON_VERDICTS: ReadonlySet<unknown> = new Set(COMPARISON_VERDICTS)
+const VALID_CANDIDATE_KINDS: ReadonlySet<unknown> = new Set(CANDIDATE_KINDS)
 
 const ROLE_LESSON_OWNER_MAP: ReadonlyMap<string, ArtifactOwnerRole> = new Map<string, ArtifactOwnerRole>([
   ['foreman', 'foreman'],
-  ['impl-lead', 'team_lead'],
-  ['audit-lead', 'audit_team_lead'],
+  ['impl-lead', 'impl-lead'],
+  ['audit-lead', 'audit-lead'],
 ])
 
 const ROLE_LESSON_ALLOWED_FILES: ReadonlySet<string> = new Set(ROLE_LESSON_ALLOWED_FILE_LIST)
@@ -66,7 +69,13 @@ type MemoryPathInspection =
   | { readonly kind: 'missing' }
   | { readonly kind: 'symlink'; readonly relPath: string }
   | { readonly kind: 'not_dir'; readonly relPath: string }
+  | { readonly kind: 'unreadable'; readonly relPath: string; readonly detail: string }
   | { readonly kind: 'ok'; readonly absPath: string; readonly relPath: string; readonly stats: Stats }
+
+type SafeLstatResult =
+  | { readonly kind: 'ok'; readonly stats: Stats }
+  | { readonly kind: 'missing' }
+  | { readonly kind: 'error'; readonly code: string | undefined; readonly detail: string }
 
 function isValidSingleSegment(value: string): boolean {
   return value.length > 0
@@ -78,14 +87,19 @@ function isValidSingleSegment(value: string): boolean {
     && !value.includes('\0')
 }
 
-async function safeLstat(targetPath: string): Promise<Stats | null> {
+async function safeLstat(targetPath: string): Promise<SafeLstatResult> {
   try {
-    return await lstat(targetPath)
+    return { kind: 'ok', stats: await lstat(targetPath) }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      return null
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT') {
+      return { kind: 'missing' }
     }
-    throw error
+    return {
+      kind: 'error',
+      code,
+      detail: code !== undefined ? `unable to inspect path (${code})` : 'unable to inspect path',
+    }
   }
 }
 
@@ -98,18 +112,30 @@ async function inspectMemoryPath(
   for (const [i, segment] of parentSegments.entries()) {
     current = join(current, segment)
     const relPath = parentSegments.slice(0, i + 1).join('/')
-    const stats = await safeLstat(current)
-    if (stats === null) return { kind: 'missing' }
-    if (stats.isSymbolicLink()) return { kind: 'symlink', relPath }
-    if (!stats.isDirectory()) return { kind: 'not_dir', relPath }
+    const res = await safeLstat(current)
+    if (res.kind === 'missing') return { kind: 'missing' }
+    if (res.kind === 'error') {
+      const errorRelPath = (res.code === 'EACCES' || res.code === 'EPERM') && i > 0
+        ? parentSegments.slice(0, i).join('/')
+        : relPath
+      return { kind: 'unreadable', relPath: errorRelPath, detail: res.detail }
+    }
+    if (res.stats.isSymbolicLink()) return { kind: 'symlink', relPath }
+    if (!res.stats.isDirectory()) return { kind: 'not_dir', relPath }
   }
 
   const leafPath = join(current, leafSegment)
   const leafRelPath = [...parentSegments, leafSegment].join('/')
-  const leafStats = await safeLstat(leafPath)
-  if (leafStats === null) return { kind: 'missing' }
-  if (leafStats.isSymbolicLink()) return { kind: 'symlink', relPath: leafRelPath }
-  return { kind: 'ok', absPath: leafPath, relPath: leafRelPath, stats: leafStats }
+  const leafRes = await safeLstat(leafPath)
+  if (leafRes.kind === 'missing') return { kind: 'missing' }
+  if (leafRes.kind === 'error') {
+    const errorRelPath = (leafRes.code === 'EACCES' || leafRes.code === 'EPERM') && parentSegments.length > 0
+      ? parentSegments.join('/')
+      : leafRelPath
+    return { kind: 'unreadable', relPath: errorRelPath, detail: leafRes.detail }
+  }
+  if (leafRes.stats.isSymbolicLink()) return { kind: 'symlink', relPath: leafRelPath }
+  return { kind: 'ok', absPath: leafPath, relPath: leafRelPath, stats: leafRes.stats }
 }
 
 function extractComparisonInputs(
@@ -124,6 +150,24 @@ function extractComparisonInputs(
     }
     if (VALID_COMPARISON_VERDICTS.has(entry.verdict)) {
       item.verdict = entry.verdict as ComparisonVerdict
+    }
+    result.push(item)
+  }
+  return result
+}
+
+function extractAttemptInputs(
+  attempts: readonly unknown[],
+): NonNullable<ManifestTransitionInput['attempts']> {
+  const result: { readonly attempt_id?: string; readonly candidate?: CandidateKind }[] = []
+  for (const entry of attempts) {
+    if (!isPlainRecord(entry)) continue
+    const item: { attempt_id?: string; candidate?: CandidateKind } = {}
+    if (typeof entry.attempt_id === 'string') {
+      item.attempt_id = entry.attempt_id
+    }
+    if (VALID_CANDIDATE_KINDS.has(entry.candidate)) {
+      item.candidate = entry.candidate as CandidateKind
     }
     result.push(item)
   }
@@ -162,6 +206,13 @@ const PASS_FAMILY_OUTCOMES: ReadonlySet<FinalOutcome> = new Set([
   'PASS_WITH_EVIDENCE_WAIVER',
   'FUSION_C_PASS_WITH_EVIDENCE_WAIVER',
 ])
+const FUSION_C_OUTCOMES: ReadonlySet<FinalOutcome> = new Set([
+  'FUSION_C_PASS',
+  'FUSION_C_PASS_WITH_EVIDENCE_WAIVER',
+])
+const STAGE_INDEX_MAP: ReadonlyMap<WorkflowStageId, number> = new Map(
+  WORKFLOW_STAGE_IDS.map((stage, idx) => [stage, idx]),
+)
 const PRE_FINALIZE_STAGES: readonly WorkflowStageId[] = [
   'stage_0',
   'stage_1_milestone_a',
@@ -170,9 +221,533 @@ const PRE_FINALIZE_STAGES: readonly WorkflowStageId[] = [
   'stage_4_compare',
   'stage_5_rework',
 ] as const
+const CANONICAL_REPORT_SPECS: readonly {
+  readonly fileName: string
+  readonly stage: WorkflowStageId
+  readonly minBytes: number
+  readonly downstreamForActiveInference: boolean
+}[] = [
+  { fileName: '00_workflow_patch.md', stage: 'stage_0', minBytes: 0, downstreamForActiveInference: false },
+  { fileName: '01_milestone_a_design.md', stage: 'stage_1_milestone_a', minBytes: 400, downstreamForActiveInference: false },
+  { fileName: '02_team_pre_pass.md', stage: 'stage_3_pre_pass', minBytes: 300, downstreamForActiveInference: true },
+  { fileName: '04_compare_team_vs_degraded.md', stage: 'stage_4_compare', minBytes: 200, downstreamForActiveInference: true },
+  { fileName: '03_team_final_pass.md', stage: 'stage_6_finalize', minBytes: 200, downstreamForActiveInference: true },
+  { fileName: '05_fusion_c_pass.md', stage: 'stage_6_finalize', minBytes: 200, downstreamForActiveInference: true },
+  { fileName: '06_finalize.md', stage: 'stage_6_finalize', minBytes: 200, downstreamForActiveInference: true },
+] as const
+const SUBAGENT_HALT_PROGRESS_FILE = '00_subagent_halt_progress.md'
+const STANDALONE_SUBAGENT_HALT_MARKER_RE = /^<!--\s*VE_SUBAGENT_HALT:TRIPPED\s*-->$/u
+const ATX_HEADING_RE = /^#{1,3}[ \t]+\S/mu
+const PLACEHOLDER_WORD_RE = /\b(?:TBD|TODO|placeholder)\b|N\/A|待定|待补充|待填写|占位符/giu
+const MARKDOWN_PUNCT_SPACE_RE = /[#>*`_\-|~[\]()!:=.,;'"\\/\s]/gu
+const CM_OPEN_BACKTICK_FENCE_RE = /^ {0,3}(`{3,})[^`]*$/u
+const CM_OPEN_TILDE_FENCE_RE = /^ {0,3}(~{3,}).*$/u
+const CM_CLOSE_BACKTICK_FENCE_RE = /^ {0,3}(`{3,})[ \t]*$/u
+const CM_CLOSE_TILDE_FENCE_RE = /^ {0,3}(~{3,})[ \t]*$/u
+const MIN_SUBSTANTIVE_NON_EMPTY_LINES = 3
+const MIN_SUBSTANTIVE_CHARS = 80
+const MAX_REPORT_READ_BYTES = 1_048_576
 const MAX_EXEMPTION_DOC_BYTES = 1_048_576
 const MAX_EXEMPTION_DOC_LINES = 120
 const MAX_MILESTONE_A_ROUNDS = 3
+
+/**
+ * Two-phase Fail-Closed closed-fence line index collector (CommonMark §4.5):
+ * - Opening backtick fences disallow backticks in the info string so lines like
+ *   ```` ```inline``` ```` never open a fence.
+ * - Unclosed fences reaching EOF do NOT exempt any lines (Fail-Closed).
+ */
+function collectClosedFenceLineIndices(lines: readonly string[]): ReadonlySet<number> {
+  const closedLines = new Set<number>()
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (line === undefined) break
+    const openBacktick = CM_OPEN_BACKTICK_FENCE_RE.exec(line)?.[1]
+    const openTilde = openBacktick === undefined ? CM_OPEN_TILDE_FENCE_RE.exec(line)?.[1] : undefined
+    const fenceChar: '`' | '~' | null = openBacktick !== undefined ? '`' : openTilde !== undefined ? '~' : null
+    const fenceLen = openBacktick?.length ?? openTilde?.length ?? 0
+
+    if (fenceChar === null) {
+      i += 1
+      continue
+    }
+
+    const closeRe = fenceChar === '`' ? CM_CLOSE_BACKTICK_FENCE_RE : CM_CLOSE_TILDE_FENCE_RE
+    let closeIdx = -1
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const candidate = lines[j]
+      if (candidate === undefined) break
+      const closeRun = closeRe.exec(candidate)?.[1]
+      if (closeRun !== undefined && closeRun.length >= fenceLen) {
+        closeIdx = j
+        break
+      }
+    }
+
+    if (closeIdx === -1) {
+      // Unclosed fence: Fail-Closed — do not exempt this line or any following lines.
+      break
+    }
+
+    for (let k = i; k <= closeIdx; k += 1) {
+      closedLines.add(k)
+    }
+    i = closeIdx + 1
+  }
+  return closedLines
+}
+
+function hasStandaloneSubagentHaltMarker(content: string): boolean {
+  const lines = content.replaceAll('\r\n', '\n').split('\n')
+  const closedFenceLines = collectClosedFenceLineIndices(lines)
+  for (let i = 0; i < lines.length; i += 1) {
+    if (closedFenceLines.has(i)) continue
+    const line = lines[i]
+    if (line !== undefined && STANDALONE_SUBAGENT_HALT_MARKER_RE.test(line.trim())) {
+      return true
+    }
+  }
+  return false
+}
+
+type BoundedFileReadResult =
+  | { readonly ok: true; readonly content: string }
+  | { readonly ok: false; readonly reason: 'exceeds_limit' | 'unreadable'; readonly detail: string }
+
+async function readBoundedMemoryFileUtf8(
+  absPath: string,
+  maxBytes: number,
+): Promise<BoundedFileReadResult> {
+  const openFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
+  let handle
+  try {
+    handle = await open(absPath, openFlags)
+    const fstats = await handle.stat()
+    if (!fstats.isFile()) {
+      return { ok: false, reason: 'unreadable', detail: 'target is not a regular file' }
+    }
+    if (fstats.size > maxBytes) {
+      return {
+        ok: false,
+        reason: 'exceeds_limit',
+        detail: `file size ${fstats.size} B exceeds maximum allowed ${maxBytes} B`,
+      }
+    }
+    if (fstats.size <= 0) return { ok: true, content: '' }
+    const buf = Buffer.alloc(fstats.size)
+    let totalRead = 0
+    while (totalRead < fstats.size) {
+      const { bytesRead } = await handle.read(buf, totalRead, fstats.size - totalRead, totalRead)
+      if (bytesRead <= 0) break
+      totalRead += bytesRead
+    }
+    return { ok: true, content: buf.subarray(0, totalRead).toString('utf8') }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    return {
+      ok: false,
+      reason: 'unreadable',
+      detail: code !== undefined ? `unable to safely read file (${code})` : 'unable to safely read file',
+    }
+  } finally {
+    if (handle !== undefined) {
+      await handle.close()
+    }
+  }
+}
+
+type SubstantiveReportCheckResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly kind: 'missing_or_invalid' | 'substantive_invalid'; readonly reason: string }
+
+async function verifySubstantiveReportFile(
+  resolvedRepoRoot: string,
+  runId: string,
+  relPath: string,
+  minBytes: number,
+): Promise<SubstantiveReportCheckResult> {
+  const lexical = normalizeStrictRepoRelPath(relPath)
+  if (!lexical.ok) return { ok: false, kind: 'missing_or_invalid', reason: lexical.reason }
+
+  const reportPrefix = `.memory/report/${runId}/`
+  const degradedPrefix = `.memory/DEGRADED_REVIEW/${runId}/`
+  if (!lexical.normalized.startsWith(reportPrefix) && !lexical.normalized.startsWith(degradedPrefix)) {
+    return {
+      ok: false,
+      kind: 'missing_or_invalid',
+      reason: `Path "${relPath}" must stay strictly inside ${reportPrefix} or ${degradedPrefix}.`,
+    }
+  }
+
+  const parentSegments = lexical.segments.slice(0, -1)
+  const leafSegment = lexical.segments.at(-1)
+  if (leafSegment === undefined) {
+    return { ok: false, kind: 'missing_or_invalid', reason: `Missing leaf segment in path: ${relPath}` }
+  }
+  const inspected = await inspectMemoryPath(resolvedRepoRoot, parentSegments, leafSegment)
+  if (inspected.kind === 'missing') {
+    return { ok: false, kind: 'missing_or_invalid', reason: `Required file does not exist: ${lexical.normalized}` }
+  }
+  if (inspected.kind === 'unreadable') {
+    return {
+      ok: false,
+      kind: 'missing_or_invalid',
+      reason: `Unable to inspect report path "${inspected.relPath}": ${inspected.detail}`,
+    }
+  }
+  if (inspected.kind !== 'ok' || !inspected.stats.isFile()) {
+    return {
+      ok: false,
+      kind: 'missing_or_invalid',
+      reason: `Unsafe or non-regular file (symlinks and directories are forbidden): ${lexical.normalized}`,
+    }
+  }
+  if (inspected.stats.size <= 0) {
+    return { ok: false, kind: 'missing_or_invalid', reason: `Required file must be non-empty (size > 0): ${lexical.normalized}` }
+  }
+  if (inspected.stats.size < minBytes) {
+    return {
+      ok: false,
+      kind: 'substantive_invalid',
+      reason: `Report "${lexical.normalized}" is too small (${inspected.stats.size} B < minimum ${minBytes} B).`,
+    }
+  }
+
+  const readResult = await readBoundedMemoryFileUtf8(inspected.absPath, MAX_REPORT_READ_BYTES)
+  if (!readResult.ok) {
+    return {
+      ok: false,
+      kind: 'missing_or_invalid',
+      reason: `Unable to safely read report file "${lexical.normalized}": ${readResult.detail}`,
+    }
+  }
+  const content = readResult.content
+
+  if (!ATX_HEADING_RE.test(content)) {
+    return {
+      ok: false,
+      kind: 'substantive_invalid',
+      reason: `Report "${lexical.normalized}" must contain at least one Markdown ATX heading (# / ## / ###).`,
+    }
+  }
+
+  const nonEmptyLines = content
+    .replaceAll('\r\n', '\n')
+    .split('\n')
+    .filter(line => line.trim().length > 0)
+  if (nonEmptyLines.length < MIN_SUBSTANTIVE_NON_EMPTY_LINES) {
+    return {
+      ok: false,
+      kind: 'substantive_invalid',
+      reason: `Report "${lexical.normalized}" must contain at least ${MIN_SUBSTANTIVE_NON_EMPTY_LINES} non-empty lines (got ${nonEmptyLines.length}).`,
+    }
+  }
+
+  const strippedSubstantive = content
+    .replace(PLACEHOLDER_WORD_RE, '')
+    .replace(MARKDOWN_PUNCT_SPACE_RE, '')
+  if (strippedSubstantive.length < MIN_SUBSTANTIVE_CHARS) {
+    return {
+      ok: false,
+      kind: 'substantive_invalid',
+      reason: `Report "${lexical.normalized}" lacks substantive content (${strippedSubstantive.length} chars < minimum ${MIN_SUBSTANTIVE_CHARS} chars after stripping placeholders and Markdown syntax).`,
+    }
+  }
+
+  return { ok: true }
+}
+
+function reportUnsafeMemoryPath(
+  inspected: MemoryPathInspection,
+  label: string,
+  reportedUnsafePaths: Set<string>,
+  issues: ArtifactValidationIssue[],
+): boolean {
+  if (inspected.kind === 'missing') return false
+  if (inspected.kind === 'symlink' || inspected.kind === 'not_dir' || inspected.kind === 'unreadable') {
+    if (!reportedUnsafePaths.has(inspected.relPath)) {
+      reportedUnsafePaths.add(inspected.relPath)
+      const reasonText = inspected.kind === 'symlink'
+        ? 'unsafe symlink detected'
+        : inspected.kind === 'not_dir'
+          ? 'unsafe non-directory parent detected'
+          : `unreadable path (${inspected.detail})`
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'impl-lead',
+        file: inspected.relPath,
+        code: 'path_safety_violation',
+        message: `${inspected.relPath}: ${reasonText} while scanning ${label}.`,
+        hint: ARTIFACT_SHARED_HINTS.reportPathSafety,
+      })
+    }
+    return true
+  }
+  if (!inspected.stats.isFile()) {
+    if (!reportedUnsafePaths.has(inspected.relPath)) {
+      reportedUnsafePaths.add(inspected.relPath)
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'impl-lead',
+        file: inspected.relPath,
+        code: 'path_safety_violation',
+        message: `${inspected.relPath}: expected regular file for ${label}.`,
+        hint: ARTIFACT_SHARED_HINTS.reportPathSafety,
+      })
+    }
+    return true
+  }
+  return false
+}
+
+async function validateSubagentFailureGuardArtifacts(
+  resolvedRepoRoot: string,
+  runId: string,
+  relManifestPath: string,
+  manifest: ValidatedRunManifest,
+  issues: ArtifactValidationIssue[],
+): Promise<void> {
+  const haltSignals: string[] = []
+  const reportedUnsafePaths = new Set<string>()
+  const inspectedCanonicalReports = new Map<string, MemoryPathInspection>()
+
+  const progressFile = await inspectMemoryPath(
+    resolvedRepoRoot,
+    ['.memory', 'report', runId],
+    SUBAGENT_HALT_PROGRESS_FILE,
+  )
+  if (
+    !reportUnsafeMemoryPath(progressFile, 'subagent halt progress artifact', reportedUnsafePaths, issues)
+    && progressFile.kind === 'ok'
+  ) {
+    haltSignals.push(`.memory/report/${runId}/${SUBAGENT_HALT_PROGRESS_FILE}`)
+  }
+
+  for (const spec of CANONICAL_REPORT_SPECS) {
+    const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'report', runId], spec.fileName)
+    inspectedCanonicalReports.set(spec.fileName, inspected)
+    if (reportUnsafeMemoryPath(inspected, `canonical report "${spec.fileName}"`, reportedUnsafePaths, issues)) {
+      continue
+    }
+    if (inspected.kind !== 'ok') continue
+    const readResult = await readBoundedMemoryFileUtf8(inspected.absPath, MAX_REPORT_READ_BYTES)
+    if (!readResult.ok) {
+      const reportRelPath = `.memory/report/${runId}/${spec.fileName}`
+      if (!reportedUnsafePaths.has(reportRelPath)) {
+        reportedUnsafePaths.add(reportRelPath)
+        issues.push({
+          kind: 'run_manifest',
+          owner: 'impl-lead',
+          file: reportRelPath,
+          code: 'path_safety_violation',
+          message: `${reportRelPath}: failed Fail-Closed read while scanning canonical report "${spec.fileName}": ${readResult.detail}.`,
+          hint: ARTIFACT_SHARED_HINTS.reportPathSafety,
+        })
+      }
+      continue
+    }
+    if (hasStandaloneSubagentHaltMarker(readResult.content)) {
+      haltSignals.push(`.memory/report/${runId}/${spec.fileName} (standalone VE_SUBAGENT_HALT:TRIPPED marker)`)
+    }
+  }
+
+  const guard = manifest.subagent_failure_guard
+  const isTripped = guard !== undefined && (guard.tripped || guard.consecutive_failures >= guard.threshold)
+
+  if (haltSignals.length > 0 && (!isTripped || manifest.lifecycle_state === 'finalized')) {
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'subagent_failure_halt_inconsistent',
+      message: `${relManifestPath}: subagent halt artifact signal(s) detected (${haltSignals.join(', ')}), but manifest does not record an active tripped subagent_failure_guard (lifecycle_state="${manifest.lifecycle_state}", tripped=${String(guard?.tripped ?? false)}).`,
+      hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltInconsistent,
+    })
+  }
+
+  if (!isTripped) return
+
+  if (manifest.lifecycle_state === 'finalized') {
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'subagent_failure_halt_finalize_forbidden',
+      message: `${relManifestPath}: cannot set lifecycle_state="finalized" while subagent_failure_guard is tripped.`,
+      hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltFinalizeForbidden,
+    })
+  }
+
+  if (guard.halted_at_stage === null) return
+  const haltedIdx = STAGE_INDEX_MAP.get(guard.halted_at_stage) ?? -1
+
+  for (const sg of manifest.stage_gates ?? []) {
+    const sgIdx = STAGE_INDEX_MAP.get(sg.stage) ?? -1
+    if (sgIdx > haltedIdx) {
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'impl-lead',
+        file: relManifestPath,
+        code: 'subagent_failure_halt_stage_skip',
+        message: `${relManifestPath}: stage_gates contains "${sg.stage}" beyond halted_at_stage "${guard.halted_at_stage}" while subagent_failure_guard is tripped.`,
+        hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltStageSkip,
+      })
+    } else if (sg.stage === guard.halted_at_stage && sg.passed) {
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'impl-lead',
+        file: relManifestPath,
+        code: 'subagent_failure_halt_stage_skip',
+        message: `${relManifestPath}: halted_at_stage "${guard.halted_at_stage}" must not be marked passed=true while subagent_failure_guard is tripped.`,
+        hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltStageSkip,
+      })
+    }
+  }
+
+  for (const spec of CANONICAL_REPORT_SPECS) {
+    const reportStageIdx = STAGE_INDEX_MAP.get(spec.stage) ?? -1
+    if (reportStageIdx <= haltedIdx) continue
+    const inspected = inspectedCanonicalReports.get(spec.fileName)
+    if (inspected?.kind === 'ok' && inspected.stats.isFile()) {
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'impl-lead',
+        file: relManifestPath,
+        code: 'subagent_failure_halt_forged_report',
+        message: `${relManifestPath}: canonical report ".memory/report/${runId}/${spec.fileName}" (stage "${spec.stage}") exists past halted_at_stage "${guard.halted_at_stage}" while subagent_failure_guard is tripped.`,
+        hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltForgedReport,
+      })
+    }
+  }
+}
+
+async function inferActiveTargetStage(
+  resolvedRepoRoot: string,
+  runId: string,
+  stageGates: readonly ManifestStageGateRecord[],
+  subagentFailureGuard?: ValidatedRunManifest['subagent_failure_guard'],
+): Promise<WorkflowStageId | undefined> {
+  let maxStageIdx = -1
+  for (const sg of stageGates) {
+    if (!sg.passed) continue
+    const idx = STAGE_INDEX_MAP.get(sg.stage) ?? -1
+    if (idx > maxStageIdx) maxStageIdx = idx
+  }
+  const isTripped = subagentFailureGuard !== undefined
+    && (subagentFailureGuard.tripped || subagentFailureGuard.consecutive_failures >= subagentFailureGuard.threshold)
+  const haltedIdx = isTripped && subagentFailureGuard.halted_at_stage !== null
+    ? (STAGE_INDEX_MAP.get(subagentFailureGuard.halted_at_stage) ?? -1)
+    : -1
+  for (const spec of CANONICAL_REPORT_SPECS) {
+    if (!spec.downstreamForActiveInference) continue
+    const idx = STAGE_INDEX_MAP.get(spec.stage) ?? -1
+    if (haltedIdx !== -1 && idx >= haltedIdx) continue
+    const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'report', runId], spec.fileName)
+    if (inspected.kind === 'ok' && inspected.stats.isFile()) {
+      if (idx > maxStageIdx) maxStageIdx = idx
+    }
+  }
+  return maxStageIdx >= 0 ? WORKFLOW_STAGE_IDS[maxStageIdx] : undefined
+}
+
+function pushTransitionIssue(
+  relManifestPath: string,
+  reason: string,
+  issues: ArtifactValidationIssue[],
+): void {
+  const hasCodeForFile = (code: string): boolean =>
+    issues.some(issue => issue.file === relManifestPath && issue.code === code)
+
+  if (reason.startsWith('STAGE_GATE_DUPLICATE_STAGE:')) {
+    // Reported by Step B as `stage_gate_invalid` to avoid duplicate issues.
+    return
+  }
+  if (reason.startsWith('SUBAGENT_FAILURE_HALT_FINALIZE_FORBIDDEN:')) {
+    if (hasCodeForFile('subagent_failure_halt_finalize_forbidden')) return
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'subagent_failure_halt_finalize_forbidden',
+      message: `${relManifestPath}: ${reason}`,
+      hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltFinalizeForbidden,
+    })
+    return
+  }
+  if (reason.startsWith('SUBAGENT_FAILURE_HALT_OUTCOME_FORBIDDEN:')) {
+    if (hasCodeForFile('subagent_failure_halt_outcome_forbidden')) return
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'subagent_failure_halt_outcome_forbidden',
+      message: `${relManifestPath}: ${reason}`,
+      hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltOutcomeForbidden,
+    })
+    return
+  }
+  if (reason.startsWith('SUBAGENT_FAILURE_HALT_STAGE_SKIP_FORBIDDEN:')) {
+    if (hasCodeForFile('subagent_failure_halt_stage_skip')) return
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'subagent_failure_halt_stage_skip',
+      message: `${relManifestPath}: ${reason}`,
+      hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltStageSkip,
+    })
+    return
+  }
+  if (reason.startsWith('STAGE_GATE_PROGRESSED_AFTER_FAILURE:')) {
+    if (hasCodeForFile('stage_gate_progressed_after_failure')) return
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'stage_gate_progressed_after_failure',
+      message: `${relManifestPath}: ${reason}`,
+      hint: ARTIFACT_SHARED_HINTS.stageGateProgressedAfterFailure,
+    })
+    return
+  }
+  if (reason.startsWith('MANIFEST_SELECTED_ATTEMPT_MISMATCH:')) {
+    if (hasCodeForFile('manifest_selected_attempt_mismatch')) return
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'manifest_selected_attempt_mismatch',
+      message: `${relManifestPath}: ${reason}`,
+      hint: ARTIFACT_SHARED_HINTS.manifestSelectedAttemptMismatch,
+    })
+    return
+  }
+  if (reason.startsWith('MANIFEST_FUSION_C_ATTEMPT_MISSING:')) {
+    if (hasCodeForFile('manifest_fusion_c_attempt_missing')) return
+    issues.push({
+      kind: 'run_manifest',
+      owner: 'impl-lead',
+      file: relManifestPath,
+      code: 'manifest_fusion_c_attempt_missing',
+      message: `${relManifestPath}: ${reason}`,
+      hint: ARTIFACT_SHARED_HINTS.manifestFusionCAttemptMissing,
+    })
+    return
+  }
+  const message = `${relManifestPath}: ${reason}`
+  if (issues.some(issue => issue.file === relManifestPath && issue.code === 'state_machine_invalid' && issue.message === message)) {
+    return
+  }
+  issues.push({
+    kind: 'run_manifest',
+    owner: 'impl-lead',
+    file: relManifestPath,
+    code: 'state_machine_invalid',
+    message,
+    hint: ARTIFACT_SHARED_HINTS.manifestStateMachineInvalid,
+  })
+}
 
 type StrictRelPathResult =
   | { readonly ok: true; readonly normalized: string; readonly segments: readonly string[] }
@@ -226,6 +801,9 @@ async function verifyScopedMemoryFile(
   if (inspected.kind === 'missing') {
     return { ok: false, reason: `Required file does not exist: ${lexical.normalized}` }
   }
+  if (inspected.kind === 'unreadable') {
+    return { ok: false, reason: `Unable to inspect path "${inspected.relPath}": ${inspected.detail}` }
+  }
   if (inspected.kind !== 'ok' || !inspected.stats.isFile()) {
     return { ok: false, reason: `Unsafe or non-regular file (symlinks and directories are forbidden): ${lexical.normalized}` }
   }
@@ -251,17 +829,19 @@ async function verifyExemptionDocLineCount(
   for (const [i, segment] of parentSegments.entries()) {
     current = join(current, segment)
     const relPrefix = parentSegments.slice(0, i + 1).join('/')
-    const stats = await safeLstat(current)
-    if (stats === null) return { ok: false, reason: `Exemption doc parent does not exist: ${relPrefix}` }
-    if (stats.isSymbolicLink()) return { ok: false, reason: `Exemption doc parent must not be a symlink: ${relPrefix}` }
-    if (!stats.isDirectory()) return { ok: false, reason: `Exemption doc parent is not a directory: ${relPrefix}` }
+    const res = await safeLstat(current)
+    if (res.kind === 'missing') return { ok: false, reason: `Exemption doc parent does not exist: ${relPrefix}` }
+    if (res.kind === 'error') return { ok: false, reason: `Unable to inspect exemption doc parent "${relPrefix}": ${res.detail}` }
+    if (res.stats.isSymbolicLink()) return { ok: false, reason: `Exemption doc parent must not be a symlink: ${relPrefix}` }
+    if (!res.stats.isDirectory()) return { ok: false, reason: `Exemption doc parent is not a directory: ${relPrefix}` }
   }
 
   const leafPath = join(current, leafSegment)
-  const leafLstat = await safeLstat(leafPath)
-  if (leafLstat === null) return { ok: false, reason: `Exemption doc does not exist: ${lexical.normalized}` }
-  if (leafLstat.isSymbolicLink()) return { ok: false, reason: `Exemption doc must not be a symlink: ${lexical.normalized}` }
-  if (!leafLstat.isFile()) return { ok: false, reason: `Exemption doc must be a regular file: ${lexical.normalized}` }
+  const leafRes = await safeLstat(leafPath)
+  if (leafRes.kind === 'missing') return { ok: false, reason: `Exemption doc does not exist: ${lexical.normalized}` }
+  if (leafRes.kind === 'error') return { ok: false, reason: `Unable to inspect exemption doc "${lexical.normalized}": ${leafRes.detail}` }
+  if (leafRes.stats.isSymbolicLink()) return { ok: false, reason: `Exemption doc must not be a symlink: ${lexical.normalized}` }
+  if (!leafRes.stats.isFile()) return { ok: false, reason: `Exemption doc must be a regular file: ${lexical.normalized}` }
 
   const openFlags = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
   let handle
@@ -354,7 +934,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: duplicate review_round_id "${dr.review_round_id}".`,
@@ -368,7 +948,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: reviewer_a ("${dr.reviewer_a}") and reviewer_b ("${dr.reviewer_b}") must be distinct.`,
@@ -380,7 +960,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: focus_a ("${dr.focus_a}") and focus_b ("${dr.focus_b}") must be distinct.`,
@@ -392,7 +972,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: phase "stage_3_fresh_pair" requires is_fresh_pair === true.`,
@@ -404,7 +984,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: phase "stage_3_initial" requires is_fresh_pair === false.`,
@@ -416,7 +996,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: phase "milestone_a" round ${dr.round} exceeds maximum allowed rounds (${MAX_MILESTONE_A_ROUNDS}).`,
@@ -428,7 +1008,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_swap_missing',
         message: `${label}: mode "swapped_focus" requires swapped_focus_completed === true.`,
@@ -440,7 +1020,7 @@ async function validateManifestDualReviewsAndStageGates(
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_cross_exam_missing',
         message: `${label}: defects found (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}) require cross_exam_completed === true.`,
@@ -448,16 +1028,20 @@ async function validateManifestDualReviewsAndStageGates(
       })
     }
 
-    const reportCheck = await verifyScopedMemoryFile(resolvedRepoRoot, runId, dr.report_ref)
+    const reportCheck = await verifySubstantiveReportFile(resolvedRepoRoot, runId, dr.report_ref, 200)
     if (!reportCheck.ok) {
       drValid = false
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
-        code: 'dual_review_report_invalid',
+        code: reportCheck.kind === 'substantive_invalid'
+          ? 'report_substantive_structure_invalid'
+          : 'dual_review_report_invalid',
         message: `${label}: invalid report_ref "${dr.report_ref}": ${reportCheck.reason}`,
-        hint: ARTIFACT_SHARED_HINTS.dualReviewReportInvalid,
+        hint: reportCheck.kind === 'substantive_invalid'
+          ? ARTIFACT_SHARED_HINTS.reportSubstantiveStructureInvalid
+          : ARTIFACT_SHARED_HINTS.dualReviewReportInvalid,
       })
     }
 
@@ -467,7 +1051,7 @@ async function validateManifestDualReviewsAndStageGates(
         drValid = false
         issues.push({
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: relManifestPath,
           code: 'small_scope_exemption_invalid',
           message: `${label}: ${reason}`,
@@ -535,7 +1119,7 @@ async function validateManifestDualReviewsAndStageGates(
     if (stageGateByStage.has(sg.stage)) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'stage_gate_invalid',
         message: `${label}: duplicate stage gate entry for "${sg.stage}".`,
@@ -550,7 +1134,7 @@ async function validateManifestDualReviewsAndStageGates(
       if (!check.ok) {
         issues.push({
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: relManifestPath,
           code: 'stage_gate_artifact_invalid',
           message: `${label}: invalid required_artifacts entry "${artifactPath}": ${check.reason}`,
@@ -565,7 +1149,7 @@ async function validateManifestDualReviewsAndStageGates(
       if (dr === undefined) {
         issues.push({
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: relManifestPath,
           code: 'stage_gate_dual_review_ref_invalid',
           message: `${label}: dual_review_ids references unknown review_round_id "${drId}".`,
@@ -574,7 +1158,7 @@ async function validateManifestDualReviewsAndStageGates(
       } else if (!allowedPhases.has(dr.phase)) {
         issues.push({
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: relManifestPath,
           code: 'stage_gate_dual_review_ref_invalid',
           message: `${label}: dual_review_id "${drId}" has phase "${dr.phase}" which does not match stage "${sg.stage}".`,
@@ -586,7 +1170,9 @@ async function validateManifestDualReviewsAndStageGates(
 
   // Step C: Determine target stage to enforce
   const targetStage: WorkflowStageId | undefined = requestedStage
-    ?? (manifest.lifecycle_state === 'finalized' ? 'stage_6_finalize' : undefined)
+    ?? (manifest.lifecycle_state === 'finalized'
+      ? 'stage_6_finalize'
+      : await inferActiveTargetStage(resolvedRepoRoot, runId, stageGates, manifest.subagent_failure_guard))
   if (targetStage === undefined) return
 
   const checkedStages = new Set<WorkflowStageId>()
@@ -596,7 +1182,7 @@ async function validateManifestDualReviewsAndStageGates(
     if (sg === undefined || !sg.passed) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'stage_gate_failed',
         message: `${relManifestPath}: stage "${stageId}" requires a stage_gates[] record with passed === true.`,
@@ -610,11 +1196,33 @@ async function validateManifestDualReviewsAndStageGates(
     if (!check.ok) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'stage_gate_artifact_missing',
         message: `${relManifestPath}: stage "${stageId}" missing/invalid required artifact "${relPath}": ${check.reason}`,
         hint: ARTIFACT_SHARED_HINTS.stageGateArtifactMissing,
+      })
+    }
+  }
+
+  const requireSubstantiveReport = async (
+    stageId: WorkflowStageId,
+    relPath: string,
+    minBytes: number,
+    missingCode = 'stage_gate_artifact_missing',
+    missingHint: string = ARTIFACT_SHARED_HINTS.stageGateArtifactMissing,
+  ): Promise<void> => {
+    const check = await verifySubstantiveReportFile(resolvedRepoRoot, runId, relPath, minBytes)
+    if (!check.ok) {
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'impl-lead',
+        file: relManifestPath,
+        code: check.kind === 'substantive_invalid' ? 'report_substantive_structure_invalid' : missingCode,
+        message: `${relManifestPath}: stage "${stageId}" ${check.kind === 'substantive_invalid' ? 'substantive report check failed' : 'missing/invalid required artifact'} "${relPath}": ${check.reason}`,
+        hint: check.kind === 'substantive_invalid'
+          ? ARTIFACT_SHARED_HINTS.reportSubstantiveStructureInvalid
+          : missingHint,
       })
     }
   }
@@ -629,7 +1237,7 @@ async function validateManifestDualReviewsAndStageGates(
     if (finalRounds.length === 0) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'stage_gate_dual_review_missing',
         message: `${relManifestPath}: stage "${stageId}" requires at least one dual_reviews[] record with phase "${phase}".`,
@@ -642,7 +1250,7 @@ async function validateManifestDualReviewsAndStageGates(
       if (!validDualReviewIds.has(dr.review_round_id)) {
         issues.push({
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: relManifestPath,
           code: 'stage_gate_dual_review_invalid',
           message: `${relManifestPath}: stage "${stageId}" final round "${dr.review_round_id}" (round ${dr.round}) for phase "${phase}" failed dual-review validation.`,
@@ -653,7 +1261,7 @@ async function validateManifestDualReviewsAndStageGates(
       if (requireZeroDefects && !defectsAllowed && (dr.p0_count !== 0 || dr.p1_count !== 0 || dr.p2_count !== 0)) {
         issues.push({
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: relManifestPath,
           code: 'stage_gate_defects_open',
           message: `${relManifestPath}: stage "${stageId}" final round "${dr.review_round_id}" (round ${dr.round}) for phase "${phase}" has non-zero defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}).`,
@@ -663,7 +1271,7 @@ async function validateManifestDualReviewsAndStageGates(
       if (stageGate !== undefined && !stageGate.dual_review_ids.includes(dr.review_round_id)) {
         issues.push({
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: relManifestPath,
           code: 'stage_gate_dual_review_unbound',
           message: `${relManifestPath}: stage_gates["${stageId}"].dual_review_ids must include final dual review "${dr.review_round_id}".`,
@@ -689,7 +1297,7 @@ async function validateManifestDualReviewsAndStageGates(
 
       case 'stage_1_milestone_a': {
         await enforceStage('stage_0')
-        await requireScopedFile('stage_1_milestone_a', `.memory/report/${runId}/01_milestone_a_design.md`)
+        await requireSubstantiveReport('stage_1_milestone_a', `.memory/report/${runId}/01_milestone_a_design.md`, 400)
         const milestoneARounds = dualReviews.filter(dr => dr.phase === 'milestone_a')
         const finalRounds = requireFinalRoundDualReview(
           'stage_1_milestone_a',
@@ -703,7 +1311,7 @@ async function validateManifestDualReviewsAndStageGates(
           if (!finalRoundIds.has(dr.review_round_id) && !validDualReviewIds.has(dr.review_round_id)) {
             issues.push({
               kind: 'run_manifest',
-              owner: 'team_lead',
+              owner: 'impl-lead',
               file: relManifestPath,
               code: 'stage_gate_dual_review_invalid',
               message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) failed dual-review validation.`,
@@ -715,7 +1323,7 @@ async function validateManifestDualReviewsAndStageGates(
             if (!dr.is_fresh_pair) {
               issues.push({
                 kind: 'run_manifest',
-                owner: 'team_lead',
+                owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'stage_gate_fresh_pair_missing',
                 message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) requires is_fresh_pair === true.`,
@@ -728,7 +1336,7 @@ async function validateManifestDualReviewsAndStageGates(
             if (!hasValidPrevRound) {
               issues.push({
                 kind: 'run_manifest',
-                owner: 'team_lead',
+                owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'stage_gate_dual_review_missing',
                 message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) is missing a valid predecessor round ${dr.round - 1}.`,
@@ -750,7 +1358,7 @@ async function validateManifestDualReviewsAndStageGates(
             if (priorReviewers.has(curA) || priorReviewers.has(curB)) {
               issues.push({
                 kind: 'run_manifest',
-                owner: 'team_lead',
+                owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'dual_review_fresh_pair_overlap',
                 message: `${relManifestPath}: milestone_a Fresh-Pair "${dr.review_round_id}" (round ${dr.round}) reuses a reviewer from an earlier milestone_a round.`,
@@ -769,7 +1377,7 @@ async function validateManifestDualReviewsAndStageGates(
             if (!hasLaterValidFreshPair) {
               issues.push({
                 kind: 'run_manifest',
-                owner: 'team_lead',
+                owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'stage_gate_fresh_pair_missing',
                 message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) found defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}) but lacks a subsequent valid Fresh-Pair round.`,
@@ -791,12 +1399,12 @@ async function validateManifestDualReviewsAndStageGates(
 
       case 'stage_3_pre_pass': {
         await enforceStage('stage_2_milestone_b')
-        await requireScopedFile('stage_3_pre_pass', `.memory/report/${runId}/02_team_pre_pass.md`)
+        await requireSubstantiveReport('stage_3_pre_pass', `.memory/report/${runId}/02_team_pre_pass.md`, 300)
         const hasCandidateA = manifest.attempts.some(att => isPlainRecord(att) && att.candidate === 'A')
         if (!hasCandidateA) {
           issues.push({
             kind: 'run_manifest',
-            owner: 'team_lead',
+            owner: 'impl-lead',
             file: relManifestPath,
             code: 'stage_gate_failed',
             message: `${relManifestPath}: stage "stage_3_pre_pass" requires attempts[] to contain a candidate "A" attempt.`,
@@ -812,7 +1420,7 @@ async function validateManifestDualReviewsAndStageGates(
             if (!validDualReviewIds.has(initDr.review_round_id)) {
               issues.push({
                 kind: 'run_manifest',
-                owner: 'team_lead',
+                owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'stage_gate_dual_review_invalid',
                 message: `${relManifestPath}: stage_3_initial round "${initDr.review_round_id}" failed dual-review validation.`,
@@ -828,7 +1436,7 @@ async function validateManifestDualReviewsAndStageGates(
             if (initialReviewers.has(freshA) || initialReviewers.has(freshB)) {
               issues.push({
                 kind: 'run_manifest',
-                owner: 'team_lead',
+                owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'dual_review_fresh_pair_overlap',
                 message: `${relManifestPath}: stage_3_fresh_pair "${freshDr.review_round_id}" reuses a reviewer from stage_3_initial.`,
@@ -848,18 +1456,18 @@ async function validateManifestDualReviewsAndStageGates(
         if (cmpStatus === 'NOT_RUN') {
           issues.push({
             kind: 'run_manifest',
-            owner: 'team_lead',
+            owner: 'impl-lead',
             file: relManifestPath,
             code: 'stage_gate_compare_not_run',
             message: `${relManifestPath}: stage "stage_4_compare" forbids status.comparison_status === "NOT_RUN".`,
             hint: 'Complete Stage 4 A/B comparison (or record DEGRADED_FAILED / DEGRADED_PROTOCOL_VIOLATION) before passing stage_4_compare.',
           })
         } else if (cmpStatus !== 'DEGRADED_FAILED' && cmpStatus !== 'DEGRADED_PROTOCOL_VIOLATION') {
-          await requireScopedFile('stage_4_compare', `.memory/report/${runId}/04_compare_team_vs_degraded.md`)
+          await requireSubstantiveReport('stage_4_compare', `.memory/report/${runId}/04_compare_team_vs_degraded.md`, 200)
           if (manifest.comparisons.length === 0) {
             issues.push({
               kind: 'run_manifest',
-              owner: 'team_lead',
+              owner: 'impl-lead',
               file: relManifestPath,
               code: 'stage_gate_failed',
               message: `${relManifestPath}: stage "stage_4_compare" requires non-empty comparisons[] when comparison_status is "${cmpStatus}".`,
@@ -884,30 +1492,46 @@ async function validateManifestDualReviewsAndStageGates(
         if (manifest.lifecycle_state !== 'finalized') {
           issues.push({
             kind: 'run_manifest',
-            owner: 'team_lead',
+            owner: 'impl-lead',
             file: relManifestPath,
             code: 'stage_gate_failed',
             message: `${relManifestPath}: stage "stage_6_finalize" requires lifecycle_state === "finalized" (got "${manifest.lifecycle_state}").`,
             hint: 'Set lifecycle_state="finalized" after completing all required stages.',
           })
+          // Intentionally omit lifecycle_state so validateManifestTransition checks terminal outcome rules.
           const transition = validateManifestTransition({
             status: manifest.status,
             selected_candidate: manifest.selected_candidate,
+            selected_attempt_id: manifest.selected_attempt_id,
             final_outcome: manifest.final_outcome,
             ...(manifest.evidence_waiver_signed !== undefined
               ? { evidence_waiver_signed: manifest.evidence_waiver_signed }
               : {}),
             comparisons: extractComparisonInputs(manifest.comparisons),
+            attempts: extractAttemptInputs(manifest.attempts),
+            ...(manifest.stage_gates !== undefined ? { stage_gates: manifest.stage_gates } : {}),
+            ...(manifest.subagent_failure_guard !== undefined
+              ? { subagent_failure_guard: manifest.subagent_failure_guard }
+              : {}),
           })
           if (!transition.valid) {
-            issues.push({
-              kind: 'run_manifest',
-              owner: 'team_lead',
-              file: relManifestPath,
-              code: 'state_machine_invalid',
-              message: `${relManifestPath}: ${transition.reason}`,
-              hint: ARTIFACT_SHARED_HINTS.manifestStateMachineInvalid,
-            })
+            pushTransitionIssue(relManifestPath, transition.reason, issues)
+          }
+        }
+
+        if (outcome === 'BLOCKED' || outcome === 'TEAM_MODE_REQUIRED') {
+          for (const forbiddenReport of ['03_team_final_pass.md', '05_fusion_c_pass.md'] as const) {
+            const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'report', runId], forbiddenReport)
+            if (inspected.kind === 'ok' && inspected.stats.isFile()) {
+              issues.push({
+                kind: 'run_manifest',
+                owner: 'impl-lead',
+                file: relManifestPath,
+                code: 'stage_gate_forbidden_artifact_for_outcome',
+                message: `${relManifestPath}: terminal outcome "${outcome}" forbids pass report ".memory/report/${runId}/${forbiddenReport}".`,
+                hint: ARTIFACT_SHARED_HINTS.stageGateForbiddenArtifactForOutcome,
+              })
+            }
           }
         }
 
@@ -921,17 +1545,37 @@ async function validateManifestDualReviewsAndStageGates(
           if (stageGateByStage.has('stage_5_rework')) {
             await enforceStage('stage_5_rework')
           }
-          await requireScopedFile('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`)
+          if (FUSION_C_OUTCOMES.has(outcome)) {
+            await requireSubstantiveReport(
+              'stage_6_finalize',
+              `.memory/report/${runId}/05_fusion_c_pass.md`,
+              200,
+              'stage_gate_missing_required_artifact',
+              ARTIFACT_SHARED_HINTS.stageGateMissingRequiredArtifact,
+            )
+          } else {
+            await requireSubstantiveReport(
+              'stage_6_finalize',
+              `.memory/report/${runId}/03_team_final_pass.md`,
+              200,
+              'stage_gate_missing_required_artifact',
+              ARTIFACT_SHARED_HINTS.stageGateMissingRequiredArtifact,
+            )
+          }
+          await requireSubstantiveReport('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`, 200)
           requireStagePassedRecord('stage_6_finalize')
           return
         }
 
         if (outcome === 'LOCAL_PASS_ONLY') {
           await enforceStage('stage_3_pre_pass')
-          if (manifest.status.comparison_status !== 'NOT_RUN') {
+          if (manifest.status.comparison_status !== 'NOT_RUN' || stageGateByStage.has('stage_4_compare')) {
             await enforceStage('stage_4_compare')
           }
-          await requireScopedFile('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`)
+          if (stageGateByStage.has('stage_5_rework')) {
+            await enforceStage('stage_5_rework')
+          }
+          await requireSubstantiveReport('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`, 200)
           return
         }
 
@@ -949,7 +1593,7 @@ async function validateManifestDualReviewsAndStageGates(
             const skippedStage = PRE_FINALIZE_STAGES[pos] ?? 'stage_0'
             issues.push({
               kind: 'run_manifest',
-              owner: 'team_lead',
+              owner: 'impl-lead',
               file: relManifestPath,
               code: 'stage_gate_non_contiguous_prefix',
               message: `${relManifestPath}: terminal outcome "${outcome}" has non-contiguous stage_gates prefix (missing "${skippedStage}" before "${currentStage}").`,
@@ -962,7 +1606,7 @@ async function validateManifestDualReviewsAndStageGates(
             if (prevGate?.passed !== true) {
               issues.push({
                 kind: 'run_manifest',
-                owner: 'team_lead',
+                owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'stage_gate_non_contiguous_prefix',
                 message: `${relManifestPath}: terminal outcome "${outcome}" requires earlier prefix stage "${currentStage}" to have passed === true.`,
@@ -972,7 +1616,7 @@ async function validateManifestDualReviewsAndStageGates(
             }
           }
         }
-        await requireScopedFile('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`)
+        await requireSubstantiveReport('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`, 200)
       }
     }
   }
@@ -994,7 +1638,7 @@ async function validateRunDirectory(
     const misplacedPath = `.memory/report/${runId}/manifest.json`
     issues.push({
       kind: 'run_manifest',
-      owner: 'team_lead',
+      owner: 'impl-lead',
       file: relManifestPath,
       code: 'manifest_missing',
       message: misplaced
@@ -1010,7 +1654,7 @@ async function validateRunDirectory(
   if (inspected.kind !== 'ok' || !inspected.stats.isFile()) {
     issues.push({
       kind: 'run_manifest',
-      owner: 'team_lead',
+      owner: 'impl-lead',
       file: inspected.relPath,
       code: 'path_safety_violation',
       message: `Unsafe or non-regular file at ${relManifestPath} (symlinks and directories are forbidden).`,
@@ -1025,7 +1669,7 @@ async function validateRunDirectory(
     for (const err of parsed.errors) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'invalid_json',
         message: err,
@@ -1040,7 +1684,7 @@ async function validateRunDirectory(
     for (const err of validated.errors) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relManifestPath,
         code: 'schema_invalid',
         message: err,
@@ -1050,30 +1694,40 @@ async function validateRunDirectory(
     return 1
   }
 
-  if (validated.value.lifecycle_state === 'finalized') {
+  await validateSubagentFailureGuardArtifacts(
+    resolvedRepoRoot,
+    runId,
+    relManifestPath,
+    validated.value,
+    issues,
+  )
+
+  const hasStageProtocol = validated.value.dual_reviews !== undefined
+    || validated.value.stage_gates !== undefined
+    || validated.value.subagent_failure_guard !== undefined
+
+  if (validated.value.lifecycle_state === 'finalized' || hasStageProtocol) {
     const transition = validateManifestTransition({
+      lifecycle_state: validated.value.lifecycle_state,
       status: validated.value.status,
       selected_candidate: validated.value.selected_candidate,
+      selected_attempt_id: validated.value.selected_attempt_id,
       final_outcome: validated.value.final_outcome,
       ...(validated.value.evidence_waiver_signed !== undefined
         ? { evidence_waiver_signed: validated.value.evidence_waiver_signed }
         : {}),
       comparisons: extractComparisonInputs(validated.value.comparisons),
+      attempts: extractAttemptInputs(validated.value.attempts),
+      ...(validated.value.stage_gates !== undefined ? { stage_gates: validated.value.stage_gates } : {}),
+      ...(validated.value.subagent_failure_guard !== undefined
+        ? { subagent_failure_guard: validated.value.subagent_failure_guard }
+        : {}),
     })
     if (!transition.valid) {
-      issues.push({
-        kind: 'run_manifest',
-        owner: 'team_lead',
-        file: relManifestPath,
-        code: 'state_machine_invalid',
-        message: `${relManifestPath}: ${transition.reason}`,
-        hint: ARTIFACT_SHARED_HINTS.manifestStateMachineInvalid,
-      })
+      pushTransitionIssue(relManifestPath, transition.reason, issues)
     }
   }
 
-  const hasStageProtocol = validated.value.dual_reviews !== undefined
-    || validated.value.stage_gates !== undefined
   if (requestedStage !== undefined || hasStageProtocol) {
     await validateManifestDualReviewsAndStageGates(
       resolvedRepoRoot,
@@ -1166,7 +1820,7 @@ async function checkLessonStats(
   if (inspected.kind !== 'ok' || !inspected.stats.isFile()) {
     issues.push({
       kind: 'lesson_stats',
-      owner: 'team_lead',
+      owner: 'impl-lead',
       file: inspected.relPath,
       code: 'path_safety_violation',
       message: `Unsafe or non-regular file at ${relPath} (symlinks and directories are forbidden).`,
@@ -1181,7 +1835,7 @@ async function checkLessonStats(
     for (const err of parsed.errors) {
       issues.push({
         kind: 'lesson_stats',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relPath,
         code: 'invalid_json',
         message: err,
@@ -1196,7 +1850,7 @@ async function checkLessonStats(
     for (const err of validated.errors) {
       issues.push({
         kind: 'lesson_stats',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: relPath,
         code: 'schema_invalid',
         message: err,
@@ -1446,7 +2100,7 @@ async function checkForemanDrafts(
       checked += 1
       issues.push({
         kind: 'external_review',
-        owner: 'audit_team_lead',
+        owner: 'audit-lead',
         file: reviewsDir.relPath,
         code: 'path_safety_violation',
         message: `Unsafe or non-directory path at .memory/foreman/drafts/${draftId}/reviews.`,
@@ -1470,7 +2124,7 @@ async function checkForemanDrafts(
       if (reviewInspected.kind !== 'ok' || !reviewInspected.stats.isFile()) {
         issues.push({
           kind: 'external_review',
-          owner: 'audit_team_lead',
+          owner: 'audit-lead',
           file: reviewRelPath,
           code: 'path_safety_violation',
           message: `Unsafe or non-regular review file at ${reviewRelPath}.`,
@@ -1484,7 +2138,7 @@ async function checkForemanDrafts(
         for (const err of parsedReview.errors) {
           issues.push({
             kind: 'external_review',
-            owner: 'audit_team_lead',
+            owner: 'audit-lead',
             file: reviewRelPath,
             code: 'invalid_json',
             message: err,
@@ -1498,7 +2152,7 @@ async function checkForemanDrafts(
         for (const err of validatedReview.errors) {
           issues.push({
             kind: 'external_review',
-            owner: 'audit_team_lead',
+            owner: 'audit-lead',
             file: reviewRelPath,
             code: 'schema_invalid',
             message: err,
@@ -1517,7 +2171,7 @@ async function checkForemanDrafts(
     for (const violation of batchViolations) {
       issues.push({
         kind: 'external_review',
-        owner: 'audit_team_lead',
+        owner: 'audit-lead',
         file: violation.sourceLabel,
         code: violation.code,
         message: violation.message,
@@ -1558,7 +2212,7 @@ export async function checkRepoArtifacts(
     if (!isWorkflowStageId(options.stage)) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: '.memory/DEGRADED_REVIEW',
         code: 'stage_gate_invalid_request',
         message: `Invalid stage "${String(options.stage)}". ${formatAllowedValues(WORKFLOW_STAGE_IDS)}`,
@@ -1576,7 +2230,7 @@ export async function checkRepoArtifacts(
     if (options.runId === undefined) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: '.memory/DEGRADED_REVIEW',
         code: 'stage_gate_invalid_request',
         message: `Stage gate check for "${options.stage}" requires a non-empty run_id.`,
@@ -1598,7 +2252,7 @@ export async function checkRepoArtifacts(
     if (!isValidSingleSegment(options.runId)) {
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: '.memory/DEGRADED_REVIEW',
         code: 'invalid_run_id',
         message: `Invalid run_id "${options.runId}": must be a non-empty single path segment without slashes, NUL bytes, or dot traversal.`,
@@ -1619,7 +2273,7 @@ export async function checkRepoArtifacts(
       checkedCount += 1
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: runDir.relPath,
         code: 'path_safety_violation',
         message: `Symlink run directory is forbidden: ${runDir.relPath}.`,
@@ -1631,7 +2285,7 @@ export async function checkRepoArtifacts(
       const misplacedPath = `.memory/report/${options.runId}/manifest.json`
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: `.memory/DEGRADED_REVIEW/${options.runId}`,
         code: 'run_dir_missing',
         message: misplaced
@@ -1666,7 +2320,7 @@ export async function checkRepoArtifacts(
       checkedCount += 1
       issues.push({
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: degradedRoot.relPath,
         code: 'path_safety_violation',
         message: 'Unsafe or non-directory path at .memory/DEGRADED_REVIEW.',
@@ -1680,7 +2334,7 @@ export async function checkRepoArtifacts(
           checkedCount += 1
           issues.push({
             kind: 'run_manifest',
-            owner: 'team_lead',
+            owner: 'impl-lead',
             file: entryInspected.relPath,
             code: 'path_safety_violation',
             message: `Symlink entry under .memory/DEGRADED_REVIEW is forbidden: ${entryInspected.relPath}.`,
@@ -1717,10 +2371,10 @@ export async function checkRepoArtifacts(
  * - `'foreman'`: all non-`role_lessons` issues plus `role_lessons` with `owner === 'foreman'`
  *   (top-level `.memory/ve/roles/` structure, unknown role directories, and `foreman/`);
  *   all other `role_lessons` (`impl-lead/`, `audit-lead/`) are deferred.
- * - `'team_lead'`: `role_lessons` with `owner === 'team_lead'` plus non-`role_lessons`
- *   issues where `owner === 'team_lead'` or `kind === 'proposal_queue'` (never `draft_state`
+ * - `'impl-lead'`: `role_lessons` with `owner === 'impl-lead'` plus non-`role_lessons`
+ *   issues where `owner === 'impl-lead'` or `kind === 'proposal_queue'` (never `draft_state`
  *   or `external_review`); all other issues are deferred.
- * - `'audit_team_lead'`: strictly issues where `owner === 'audit_team_lead'`
+ * - `'audit-lead'`: strictly issues where `owner === 'audit-lead'`
  *   (`external_review` and `audit-lead/`); all other issues are deferred.
  *
  * @param issues - Full list of artifact validation issues from `checkRepoArtifacts`.
@@ -1738,12 +2392,12 @@ export function partitionArtifactIssuesForRole(
     let isActionable = false
     if (actorRole === 'foreman') {
       isActionable = issue.kind !== 'role_lessons' || issue.owner === 'foreman'
-    } else if (actorRole === 'team_lead') {
+    } else if (actorRole === 'impl-lead') {
       isActionable = issue.kind === 'role_lessons'
-        ? issue.owner === 'team_lead'
-        : (issue.owner === 'team_lead' || issue.kind === 'proposal_queue')
+        ? issue.owner === 'impl-lead'
+        : (issue.owner === 'impl-lead' || issue.kind === 'proposal_queue')
     } else {
-      isActionable = issue.owner === 'audit_team_lead'
+      isActionable = issue.owner === 'audit-lead'
     }
 
     if (isActionable) {

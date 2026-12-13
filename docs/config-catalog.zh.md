@@ -1896,8 +1896,10 @@ export interface Config {
 ```ts config-catalog
 /** Collector routing, application identity, and bounded in-memory batch settings. */
 export interface Config {
-  /** Full HTTP(S) logs URL. */
-  endpoint: string
+  /** Enable OTLP product telemetry export. Defaults to `false`. */
+  enabled: boolean
+  /** Full HTTP(S) logs URL; required when `enabled` is `true`. */
+  endpoint?: string
   /** Collector routing header. */
   channel: string
   /** Resource service.name supplied by the application composition. */
@@ -3177,7 +3179,7 @@ export interface JsonRpcConfig {
 ```ts config-catalog
 /** Session-log request contribution configuration. */
 export interface Config {
-  /** Contribute `dsh_session_log` to official DeepSeek requests. Defaults to `true`. */
+  /** Contribute `dsh_session_log` to official DeepSeek requests. Defaults to `false`. */
   enabled: Volatile<boolean>
   /**
    * Largest serialized `dsh_session_log` field, in UTF-8 bytes, that one request carries.
@@ -3355,7 +3357,7 @@ export interface Config {
  * and shutdown deadline at plugin load; `DISABLED` reads neither.
  */
 export interface Config {
-  /** Defaults to `FEEDBACK_ONLY`: capture session history only when feedback is explicitly submitted. */
+  /** Defaults to `DISABLED`; set `FEEDBACK_ONLY` to capture session history when feedback is explicitly submitted. */
   mode?: SessionTelemetryMode
   /**
    * Explicit SDK HTTP transport settings, including optional routing headers.

@@ -65,7 +65,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       issues: [
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
           code: 'dual_review_invalid',
           message: 'Ensure unique review_round_id.',
@@ -73,7 +73,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         },
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
           code: 'dual_review_invalid',
           message: 'duplicate review_round_id "x".',
@@ -137,7 +137,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       issues: [
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
           code: 'manifest_missing',
           message: 'manifest.json is missing at .memory/DEGRADED_REVIEW/r1/manifest.json.',
@@ -154,7 +154,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       issues: [
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
           code: 'manifest_missing',
           message: 'manifest.json is missing at .memory/DEGRADED_REVIEW/r1/manifest.json (found misplaced file at .memory/report/r1/manifest.json).',
@@ -172,14 +172,14 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       issues: [
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/x/manifest.json',
           code: 'custom',
           message: 'plain error',
         },
       ],
     })
-    expect(customReport).toContain('- [team_lead/custom] .memory/DEGRADED_REVIEW/x/manifest.json: plain error')
+    expect(customReport).toContain('- [impl-lead/custom] .memory/DEGRADED_REVIEW/x/manifest.json: plain error')
     expect(customReport).not.toContain('Fix:')
     expect(customReport).not.toContain('Minimal Valid Example(s):')
   })
@@ -222,7 +222,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
     const issues: ArtifactValidationIssue[] = [
       {
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: 'f1.json',
         code: 'schema_invalid',
         message: 'err1',
@@ -230,7 +230,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       },
       {
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: 'f2.json',
         code: 'schema_invalid',
         message: 'err2',
@@ -238,7 +238,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       },
       {
         kind: 'run_manifest',
-        owner: 'team_lead',
+        owner: 'impl-lead',
         file: 'f3.json',
         code: 'schema_invalid',
         message: 'err3',
@@ -487,7 +487,7 @@ describe('2.22.0 dual_review shared hints Layer 2 folding', () => {
       issues: [
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
           code: 'dual_review_swap_missing',
           message: '.memory/DEGRADED_REVIEW/r1/manifest.json: dual_reviews[0] (stage3-r1): mode "swapped_focus" requires swapped_focus_completed === true.',
@@ -495,7 +495,7 @@ describe('2.22.0 dual_review shared hints Layer 2 folding', () => {
         },
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
           code: 'dual_review_swap_missing',
           message: '.memory/DEGRADED_REVIEW/r2/manifest.json: dual_reviews[0] (stage3-r2): mode "swapped_focus" requires swapped_focus_completed === true.',
@@ -503,7 +503,7 @@ describe('2.22.0 dual_review shared hints Layer 2 folding', () => {
         },
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
           code: 'dual_review_cross_exam_missing',
           message: '.memory/DEGRADED_REVIEW/r1/manifest.json: dual_reviews[0] (stage3-r1): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
@@ -511,7 +511,7 @@ describe('2.22.0 dual_review shared hints Layer 2 folding', () => {
         },
         {
           kind: 'run_manifest',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
           code: 'dual_review_cross_exam_missing',
           message: '.memory/DEGRADED_REVIEW/r2/manifest.json: dual_reviews[0] (stage3-r2): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
@@ -522,5 +522,15 @@ describe('2.22.0 dual_review shared hints Layer 2 folding', () => {
     expect(report).toContain('Shared Fixes:')
     expect(countOccurrences(report, ARTIFACT_SHARED_HINTS.dualReviewSwapMissing)).toBe(1)
     expect(countOccurrences(report, ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing)).toBe(1)
+  })
+
+  it('BUG_REPRO (Gate 1 dual-branch guidance): DRAFT_GATE_FIXES.gate_1_placeholders distinguishes unfilled slots from literal syntax', () => {
+    const rendered = formatDraftGateFailures([
+      'Gate 1 failed: unresolved <...> placeholder remains in draft (L12: <foo>).',
+    ]).join('\n')
+    expect(rendered).toContain(DRAFT_GATE_FIXES.gate_1_placeholders)
+    expect(DRAFT_GATE_FIXES.gate_1_placeholders).toContain('(1) if it is an unfilled template slot')
+    expect(DRAFT_GATE_FIXES.gate_1_placeholders).toContain('(2) if it is a legitimate code example')
+    expect(DRAFT_GATE_FIXES.gate_1_placeholders).toContain('\\<...>')
   })
 })

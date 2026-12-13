@@ -48,30 +48,46 @@ it.each(['desktop', 'web'])('limits collection and its shutdown to the Desktop l
     return
   }
   expect(rows[0]!.config).toMatchObject({
+    enabled: false,
     scheduledDelayMillis: 30000, timeoutMillis: 15000, exportTimeoutMillis: 20000, shutdownTimeoutMillis: 2000,
   })
+  expect(rows[1]!.config).toMatchObject({ enabled: false })
   const analytics = ctx.productAnalytics
-  const analyticsFiber = ctx.loader.resolve('product-analytics').fiber
-  const telemetryFiber = entry.fiber
   const lifetime = new AbortController()
   onTestFinished(() => { lifetime.abort() })
-  const policy = analytics.watchPolicy(lifetime.signal)[Symbol.asyncIterator]()
-  expect(await policy.next()).toEqual({ value: true, done: false })
-  for (const enabled of [false, true]) {
+  const initialPolicy = analytics.watchPolicy(lifetime.signal)[Symbol.asyncIterator]()
+  expect(await initialPolicy.next()).toEqual({ value: false, done: false })
+  await analytics.report({ eventName: 'desktop_app_launch', timestamp: 1, attributes: {} })
+  expect(identity).not.toHaveBeenCalled()
+  await initialPolicy.return?.()
+
+  // Opt in both desktop-product-telemetry and product-analytics to verify live toggle and shutdown drain.
+  const enabledEntries = entries.map(row => row.id === 'desktop-product-telemetry'
+    ? { ...row, config: { ...row.config as Record<string, unknown>, enabled: true } } : row)
+  await ctx.loader.root.update(enabledEntries)
+  await ctx.loader.await()
+  const enabledAnalytics = ctx.productAnalytics
+  const enabledAnalyticsFiber = ctx.loader.resolve('product-analytics').fiber
+  const enabledTelemetryFiber = entry.fiber
+  expect(enabledTelemetryFiber).toBeDefined()
+  const policy = enabledAnalytics.watchPolicy(lifetime.signal)[Symbol.asyncIterator]()
+  expect(await policy.next()).toEqual({ value: false, done: false })
+
+  for (const enabled of [true, false, true]) {
     const changed = policy.next()
-    await ctx.loader.root.update(entries.map(row => row.id === 'product-analytics'
+    await ctx.loader.root.update(enabledEntries.map(row => row.id === 'product-analytics'
       ? { ...row, config: { ...row.config as Record<string, unknown>, enabled } } : row))
     await ctx.loader.await()
     expect(await changed).toEqual({ value: enabled, done: false })
-    expect(ctx.loader.resolve('product-analytics').fiber === analyticsFiber).toBe(true)
-    expect(entry.fiber === telemetryFiber).toBe(true)
+    expect(ctx.loader.resolve('product-analytics').fiber === enabledAnalyticsFiber).toBe(true)
+    expect(entry.fiber === enabledTelemetryFiber).toBe(true)
     if (!enabled) {
-      await analytics.report({ eventName: 'desktop_app_launch', timestamp: 1, attributes: {} })
+      await enabledAnalytics.report({ eventName: 'desktop_app_launch', timestamp: 1, attributes: {} })
       expect(identity).not.toHaveBeenCalled()
     }
   }
   const emit = vi.spyOn(ctx.productTelemetry, 'emit')
-  await analytics.report({ eventName: 'desktop_app_launch', timestamp: 1, attributes: {} })
+  await enabledAnalytics.report({ eventName: 'desktop_app_launch', timestamp: 1, attributes: {} })
   expect(emit).toHaveBeenCalledOnce()
   const attributes = emit.mock.calls[0]?.[0].attributes
   expect(attributes?.app_version).toBe('test-version')

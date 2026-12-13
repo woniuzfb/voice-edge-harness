@@ -112,7 +112,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
   })
 
   it('defaults to SEED_VERSION 2.17.0 with bundled Oracle-1/3/4/5/6/7 seed contracts and upgrades 2.0.0 baselines without seedOverrides', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
 
     const assertBundledKickoffRedlines = (content: string): void => {
       expect(content).toContain('versions/vNNN.md')
@@ -148,10 +148,10 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     const freshDir = await mkdtemp(join(tmpdir(), 've-seeds-default-'))
     tempDirs.push(freshDir)
     const freshReport = await ensureSeeds(freshDir)
-    expect(freshReport.seedVersion).toBe('2.22.0')
+    expect(freshReport.seedVersion).toBe('2.24.0')
     expect(freshReport.sidecars).toEqual([])
     const freshMeta = await readSeedMeta(freshDir)
-    expect(freshMeta?.seed_version).toBe('2.22.0')
+    expect(freshMeta?.seed_version).toBe('2.24.0')
     expect(freshMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
 
     const freshKickoff = await readFile(join(freshDir, '00-kickoff.md'), 'utf8')
@@ -282,18 +282,18 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const upgradeReport = await ensureSeeds(upgradeDir)
-    expect(upgradeReport.seedVersion).toBe('2.22.0')
+    expect(upgradeReport.seedVersion).toBe('2.24.0')
     expect(upgradeReport.actions['00-kickoff.md']).toBe('upgraded')
     const upgradedKickoff = await readFile(join(upgradeDir, '00-kickoff.md'), 'utf8')
     assertBundledKickoffRedlines(upgradedKickoff)
     expect(upgradeReport.actions[CONSTITUTION_FILE]).toBe('sidecar')
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
-    expect(existsSync(join(upgradeDir, 'CONSTITUTION.seed-v2.22.0.md'))).toBe(true)
+    expect(existsSync(join(upgradeDir, 'CONSTITUTION.seed-v2.24.0.md'))).toBe(true)
     const upgradedMeta = await readSeedMeta(upgradeDir)
-    expect(upgradedMeta?.seed_version).toBe('2.22.0')
+    expect(upgradedMeta?.seed_version).toBe('2.24.0')
     expect(upgradedMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
 
-    // 3. User-edited 2.0.0 00-kickoff.md is preserved and real bundled 2.22.0 is written to 00-kickoff.seed-v2.22.0.md
+    // 3. User-edited 2.0.0 00-kickoff.md is preserved and real bundled 2.24.0 is written to 00-kickoff.seed-v2.24.0.md
     const editedDir = await mkdtemp(join(tmpdir(), 've-seeds-v200-edited-'))
     tempDirs.push(editedDir)
     await ensureSeeds(editedDir)
@@ -314,11 +314,11 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const editedReport = await ensureSeeds(editedDir)
-    expect(editedReport.seedVersion).toBe('2.22.0')
+    expect(editedReport.seedVersion).toBe('2.24.0')
     expect(editedReport.actions['00-kickoff.md']).toBe('sidecar')
-    expect(editedReport.sidecars).toEqual(['00-kickoff.seed-v2.22.0.md'])
+    expect(editedReport.sidecars).toEqual(['00-kickoff.seed-v2.24.0.md'])
     expect(await readFile(join(editedDir, '00-kickoff.md'), 'utf8')).toBe(userEditedKickoff)
-    const sidecarKickoff = await readFile(join(editedDir, '00-kickoff.seed-v2.22.0.md'), 'utf8')
+    const sidecarKickoff = await readFile(join(editedDir, '00-kickoff.seed-v2.24.0.md'), 'utf8')
     assertBundledKickoffRedlines(sidecarKickoff)
   })
 
@@ -327,7 +327,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     tempDirs.push(targetDir)
 
     const report = await ensureSeeds(targetDir)
-    expect(report.seedVersion).toBe('2.22.0')
+    expect(report.seedVersion).toBe('2.24.0')
 
     const fourSeedPaths = [
       '01-prompt-spec.md',
@@ -407,7 +407,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     tempDirs.push(targetDir)
 
     const report = await ensureSeeds(targetDir)
-    expect(report.seedVersion).toBe('2.22.0')
+    expect(report.seedVersion).toBe('2.24.0')
 
     const readSeed = (rel: string): Promise<string> => readFile(join(targetDir, rel), 'utf8')
     const kickoff = await readSeed('00-kickoff.md')
@@ -566,7 +566,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
   })
 
   it('BUG_REPRO: enforces 2.17.0 Foreman props admission/disclosure and 2.11.0->2.17.0 lossless upgrade without seedOverrides', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
 
     const assertForemanPropsConvergenceAndDisclosure = (name: string, content: string): void => {
       // 1. Foreman producer boundary
@@ -586,7 +586,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     const freshDir = await mkdtemp(join(tmpdir(), 've-seeds-v212-fresh-'))
     tempDirs.push(freshDir)
     const freshReport = await ensureSeeds(freshDir)
-    expect(freshReport.seedVersion).toBe('2.22.0')
+    expect(freshReport.seedVersion).toBe('2.24.0')
     expect(freshReport.sidecars).toEqual([])
 
     const foremanPropSeeds = [
@@ -631,7 +631,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const reportA = await ensureSeeds(scenarioADir)
-    expect(reportA.seedVersion).toBe('2.22.0')
+    expect(reportA.seedVersion).toBe('2.24.0')
     expect(reportA.actions['00-kickoff.md']).toBe('upgraded')
     expect(reportA.actions['04-compare-backprop.md']).toBe('upgraded')
     expect(reportA.actions['templates/team-task-prompt.template.md']).toBe('upgraded')
@@ -639,7 +639,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(reportA.actions[CONSTITUTION_FILE]).toBe('unchanged')
     expect(reportA.sidecars).toEqual([])
     const metaA = await readSeedMeta(scenarioADir)
-    expect(metaA?.seed_version).toBe('2.22.0')
+    expect(metaA?.seed_version).toBe('2.24.0')
     expect(metaA?.files[CONSTITUTION_FILE]).toBeUndefined()
     for (const relPath of foremanPropSeeds) {
       assertForemanPropsConvergenceAndDisclosure(relPath, await readFile(join(scenarioADir, relPath), 'utf8'))
@@ -671,26 +671,26 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
 
     const reportB = await ensureSeeds(scenarioBDir)
-    expect(reportB.seedVersion).toBe('2.22.0')
+    expect(reportB.seedVersion).toBe('2.24.0')
     expect(reportB.actions['00-kickoff.md']).toBe('sidecar')
     expect(reportB.actions['04-compare-backprop.md']).toBe('sidecar')
     expect(reportB.actions[CONSTITUTION_FILE]).toBe('sidecar')
     expect(await readFile(join(scenarioBDir, '00-kickoff.md'), 'utf8')).toBe(customKickoff)
     expect(await readFile(join(scenarioBDir, '04-compare-backprop.md'), 'utf8')).toBe(customBackprop)
     expect(await readFile(join(scenarioBDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
-    expect(reportB.sidecars).toContain('00-kickoff.seed-v2.22.0.md')
-    expect(reportB.sidecars).toContain('04-compare-backprop.seed-v2.22.0.md')
-    expect(reportB.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(reportB.sidecars).toContain('00-kickoff.seed-v2.24.0.md')
+    expect(reportB.sidecars).toContain('04-compare-backprop.seed-v2.24.0.md')
+    expect(reportB.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     assertForemanPropsConvergenceAndDisclosure(
-      '00-kickoff.seed-v2.22.0.md',
-      await readFile(join(scenarioBDir, '00-kickoff.seed-v2.22.0.md'), 'utf8'),
+      '00-kickoff.seed-v2.24.0.md',
+      await readFile(join(scenarioBDir, '00-kickoff.seed-v2.24.0.md'), 'utf8'),
     )
     assertForemanPropsConvergenceAndDisclosure(
-      '04-compare-backprop.seed-v2.22.0.md',
-      await readFile(join(scenarioBDir, '04-compare-backprop.seed-v2.22.0.md'), 'utf8'),
+      '04-compare-backprop.seed-v2.24.0.md',
+      await readFile(join(scenarioBDir, '04-compare-backprop.seed-v2.24.0.md'), 'utf8'),
     )
     const metaB = await readSeedMeta(scenarioBDir)
-    expect(metaB?.seed_version).toBe('2.22.0')
+    expect(metaB?.seed_version).toBe('2.24.0')
     expect(metaB?.files[CONSTITUTION_FILE]).toBeUndefined()
   })
 
@@ -1021,7 +1021,7 @@ describe('BUG_REPRO & PRESERVATION (2.17.0): Role boundaries, 5-step post-finali
   })
 
   it('PRESERVATION: lossless 2.12.0 -> 2.17.0 seed upgrade upgrades unmodified seeds and preserves user edits + CONSTITUTION.md via sidecars', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
 
     const oldWorkflowV212 = '# 02 — Team Lead 执行与 Fresh-Pair 审查规范（v2.12.0 baseline）\n'
     const oldSpecV212 = '# 01 — Prompt 规范（v2.12.0 baseline）\n'
@@ -1051,12 +1051,12 @@ describe('BUG_REPRO & PRESERVATION (2.17.0): Role boundaries, 5-step post-finali
     )
 
     const report = await ensureSeeds(upgradeDir)
-    expect(report.seedVersion).toBe('2.22.0')
+    expect(report.seedVersion).toBe('2.24.0')
     expect(report.actions['02-team-workflow.md']).toBe('upgraded')
     expect(report.actions['01-prompt-spec.md']).toBe('sidecar')
     expect(report.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(report.sidecars).toContain('01-prompt-spec.seed-v2.22.0.md')
-    expect(report.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(report.sidecars).toContain('01-prompt-spec.seed-v2.24.0.md')
+    expect(report.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, '01-prompt-spec.md'), 'utf8')).toBe(customSpec)
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
   })
@@ -1517,7 +1517,7 @@ describe('BUG_REPRO (2.17.0): Section-sliced startup lessons gate, Team Lead /tm
     tempDirs.push(targetDir, roleRepo)
 
     const report = await ensureSeeds(targetDir)
-    expect(report.seedVersion).toBe('2.22.0')
+    expect(report.seedVersion).toBe('2.24.0')
     await ensureRepoRoleLessons(roleRepo)
 
     const kickoff = await readFile(join(targetDir, '00-kickoff.md'), 'utf8')
@@ -1683,7 +1683,7 @@ describe('BUG_REPRO (2.17.0): Section-sliced startup lessons gate, Team Lead /tm
 
 describe('BUG_REPRO (2.17.0): Milestone A <= 3 rounds cap, Worker economy, Audit baseline pre-check closure, Foreman/Lead redlines, and < 9216 B role lessons budget', () => {
   it('BUG_REPRO: enforces < 9216 B byte budget across all 3 bundled roles/*/lessons.md and verifies 2.15.0 -> 2.17.0 lossless seed upgrade', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
     const roleRepo = await mkdtemp(join(tmpdir(), 've-seeds-v216-budget-'))
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v216-upgrade-'))
     tempDirs.push(roleRepo, upgradeDir)
@@ -1715,12 +1715,12 @@ describe('BUG_REPRO (2.17.0): Milestone A <= 3 rounds cap, Worker economy, Audit
     await writeFile(join(upgradeDir, CONSTITUTION_FILE), customConstitution, 'utf8')
 
     const upgraded = await ensureSeeds(upgradeDir)
-    expect(upgraded.seedVersion).toBe('2.22.0')
+    expect(upgraded.seedVersion).toBe('2.24.0')
     expect(upgraded.actions['02-team-workflow.md']).toBe('upgraded')
     expect(upgraded.actions['00-kickoff.md']).toBe('sidecar')
     expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(upgraded.sidecars).toContain('00-kickoff.seed-v2.22.0.md')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(upgraded.sidecars).toContain('00-kickoff.seed-v2.24.0.md')
+    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, '00-kickoff.md'), 'utf8')).toBe(customKickoff)
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
   })
@@ -1763,13 +1763,13 @@ describe('BUG_REPRO (2.17.0): Milestone A <= 3 rounds cap, Worker economy, Audit
     const specAuditSection = sliceBetween(spec, '**禁止不调用子代理自行排查根因', '**Fresh-Pair 盲审纪律')
     expect(specAuditSection).toContain('严禁 Audit Team Lead 不调用子代理自行排查根因')
     expect(specAuditSection).toContain('NOT_RUN_SIDE_EFFECT')
-    expect(specAuditSection).toContain('open_blockers')
+    expect(specAuditSection).toContain('严禁写入 `state.json -> open_blockers` 或输出 `stop_reason: "human_architecture_decision"` 停机询问用户')
     expect(specAuditSection).toContain('read_only_report')
 
     const auditRuleSection = sliceBetween(auditTemplate, '**`wait_agent` 强制等待、禁止自查根因与只读边界**', '**Fresh-Pair 盲审纪律')
     expect(auditRuleSection).toContain('严禁 Audit Team Lead 不调用子代理自行排查根因')
     expect(auditRuleSection).toContain('NOT_RUN_SIDE_EFFECT')
-    expect(auditRuleSection).toContain('open_blockers')
+    expect(auditRuleSection).toContain('严禁写入 `state.json -> open_blockers` 或输出 `stop_reason: "human_architecture_decision"` 停机询问用户')
     expect(auditRuleSection).toContain('read_only_report')
 
     // Oracle 9: Foreman 2 new redlines (no self root-cause/solution in draft + zero edits to Audit-confirmed body)
@@ -1781,7 +1781,7 @@ describe('BUG_REPRO (2.17.0): Milestone A <= 3 rounds cap, Worker economy, Audit
     expect(foremanLessons).toContain('零删改既有已审定条款')
 
     // Oracle 10: All Team Leads forbidden from self-investigating root causes without delegating to subagents across all phases
-    const workflowLeadRedlines = sliceBetween(workflow, '**实施 Team Lead 两条硬红线**', '**`wait_agent` 强制等待硬约束**')
+    const workflowLeadRedlines = sliceBetween(workflow, '**实施 Team Lead 四条硬红线**', '**`wait_agent` 强制等待硬约束**')
     expect(workflowLeadRedlines).toContain('严禁实施 Team Lead 不调用子代理自行排查根因（覆盖全部常规阶段与返工阶段')
     expect(taskTemplate).toContain('严禁实施 Team Lead 不调用子代理自行排查根因（覆盖全部常规阶段与返工阶段')
     expect(implLessons).toContain('严禁不调用子代理自行排查根因（覆盖常规与返工全阶段）')
@@ -1792,13 +1792,13 @@ describe('BUG_REPRO (2.17.0): Milestone A <= 3 rounds cap, Worker economy, Audit
 
 describe('BUG_REPRO (2.17.0): Foreman standalone fenced /ve run impl seed contracts & 2.16.0 -> 2.17.0 lossless upgrade', () => {
   it('enforces 2.17.0 standalone fenced /ve freeze + /ve run impl guidance, < 9216 B foreman lessons budget, and 2.16.0 -> 2.17.0 lossless upgrade', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v217-upgrade-'))
     const roleRepo = await mkdtemp(join(tmpdir(), 've-seeds-v217-roles-'))
     tempDirs.push(upgradeDir, roleRepo)
 
     // 1. 2.16.0 -> 2.17.0 lossless upgrade: unmodified 00-kickoff.md upgrades in place;
-    //    user-edited 01-prompt-spec.md & CONSTITUTION.md preserved with .seed-v2.22.0.md sidecars
+    //    user-edited 01-prompt-spec.md & CONSTITUTION.md preserved with .seed-v2.24.0.md sidecars
     const baseline = await ensureSeeds(upgradeDir, { seedVersion: '2.16.0' })
     expect(baseline.seedVersion).toBe('2.16.0')
     const oldKickoffV216 = '# Simulated unmodified 2.16.0 kickoff\n'
@@ -1818,17 +1818,17 @@ describe('BUG_REPRO (2.17.0): Foreman standalone fenced /ve run impl seed contra
     await writeFile(join(upgradeDir, CONSTITUTION_FILE), customConstitution, 'utf8')
 
     const upgraded = await ensureSeeds(upgradeDir)
-    expect(upgraded.seedVersion).toBe('2.22.0')
+    expect(upgraded.seedVersion).toBe('2.24.0')
     expect(upgraded.actions['00-kickoff.md']).toBe('upgraded')
     expect(upgraded.actions['01-prompt-spec.md']).toBe('sidecar')
     expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(upgraded.sidecars).toContain('01-prompt-spec.seed-v2.22.0.md')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(upgraded.sidecars).toContain('01-prompt-spec.seed-v2.24.0.md')
+    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, '01-prompt-spec.md'), 'utf8')).toBe(customSpec)
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
 
     const upgradedKickoff = await readFile(join(upgradeDir, '00-kickoff.md'), 'utf8')
-    const sidecarSpec = await readFile(join(upgradeDir, '01-prompt-spec.seed-v2.22.0.md'), 'utf8')
+    const sidecarSpec = await readFile(join(upgradeDir, '01-prompt-spec.seed-v2.24.0.md'), 'utf8')
 
     // 2. All three foreman-facing seed files require standalone fenced blocks for /ve freeze & /ve run impl
     await ensureRepoRoleLessons(roleRepo)
@@ -1849,7 +1849,7 @@ describe('BUG_REPRO (2.17.0): Foreman standalone fenced /ve run impl seed contra
 
 describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): BASIS_STALE auto-rebase, Audit READY commands, wait_agent <= 45_000 ms loop, Stage 4 unfixed P2 report, and 2.17.0 -> 2.19.0 lossless upgrade', () => {
   it('enforces 2.19.0 Oracles 1-5 across all seeds, templates, role lessons (< 9216 B), and lossless 2.17.0 -> 2.19.0 upgrade', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v218-upgrade-'))
     const roleRepo = await mkdtemp(join(tmpdir(), 've-seeds-v218-roles-'))
     tempDirs.push(upgradeDir, roleRepo)
@@ -1874,12 +1874,12 @@ describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): BASIS_STALE auto-rebase, A
     await writeFile(join(upgradeDir, CONSTITUTION_FILE), customConstitution, 'utf8')
 
     const upgraded = await ensureSeeds(upgradeDir)
-    expect(upgraded.seedVersion).toBe('2.22.0')
+    expect(upgraded.seedVersion).toBe('2.24.0')
     expect(upgraded.actions['04-compare-backprop.md']).toBe('upgraded')
     expect(upgraded.actions['02-team-workflow.md']).toBe('sidecar')
     expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(upgraded.sidecars).toContain('02-team-workflow.seed-v2.22.0.md')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(upgraded.sidecars).toContain('02-team-workflow.seed-v2.24.0.md')
+    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, '02-team-workflow.md'), 'utf8')).toBe(customWorkflow)
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
 
@@ -1892,7 +1892,7 @@ describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): BASIS_STALE auto-rebase, A
 
     const kickoff = await readFile(join(upgradeDir, '00-kickoff.md'), 'utf8')
     const spec = await readFile(join(upgradeDir, '01-prompt-spec.md'), 'utf8')
-    const workflow = await readFile(join(upgradeDir, '02-team-workflow.seed-v2.22.0.md'), 'utf8')
+    const workflow = await readFile(join(upgradeDir, '02-team-workflow.seed-v2.24.0.md'), 'utf8')
     const backprop = await readFile(join(upgradeDir, '04-compare-backprop.md'), 'utf8')
     const taskTemplate = await readFile(join(upgradeDir, 'templates/team-task-prompt.template.md'), 'utf8')
     const auditTemplate = await readFile(join(upgradeDir, 'templates/prompt-audit-team.template.md'), 'utf8')
@@ -1955,7 +1955,7 @@ describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): BASIS_STALE auto-rebase, A
 
 describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): terminal-round recheck READY closure (terminal_round_recheck_closed), mandatory /ve freeze + /ve run impl commands, and 2.18.0 -> 2.19.0 lossless upgrade', () => {
   it('enforces 2.19.0 terminal-round recheck closure across seeds, templates, role lessons (< 9216 B), bilingual READMEs, and lossless 2.18.0 -> 2.19.0 upgrade', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v219-upgrade-'))
     const roleRepo = await mkdtemp(join(tmpdir(), 've-seeds-v219-roles-'))
     tempDirs.push(upgradeDir, roleRepo)
@@ -1980,12 +1980,12 @@ describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): terminal-round recheck REA
     await writeFile(join(upgradeDir, CONSTITUTION_FILE), customConstitution, 'utf8')
 
     const upgraded = await ensureSeeds(upgradeDir)
-    expect(upgraded.seedVersion).toBe('2.22.0')
+    expect(upgraded.seedVersion).toBe('2.24.0')
     expect(upgraded.actions['01-prompt-spec.md']).toBe('upgraded')
     expect(upgraded.actions['templates/prompt-audit-team.template.md']).toBe('sidecar')
     expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(upgraded.sidecars).toContain('templates/prompt-audit-team.template.seed-v2.22.0.md')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(upgraded.sidecars).toContain('templates/prompt-audit-team.template.seed-v2.24.0.md')
+    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, 'templates/prompt-audit-team.template.md'), 'utf8')).toBe(customAuditTemplate)
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
 
@@ -1998,7 +1998,7 @@ describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): terminal-round recheck REA
 
     // 3. Cross-chain SSOT check: seeds, templates, role lessons, and root/package bilingual READMEs
     const spec = await readFile(join(upgradeDir, '01-prompt-spec.md'), 'utf8')
-    const auditTemplate = await readFile(join(upgradeDir, 'templates/prompt-audit-team.template.seed-v2.22.0.md'), 'utf8')
+    const auditTemplate = await readFile(join(upgradeDir, 'templates/prompt-audit-team.template.seed-v2.24.0.md'), 'utf8')
     const auditLessons = await readFile(join(roleRepo, '.memory/ve/roles/audit-lead/lessons.md'), 'utf8')
     const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
     const repoRoot = resolve(pkgRoot, '../../..')
@@ -2025,13 +2025,13 @@ describe('BUG_REPRO & DOC_AND_SEED_SENTINEL (2.19.0): terminal-round recheck REA
 
 describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.20.0): remove misleading regular stages 2/3/5 parenthetical while preserving Worker economy, post-finalize rework Worker reuse, and 2.19.0 -> 2.20.0 lossless upgrade', () => {
   it('enforces 2.20.0 zero residual parenthetical across seeds, templates, impl-lead lessons (< 9216 B), bilingual package READMEs, and lossless 2.19.0 -> 2.20.0 upgrade', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+    expect(SEED_VERSION).toBe('2.24.0')
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v220-upgrade-'))
     const roleRepo = await mkdtemp(join(tmpdir(), 've-seeds-v220-roles-'))
     tempDirs.push(upgradeDir, roleRepo)
 
     // 1. 2.19.0 -> 2.20.0 lossless upgrade: unmodified 02-team-workflow.md upgrades in place;
-    //    user-edited templates/team-task-prompt.template.md & CONSTITUTION.md preserved with .seed-v2.22.0.md sidecars
+    //    user-edited templates/team-task-prompt.template.md & CONSTITUTION.md preserved with .seed-v2.24.0.md sidecars
     const baseline = await ensureSeeds(upgradeDir, { seedVersion: '2.19.0' })
     expect(baseline.seedVersion).toBe('2.19.0')
     const oldWorkflowV219 = '# Simulated unmodified 2.19.0 team workflow\n'
@@ -2051,12 +2051,12 @@ describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.20.0): remove misl
     await writeFile(join(upgradeDir, CONSTITUTION_FILE), customConstitution, 'utf8')
 
     const upgraded = await ensureSeeds(upgradeDir)
-    expect(upgraded.seedVersion).toBe('2.22.0')
+    expect(upgraded.seedVersion).toBe('2.24.0')
     expect(upgraded.actions['02-team-workflow.md']).toBe('upgraded')
     expect(upgraded.actions['templates/team-task-prompt.template.md']).toBe('sidecar')
     expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(upgraded.sidecars).toContain('templates/team-task-prompt.template.seed-v2.22.0.md')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(upgraded.sidecars).toContain('templates/team-task-prompt.template.seed-v2.24.0.md')
+    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, 'templates/team-task-prompt.template.md'), 'utf8')).toBe(customTaskTemplate)
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
 
@@ -2067,7 +2067,7 @@ describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.20.0): remove misl
 
     // 3. BUG_REPRO & PRESERVATION across seeds, templates, role lessons, and package bilingual READMEs
     const workflow = await readFile(join(upgradeDir, '02-team-workflow.md'), 'utf8')
-    const taskTemplate = await readFile(join(upgradeDir, 'templates/team-task-prompt.template.seed-v2.22.0.md'), 'utf8')
+    const taskTemplate = await readFile(join(upgradeDir, 'templates/team-task-prompt.template.seed-v2.24.0.md'), 'utf8')
     const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
     const pkgReadmeEn = await readFile(join(pkgRoot, 'README.md'), 'utf8')
     const pkgReadmeZh = await readFile(join(pkgRoot, 'README.zh.md'), 'utf8')
@@ -2089,22 +2089,22 @@ describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.20.0): remove misl
     ] as const) {
       expect(content, `${name} must not contain regular stages 2/3/5`).not.toContain('regular stages 2/3/5')
       expect(content, `${name} must not contain prefer returning to original Worker`).not.toContain('prefer returning to original Worker')
-      expect(content, `${name} must mirror 2.22.0 dual-objective Worker redline`).toContain(
+      expect(content, `${name} must mirror 2.24.0 dual-objective Worker redline`).toContain(
         '- Balance Worker count and wall-clock time (minimize Worker count, maximize time utilization): keep strongly dependent, small-scope, or simple tasks in a single Worker (NEVER force-split into multi-wave serial Workers), and ALWAYS parallelize extra-long or independent disjoint-scope tasks across multiple Workers instead of degenerating into a single serial Worker.',
       )
     }
   })
 })
 
-describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.22.0): dual-objective Worker balance, 4-rule post-finalize rework closure, verbatim mirrors, and 2.20.0 -> 2.22.0 lossless upgrade', () => {
-  it('enforces 2.22.0 dual-objective Worker balance, section-sliced Oracle 2-5 rework constraints across all carriers, placeholder hygiene, < 9216 B impl-lead lessons budget, and 2.20.0 -> 2.22.0 lossless upgrade', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.24.0): dual-objective Worker balance, 4-rule post-finalize rework closure, verbatim mirrors, and 2.20.0 -> 2.24.0 lossless upgrade', () => {
+  it('enforces 2.24.0 dual-objective Worker balance, section-sliced Oracle 2-5 rework constraints across all carriers, placeholder hygiene, < 9216 B impl-lead lessons budget, and 2.20.0 -> 2.24.0 lossless upgrade', async () => {
+    expect(SEED_VERSION).toBe('2.24.0')
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v221-upgrade-'))
     const roleRepo = await mkdtemp(join(tmpdir(), 've-seeds-v221-roles-'))
     tempDirs.push(upgradeDir, roleRepo)
 
-    // 1. 2.20.0 -> 2.22.0 lossless upgrade: unmodified 02-team-workflow.md upgrades in place;
-    //    user-edited templates/team-task-prompt.template.md & CONSTITUTION.md preserved with .seed-v2.22.0.md sidecars
+    // 1. 2.20.0 -> 2.24.0 lossless upgrade: unmodified 02-team-workflow.md upgrades in place;
+    //    user-edited templates/team-task-prompt.template.md & CONSTITUTION.md preserved with .seed-v2.24.0.md sidecars
     const baseline = await ensureSeeds(upgradeDir, { seedVersion: '2.20.0' })
     expect(baseline.seedVersion).toBe('2.20.0')
     const oldWorkflowV220 = '# Simulated unmodified 2.20.0 team workflow\n'
@@ -2118,18 +2118,18 @@ describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.22.0): dual-object
         'utf8',
       )
     }
-    const customTaskTemplate = '# Custom task template preserved across 2.20.0 -> 2.22.0\n'
-    const customConstitution = '# Custom constitution preserved across 2.20.0 -> 2.22.0\n'
+    const customTaskTemplate = '# Custom task template preserved across 2.20.0 -> 2.24.0\n'
+    const customConstitution = '# Custom constitution preserved across 2.20.0 -> 2.24.0\n'
     await writeFile(join(upgradeDir, 'templates/team-task-prompt.template.md'), customTaskTemplate, 'utf8')
     await writeFile(join(upgradeDir, CONSTITUTION_FILE), customConstitution, 'utf8')
 
     const upgraded = await ensureSeeds(upgradeDir)
-    expect(upgraded.seedVersion).toBe('2.22.0')
+    expect(upgraded.seedVersion).toBe('2.24.0')
     expect(upgraded.actions['02-team-workflow.md']).toBe('upgraded')
     expect(upgraded.actions['templates/team-task-prompt.template.md']).toBe('sidecar')
     expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(upgraded.sidecars).toContain('templates/team-task-prompt.template.seed-v2.22.0.md')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(upgraded.sidecars).toContain('templates/team-task-prompt.template.seed-v2.24.0.md')
+    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, 'templates/team-task-prompt.template.md'), 'utf8')).toBe(customTaskTemplate)
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
 
@@ -2140,7 +2140,7 @@ describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.22.0): dual-object
 
     // 3. Load all carriers (seeds, templates, lessons, bilingual package/root READMEs, and SDK impl snapshot)
     const workflow = await readFile(join(upgradeDir, '02-team-workflow.md'), 'utf8')
-    const taskTemplate = await readFile(join(upgradeDir, 'templates/team-task-prompt.template.seed-v2.22.0.md'), 'utf8')
+    const taskTemplate = await readFile(join(upgradeDir, 'templates/team-task-prompt.template.seed-v2.24.0.md'), 'utf8')
     const pkgRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
     const repoRoot = resolve(pkgRoot, '../../..')
     const pkgReadmeEn = await readFile(join(pkgRoot, 'README.md'), 'utf8')
@@ -2286,13 +2286,13 @@ describe('BUG_REPRO & PRESERVATION & DOC_AND_SEED_SENTINEL (2.22.0): dual-object
   })
 })
 
-describe('VE 2.22.0: tool-call-level Pass 1/2 separation, Pass 3 bidirectional cross-examination, and 10 KiB role lessons budget', () => {
-  it('enforces 2.22.0 Pass 1/2/3 protocol across all carriers, 10 KiB/9 KiB constants, < 9216 B bundled role lessons, 3-role verbatim README mirrors, and lossless 2.21.0 -> 2.22.0 upgrade', async () => {
-    expect(SEED_VERSION).toBe('2.22.0')
+describe('VE 2.24.0: tool-call-level Pass 1/2 separation, Pass 3 bidirectional cross-examination, and 10 KiB role lessons budget', () => {
+  it('enforces 2.24.0 Pass 1/2/3 protocol across all carriers, 10 KiB/9 KiB constants, < 9216 B bundled role lessons, 3-role verbatim README mirrors, and lossless 2.21.0 -> 2.24.0 upgrade', async () => {
+    expect(SEED_VERSION).toBe('2.24.0')
     expect(MAX_ROLE_LESSONS_INJECT_BYTES).toBe(10240)
     expect(ROLE_LESSONS_WARN_BYTES).toBe(9216)
 
-    // 1. Lossless 2.21.0 -> 2.22.0 upgrade (unmodified upgraded in place, user-edited + CONSTITUTION sidecared)
+    // 1. Lossless 2.21.0 -> 2.24.0 upgrade (unmodified upgraded in place, user-edited + CONSTITUTION sidecared)
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v222-upgrade-'))
     const roleRepo = await mkdtemp(join(tmpdir(), 've-seeds-v222-roles-'))
     tempDirs.push(upgradeDir, roleRepo)
@@ -2313,12 +2313,12 @@ describe('VE 2.22.0: tool-call-level Pass 1/2 separation, Pass 3 bidirectional c
     await writeFile(join(upgradeDir, CONSTITUTION_FILE), '# user constitution\n', 'utf8')
 
     const upgraded = await ensureSeeds(upgradeDir)
-    expect(upgraded.seedVersion).toBe('2.22.0')
+    expect(upgraded.seedVersion).toBe('2.24.0')
     expect(upgraded.actions['01-prompt-spec.md']).toBe('upgraded')
     expect(upgraded.actions['02-team-workflow.md']).toBe('sidecar')
     expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(upgraded.sidecars).toContain('02-team-workflow.seed-v2.22.0.md')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.22.0.md')
+    expect(upgraded.sidecars).toContain('02-team-workflow.seed-v2.24.0.md')
+    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.24.0.md')
     expect(await readFile(join(upgradeDir, '02-team-workflow.md'), 'utf8')).toBe('# user edited workflow\n')
     expect(await readFile(join(upgradeDir, CONSTITUTION_FILE), 'utf8')).toBe('# user constitution\n')
 
@@ -2337,7 +2337,7 @@ describe('VE 2.22.0: tool-call-level Pass 1/2 separation, Pass 3 bidirectional c
     }
 
     // 3. Pass 1/2/3 tool-call-level enforcement across all seeds, templates, and impl/audit role lessons
-    const workflow = await readFile(join(upgradeDir, '02-team-workflow.seed-v2.22.0.md'), 'utf8')
+    const workflow = await readFile(join(upgradeDir, '02-team-workflow.seed-v2.24.0.md'), 'utf8')
     const spec = await readFile(join(upgradeDir, '01-prompt-spec.md'), 'utf8')
     const backprop = await readFile(join(upgradeDir, '04-compare-backprop.md'), 'utf8')
     const taskTemplate = await readFile(join(upgradeDir, 'templates/team-task-prompt.template.md'), 'utf8')

@@ -18,8 +18,11 @@
   en: 1b3ee57af6f6c1b0
   zh: 82e9a2fb12f8166c
 /deepseek-ai-dsh-voice-edge/endpoints:
-  en: 4a7fc4e05339183b
-  zh: 724b96d86eed0e03
+  en: 8cea4c1bd8247272
+  zh: 75a56cc2e68fc41c
+/deepseek-ai-dsh-voice-edge/endpoints/bridged-wait-agent-settlement-wake:
+  en: 30a3dfecf37188dc
+  zh: 61d7dee3d546033c
 /deepseek-ai-dsh-voice-edge/session-events:
   en: e7dfb670d22da983
   zh: ab09e22bf5ad0be9

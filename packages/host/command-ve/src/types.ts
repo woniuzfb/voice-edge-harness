@@ -294,6 +294,41 @@ export interface ManifestStageGateRecord {
   readonly dual_review_ids: readonly string[]
 }
 
+/** Allowed subagent delegation or wait tool names tracked by `subagent_failure_guard`. */
+export type SubagentFailureToolName = 'subagent' | 'subagent_fork' | 'send_message' | 'wait_agent'
+
+/** One recorded subagent invocation failure event inside `subagent_failure_guard.events[]`. */
+export interface SubagentFailureEvent {
+  /** ISO-8601 timestamp when the subagent invocation failed. */
+  readonly occurred_at: string
+  /** Workflow stage where the failure occurred. */
+  readonly stage: WorkflowStageId
+  /** Target subagent role or identifier. */
+  readonly agent_role: string
+  /** Failing subagent delegation or wait tool name. */
+  readonly tool_name: SubagentFailureToolName
+  /** Concise summary of the failure error. */
+  readonly error_summary: string
+}
+
+/** Consecutive subagent failure circuit-breaker state recorded in `manifest.json`. */
+export interface SubagentFailureGuard {
+  /** Count of consecutive subagent invocation failures. */
+  readonly consecutive_failures: number
+  /** Consecutive-failure threshold that trips the circuit breaker (integer >= 2). */
+  readonly threshold: number
+  /** Whether the consecutive-failure circuit breaker has tripped. */
+  readonly tripped: boolean
+  /** Workflow stage at which execution halted when tripped, or `null`. */
+  readonly halted_at_stage: WorkflowStageId | null
+  /** Whether current progress and consecutive failure details were reported to the user. */
+  readonly progress_reported_to_user: boolean
+  /** Most recent subagent failure error summary, or `null`. */
+  readonly last_error: string | null
+  /** Chronological list of recorded consecutive failure events. */
+  readonly events: readonly SubagentFailureEvent[]
+}
+
 /** Full Schema v2 run manifest structure. */
 export interface RunManifest {
   /** Manifest schema version (fixed at 2). */
@@ -382,6 +417,8 @@ export interface RunManifest {
   readonly dual_reviews?: readonly ManifestDualReviewRecord[]
   /** Optional stage-level gate records enforcing sequential workflow progression. */
   readonly stage_gates?: readonly ManifestStageGateRecord[]
+  /** Optional consecutive subagent failure circuit-breaker state. */
+  readonly subagent_failure_guard?: SubagentFailureGuard
 }
 
 /** Validated Schema v2 run manifest structure matching `manifest.schema.json` granularity. */
@@ -447,6 +484,8 @@ export interface ValidatedRunManifest {
   readonly dual_reviews?: readonly ManifestDualReviewRecord[]
   /** Optional stage-level gate records enforcing sequential workflow progression. */
   readonly stage_gates?: readonly ManifestStageGateRecord[]
+  /** Optional consecutive subagent failure circuit-breaker state. */
+  readonly subagent_failure_guard?: SubagentFailureGuard
 }
 
 /** Minimal structural manifest subset required by `validateManifestTransition`. */
@@ -454,6 +493,21 @@ export type ManifestTransitionInput = Pick<
   RunManifest,
   'status' | 'selected_candidate' | 'final_outcome' | 'evidence_waiver_signed'
 > & {
+  /** Optional run lifecycle state (`active` runs return early after T1/T2 checks). */
+  readonly lifecycle_state?: 'active' | 'finalized'
+  /** Optional stage-level gate records validated for monotonic progression and halt constraints. */
+  readonly stage_gates?: readonly ManifestStageGateRecord[]
+  /** Optional consecutive subagent failure circuit-breaker state. */
+  readonly subagent_failure_guard?: SubagentFailureGuard
+  /** Optional attempt records carrying `attempt_id` and `candidate` for T3 cross-reference checks. */
+  readonly attempts?: readonly {
+    /** Unique attempt identifier. */
+    readonly attempt_id?: string
+    /** Candidate label produced by this attempt. */
+    readonly candidate?: CandidateKind
+  }[]
+  /** Optional selected attempt identifier for T3 cross-reference checks. */
+  readonly selected_attempt_id?: string | null
   /** Comparison records carrying optional `evidence_gap` and `verdict` fields. */
   readonly comparisons: readonly {
     /** Whether a required accident evidence gap remains. */
@@ -481,6 +535,8 @@ export interface StateMachineInput {
   readonly evidence_waiver_signed?: boolean | undefined
   /** Comparison verdict if a comparison occurred. */
   readonly verdict?: ComparisonVerdict | undefined
+  /** Whether `subagent_failure_guard` has tripped (forbids finalizing the run). */
+  readonly subagent_failure_tripped?: boolean | undefined
 }
 
 /** Outcome of state machine transition validation. */
@@ -1046,7 +1102,7 @@ export type ArtifactKind =
   | 'external_review'
 
 /** Owning agent role responsible for fixing a repo-local VE artifact issue in place. */
-export type ArtifactOwnerRole = 'team_lead' | 'foreman' | 'audit_team_lead'
+export type ArtifactOwnerRole = 'impl-lead' | 'foreman' | 'audit-lead'
 
 /** One structured validation issue discovered in a repo-local VE artifact. */
 export interface ArtifactValidationIssue {

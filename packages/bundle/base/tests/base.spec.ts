@@ -34,7 +34,15 @@ describe('dsh-base bundle', () => {
     expect(rows.some(row => row.id === 'agent-loop')).toBe(true)
     expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBeUndefined()
     expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toEqual({
-      __jsExpr: "process.env.DSH_TELEMETRY_MODE || 'FEEDBACK_ONLY'",
+      __jsExpr: "process.env.DSH_TELEMETRY_MODE || 'DISABLED'",
+    })
+    expect((rows.find(row => row.id === 'session-telemetry-otel')?.config?.['exporter'] as Record<string, unknown> | undefined)?.['url']).toEqual({
+      __jsExpr: 'process.env.DSH_TELEMETRY_OTLP_URL',
+    })
+    expect(rows.find(row => row.id === 'session-log-deepseek')?.config).toEqual({ enabled: false })
+    expect(rows.find(row => row.id === 'plugin-package-inventory-deepseek')).toEqual({
+      id: 'plugin-package-inventory-deepseek',
+      name: '@deepseek-ai/dsh-plugin-package-inventory-deepseek',
     })
     expect(rows.find(row => row.id === 'hmr')).toMatchObject({
       config: { root: [] },

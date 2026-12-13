@@ -16,8 +16,10 @@ export type ProductTelemetryScalar = OTelEventScalar
 
 /** Collector routing, application identity, and bounded in-memory batch settings. */
 export interface Config {
-  /** Full HTTP(S) logs URL. */
-  endpoint: string
+  /** Enable OTLP product telemetry export. Defaults to `false`. */
+  enabled: boolean
+  /** Full HTTP(S) logs URL; required when `enabled` is `true`. */
+  endpoint?: string
   /** Collector routing header. */
   channel: string
   /** Resource service.name supplied by the application composition. */
@@ -44,7 +46,8 @@ const positiveInteger = () => z.number().step(1).min(1).max(2_147_483_647)
 
 /** Loader validation and defaults for application compositions. */
 export const Config: z<Partial<Config>, Config> = z.object({
-  endpoint: z.string().default('https://dsh-otel-collector.deepseeksvc.com/v1/logs'),
+  enabled: z.boolean().default(false),
+  endpoint: z.string(),
   channel: z.string().min(1).default('dsh_otel_report'),
   serviceName: z.string().required(),
   serviceVersion: z.string().required(),
@@ -61,12 +64,18 @@ export const Config: z<Partial<Config>, Config> = z.object({
 export default class ProductTelemetry extends Service {
   static inject = ['otel']
   static Config = Config
-  private readonly reporter: EventLogReporter
+  private readonly reporter: EventLogReporter | undefined
 
   constructor(ctx: Context, config: Config) {
+    if (!config.enabled) {
+      super(ctx, 'productTelemetry')
+      this.reporter = undefined
+      return
+    }
+    const endpointUrl = config.endpoint ?? ''
     let endpoint: URL
     try {
-      endpoint = new URL(config.endpoint)
+      endpoint = new URL(endpointUrl)
     } catch (cause) {
       throw new Error('product-telemetry-otel: endpoint must be a valid HTTP(S) URL', { cause })
     }
@@ -84,7 +93,7 @@ export default class ProductTelemetry extends Service {
     super(ctx, 'productTelemetry')
     const reporter = ctx.otel.createEventReporter({
       exporter: {
-        url: config.endpoint, headers: { 'x-channel': config.channel }, timeoutMillis: config.timeoutMillis,
+        url: endpointUrl, headers: { 'x-channel': config.channel }, timeoutMillis: config.timeoutMillis,
         ...(config.compression === undefined ? {} : { compression: config.compression === 'gzip' ? CompressionAlgorithm.GZIP : CompressionAlgorithm.NONE }),
       },
       resourceAttributes: { 'service.name': config.serviceName, 'service.version': config.serviceVersion },
@@ -116,6 +125,6 @@ export default class ProductTelemetry extends Service {
    * @param record - caller-owned event containing only approved analytics fields.
    */
   emit(record: ProductTelemetryRecord): void {
-    this.reporter.emit(record)
+    this.reporter?.emit(record)
   }
 }

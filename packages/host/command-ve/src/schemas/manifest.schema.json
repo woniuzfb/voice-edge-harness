@@ -400,6 +400,106 @@
           }
         }
       }
+    },
+    "subagent_failure_guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "consecutive_failures",
+        "threshold",
+        "tripped",
+        "halted_at_stage",
+        "progress_reported_to_user",
+        "last_error",
+        "events"
+      ],
+      "properties": {
+        "consecutive_failures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "threshold": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "tripped": {
+          "type": "boolean"
+        },
+        "halted_at_stage": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "enum": [
+                "stage_0",
+                "stage_1_milestone_a",
+                "stage_2_milestone_b",
+                "stage_3_pre_pass",
+                "stage_4_compare",
+                "stage_5_rework",
+                "stage_6_finalize"
+              ]
+            }
+          ]
+        },
+        "progress_reported_to_user": {
+          "type": "boolean"
+        },
+        "last_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "occurred_at",
+              "stage",
+              "agent_role",
+              "tool_name",
+              "error_summary"
+            ],
+            "properties": {
+              "occurred_at": {
+                "type": "string",
+                "minLength": 1
+              },
+              "stage": {
+                "enum": [
+                  "stage_0",
+                  "stage_1_milestone_a",
+                  "stage_2_milestone_b",
+                  "stage_3_pre_pass",
+                  "stage_4_compare",
+                  "stage_5_rework",
+                  "stage_6_finalize"
+                ]
+              },
+              "agent_role": {
+                "type": "string",
+                "minLength": 1
+              },
+              "tool_name": {
+                "enum": [
+                  "subagent",
+                  "subagent_fork",
+                  "send_message",
+                  "wait_agent"
+                ]
+              },
+              "error_summary": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

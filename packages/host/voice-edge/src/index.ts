@@ -24,7 +24,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, MessageId, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import { normalizeSessionTitle } from '@deepseek-ai/dsh-session-title'
@@ -143,6 +143,8 @@ interface Conversation {
    * content) and the last step text becomes the title at finish.
    */
   titleTurn?: { text: string } | undefined
+  /** Ids of `nextTurn` settlement messages already surfaced to `wait_agent` on this conversation. */
+  reportedNextTurnIds: Set<MessageId>
   touched: number
 }
 
@@ -165,6 +167,67 @@ class HttpError extends Error {
 const DEFAULT_TITLE = 'voice-edge'
 /** UTF-8 byte budget for generated titles; Continue asks the model for 3-4 words. */
 const TITLE_MAX_BYTES = 200
+
+/** Internal abort reason signaling `wait_agent` woke on a bridged `nextTurn` subagent settlement. */
+const WAKE_ON_SETTLEMENT = Symbol('voice-edge:wake-on-settlement')
+const WAIT_AGENT_TOOL_NAME = 'wait_agent'
+const WAIT_AGENT_MIN_TIMEOUT_MS = 10_000
+const WAIT_AGENT_MAX_TIMEOUT_MS = 3_600_000
+const WAIT_AGENT_WOKE_TEXT = '{"timedOut":false}'
+
+/**
+ * Check whether raw `wait_agent` arguments carry an omitted or valid
+ * `timeout_ms` (`[10_000, 3_600_000]` safe integer). Invalid arguments return
+ * `false` so the underlying tool reports `WAIT_INVALID_TIMEOUT`.
+ */
+function hasValidWaitAgentTimeout(rawArgs: JsonValue): boolean {
+  let parsed: unknown = rawArgs
+  if (typeof rawArgs === 'string') {
+    if (rawArgs === '') return true
+    try {
+      parsed = JSON.parse(rawArgs)
+    } catch {
+      return false
+    }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return false
+  }
+  const timeoutMs = (parsed as Record<string, unknown>)['timeout_ms']
+  if (timeoutMs === undefined) return true
+  return (
+    typeof timeoutMs === 'number'
+    && Number.isSafeInteger(timeoutMs)
+    && timeoutMs >= WAIT_AGENT_MIN_TIMEOUT_MS
+    && timeoutMs <= WAIT_AGENT_MAX_TIMEOUT_MS
+  )
+}
+
+/**
+ * Prune stale ids from `reportedNextTurnIds` against live `nextTurn` entries
+ * and record any newly arrived `subagent-settled` messages. Returns `true`
+ * when at least one unreported settlement message was found.
+ */
+function consumeUnreportedNextTurnSettlements(convo: Conversation): boolean {
+  const pending = convo.agent.inbox.nextTurn
+  if (convo.reportedNextTurnIds.size > 0) {
+    const liveIds = new Set(pending.map(msg => msg.id))
+    for (const id of convo.reportedNextTurnIds) {
+      if (!liveIds.has(id)) convo.reportedNextTurnIds.delete(id)
+    }
+  }
+  let found = false
+  for (const msg of pending) {
+    if (
+      (msg.source as { readonly kind?: string } | undefined)?.kind === 'subagent-settled'
+      && !convo.reportedNextTurnIds.has(msg.id)
+    ) {
+      convo.reportedNextTurnIds.add(msg.id)
+      found = true
+    }
+  }
+  return found
+}
 
 /**
  * Continue's generateTitle request rides the same conversation as an ordinary
@@ -693,6 +756,7 @@ export function apply(ctx: Context, config: Config): void {
           activeTools: 0,
           disposed: false,
           abortController: new AbortController(),
+          reportedNextTurnIds: new Set(),
           touched: Date.now(),
         }
       }
@@ -775,6 +839,7 @@ export function apply(ctx: Context, config: Config): void {
       activeTools: 0,
       disposed: false,
       abortController: new AbortController(),
+      reportedNextTurnIds: new Set(),
       touched: Date.now(),
     }
   }
@@ -1105,31 +1170,61 @@ export function apply(ctx: Context, config: Config): void {
     } else {
       convo.abortController.signal.addEventListener('abort', onConvoAbort, { once: true })
     }
-    pluginAbort.signal.addEventListener('abort', onPluginAbort, { once: true })
+    if (pluginAbort.signal.aborted) {
+      onPluginAbort()
+    } else {
+      pluginAbort.signal.addEventListener('abort', onPluginAbort, { once: true })
+    }
     if (res.destroyed && !res.writableEnded) {
       onClose()
     } else {
       res.once('close', onClose)
     }
 
-    const timer = setTimeout(() => {
-      if (!controller.signal.aborted) {
-        controller.abort(new Error(`voice-edge: tool ${toolName} timed out after ${String(config.toolTimeoutMs)}ms`))
-      }
-    }, config.toolTimeoutMs)
-
-    const batchInput = {
-      calls: [{
-        type: 'tool-call' as const,
-        id: ToolCallId(callId),
-        name: toolName,
-        arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs),
-      }],
-      agent: convo.agent,
-      signal: controller.signal,
-    }
+    const watchNextTurnSettlement = (
+      toolName === WAIT_AGENT_TOOL_NAME
+      && ctx.tools.get(WAIT_AGENT_TOOL_NAME, convo.agent) !== undefined
+      && hasValidWaitAgentTimeout(rawArgs)
+    )
+    let offInbox: (() => void) | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
 
     try {
+      if (watchNextTurnSettlement && !controller.signal.aborted) {
+        offInbox = ctx.on('agent/inbox/inserted', ({ agent: recipient }) => {
+          if (recipient === convo.agent && !controller.signal.aborted && consumeUnreportedNextTurnSettlements(convo)) {
+            controller.abort(WAKE_ON_SETTLEMENT)
+          }
+        })
+        if (consumeUnreportedNextTurnSettlements(convo)) {
+          convo.agent.session.append('voice-edge/tool-result', {
+            callId,
+            name: toolName,
+            isError: false,
+            text: WAIT_AGENT_WOKE_TEXT,
+            durationMs: Date.now() - started,
+          })
+          return { isError: false, text: WAIT_AGENT_WOKE_TEXT }
+        }
+      }
+
+      timer = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          controller.abort(new Error(`voice-edge: tool ${toolName} timed out after ${String(config.toolTimeoutMs)}ms`))
+        }
+      }, config.toolTimeoutMs)
+
+      const batchInput = {
+        calls: [{
+          type: 'tool-call' as const,
+          id: ToolCallId(callId),
+          name: toolName,
+          arguments: typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs),
+        }],
+        agent: convo.agent,
+        signal: controller.signal,
+      }
+
       let batch
       try {
         batch = await ctx.tools.execute(batchInput)
@@ -1147,18 +1242,30 @@ export function apply(ctx: Context, config: Config): void {
       if (isConversationDisposed(convo)) {
         throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
       }
-      const text = flattenContent(outcome.content)
+      const wokeOnSettlement = controller.signal.aborted && controller.signal.reason === WAKE_ON_SETTLEMENT
+      const isError = wokeOnSettlement ? false : outcome.isError
+      const text = wokeOnSettlement ? WAIT_AGENT_WOKE_TEXT : flattenContent(outcome.content)
       convo.agent.session.append('voice-edge/tool-result', {
         callId,
         name: toolName,
-        isError: outcome.isError,
+        isError,
         text,
         durationMs: Date.now() - started,
       })
-      return { isError: outcome.isError, text }
+      return { isError, text }
     } catch (error) {
       if (isConversationDisposed(convo)) {
         throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
+      }
+      if (controller.signal.aborted && controller.signal.reason === WAKE_ON_SETTLEMENT) {
+        convo.agent.session.append('voice-edge/tool-result', {
+          callId,
+          name: toolName,
+          isError: false,
+          text: WAIT_AGENT_WOKE_TEXT,
+          durationMs: Date.now() - started,
+        })
+        return { isError: false, text: WAIT_AGENT_WOKE_TEXT }
       }
       convo.agent.session.append('voice-edge/tool-result', {
         callId,
@@ -1169,7 +1276,8 @@ export function apply(ctx: Context, config: Config): void {
       })
       throw error
     } finally {
-      clearTimeout(timer)
+      if (timer !== undefined) clearTimeout(timer)
+      offInbox?.()
       convo.abortController.signal.removeEventListener('abort', onConvoAbort)
       pluginAbort.signal.removeEventListener('abort', onPluginAbort)
       res.off('close', onClose)

@@ -46,6 +46,10 @@ All endpoints live under `config.path` (default `/api/voice-edge`), require `Aut
 
 Ack fields on success: `conversation_key`, `harness_session_id` (diagnostic), `synced`, `sequence`. Failures return `{ synced: false, error: { message, type } }` with an HTTP status. `type` values the client cannot deliver (`voice-edge/tool-call`, `voice-edge/tool-result`, unknowns) fail with `unsupported_event` (400).
 
+### Bridged `wait_agent` settlement wake
+
+Because a mirrored conversation's Harness agent never starts an agent loop, its status stays `idle` and natural subagent completion notifications (`source.kind === 'subagent-settled'`) land in `agent.inbox.nextTurn` rather than `nextStep`. When `/tool/execute` runs a registered `wait_agent` with valid arguments (`timeout_ms` omitted or an integer in `[10_000, 3_600_000]` ms, passed through unchanged without a 45s cap — note that total wait duration is still bounded by the outer `toolTimeoutMs`, default `120_000` ms), the bridge watches `agent/inbox/inserted` and scans `agent.inbox.nextTurn` against a per-conversation deduplication cursor (`reportedNextTurnIds`). Unreported settlement notifications wake `wait_agent` immediately with `{"timedOut":false}` (recording the matching `voice-edge/tool-call` / `voice-edge/tool-result` pair) without consuming inbox messages, while preserving per-conversation serial execution (`convo.chain`) and native timeout semantics.
+
 -----
 
 <a id="session-events"></a>

@@ -3947,8 +3947,10 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.content).toContain('pre-run non-mutating read-only baseline checks locked in the draft DoD')
     expect(revisable.content).toContain('does NOT violate anti-recursion')
     expect(revisable.content).toContain('NOT_RUN_SIDE_EFFECT')
-    expect(revisable.content).toContain('state.json -> open_blockers')
-    expect(revisable.content).toContain('stop_reason: "human_architecture_decision"')
+    expect(revisable.content).toContain('NEVER write `state.json -> open_blockers` or emit `stop_reason: "human_architecture_decision"` to halt and ask the user')
+    expect(revisable.content).toContain('lock targeted-gate and explicit baseline-delta/exemption criteria')
+    expect(revisable.content).toContain('For Gate 1 placeholder compliance, fill or remove every real template placeholder')
+    expect(revisable.content).toContain('STRICTLY FORBIDDEN for Audit Lead to emit')
     expect(revisable.content).toContain('is_final_handoff: true')
     expect(revisable.content).not.toMatch(/before closure/iu)
     expect(revisable.content).not.toContain('CURATION REQUIRED')
@@ -4624,5 +4626,95 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
 
     // Suppress unused variable warning for v3State
     expect(v3State.revision).toBe(3)
+  })
+
+  it('BUG_REPRO & PRESERVATION (Gate 1 precision): handles backslash escapes, inline ellipsis, bilateral numeric comparisons, HTML5/protocol tokens, and fail-closed unclosed fences', () => {
+    // 1. Odd backslash escape passes; even backslash escape fails closed
+    const oddEscaped = String.raw`Prose literal \<placeholder> and \<示例槽位> and \\\<escaped> are allowed.`
+    expect(findUnresolvedPlaceholders(oddEscaped)).toEqual([])
+
+    const evenEscaped = String.raw`Double backslash \\<placeholder> and \\\\<待定目标> remain blocked.`
+    expect(findUnresolvedPlaceholders(evenEscaped).map(h => h.token)).toEqual(['<placeholder>', '<待定目标>'])
+
+    // 2. Inline code literal ellipsis passes while real range/enum slots remain blocked
+    const inlineEllipsis = 'Gate 1 error format is `Gate 1 failed: unresolved <...> placeholder remains in draft`.'
+    expect(findUnresolvedPlaceholders(inlineEllipsis)).toEqual([])
+
+    const inlineRangeSlots = 'Keep blocking `<00..04 / templates>`, `<1..5>`, and `<stage_1..stage_2>`.'
+    expect(findUnresolvedPlaceholders(inlineRangeSlots).map(h => h.token)).toEqual([
+      '<00..04 / templates>',
+      '<1..5>',
+      '<stage_1..stage_2>',
+    ])
+
+    // 3. Strict bilateral spaceless numeric comparisons pass (including Chinese connectors);
+    //    numeric-looking placeholders and placeholder keywords remain fail-closed
+    const bilateralComparisons = [
+      '当 x<10 且 y>5 时触发告警，或在 a[0]<10.5 && b(1)>=-2 时回退。',
+      '范围条件 count<100 或 limit>20 且 x<10 && todoList>0 合法，返回 Promise<UnresolvedPlaceholderHit> 也合法。',
+    ].join('\n')
+    expect(findUnresolvedPlaceholders(bilateralComparisons)).toEqual([])
+
+    const blockedNumericLike = [
+      '未定目标：<1. 未定目标>',
+      '混入占位词：x<10 待定 y>5',
+      '英文占位词：<100ms timeout placeholder>',
+      '英文 TODO：x<10 TODO y>5',
+      '英文 TBD：x<10 TBD y>5',
+    ].join('\n')
+    expect(findUnresolvedPlaceholders(blockedNumericLike).map(h => h.token)).toEqual([
+      '<1. 未定目标>',
+      '<10 待定 y>',
+      '<100ms timeout placeholder>',
+      '<10 TODO y>',
+      '<10 TBD y>',
+    ])
+
+    // 4. Expanded safe HTML5 tags & high-specificity VE runtime protocol tokens pass;
+    //    short ambiguous tokens (<N>, <n>, <ts>, <repo>) remain blocked
+    const allowedTokens = [
+      '<section><header><nav><main><article><aside><footer><form><label><input type="text"><button><select><option><textarea>',
+      'Protocol vars: <review_id> <task_slug> <draft_dir>',
+    ].join('\n')
+    expect(findUnresolvedPlaceholders(allowedTokens)).toEqual([])
+
+    const blockedShortTokens = 'Short tokens in prose: <N> <n> <ts> <repo>'
+    expect(findUnresolvedPlaceholders(blockedShortTokens).map(h => h.token)).toEqual([
+      '<N>',
+      '<n>',
+      '<ts>',
+      '<repo>',
+    ])
+
+    // 5. Unclosed fenced code block fails closed (both standalone and inside legacy contract shell)
+    const unclosedFence = [
+      '```ts',
+      'const example = 1',
+      '<待定实现细节>',
+    ].join('\n')
+    expect(findUnresolvedPlaceholders(unclosedFence).map(h => h.token)).toEqual(['<待定实现细节>'])
+
+    const legacyShellWithUnclosedInnerFence = [
+      '## 一、Team Lead 执行任务契约',
+      '````markdown',
+      '正文内容',
+      '```ts',
+      '<壳内未闭合围栏后的待定槽位>',
+      '````',
+    ].join('\n')
+    expect(findUnresolvedPlaceholders(legacyShellWithUnclosedInnerFence).map(h => h.token)).toEqual([
+      '<壳内未闭合围栏后的待定槽位>',
+    ])
+
+    // I1-T3: Nested placeholder words inside generic type syntax are intercepted by Gate 1
+    const nestedGenericPlaceholders = [
+      'Type signature in prose: Array<Foo | TBD>',
+      'Map type in prose: Record<string, TODO>',
+      'Valid generic remains allowed: Promise<string>',
+    ].join('\n')
+    expect(findUnresolvedPlaceholders(nestedGenericPlaceholders).map(h => h.token)).toEqual([
+      '<Foo | TBD>',
+      '<string, TODO>',
+    ])
   })
 })

@@ -53,7 +53,7 @@ async function collector(statuses = [200]) {
 }
 
 function config(endpoint: string, overrides: Partial<Config> = {}): Config {
-  return Config({ endpoint, serviceName: 'synthetic-test', serviceVersion: '1', scheduledDelayMillis: 60_000, ...overrides })
+  return Config({ enabled: true, endpoint, serviceName: 'synthetic-test', serviceVersion: '1', scheduledDelayMillis: 60_000, ...overrides })
 }
 
 function context() {
@@ -230,4 +230,29 @@ it('drains the dependent product channel when the shared OTel plugin unloads', a
   expect(ctx.get('otel')).toBeUndefined()
   expect(ctx.get('productTelemetry')).toBeUndefined()
   expect(target.captures).toHaveLength(1)
+})
+
+describe('default-off product telemetry', () => {
+  it('defaults to disabled with no deepseeksvc.com endpoint fallback and initializes no OTel reporter', async () => {
+    const parsed = Config({ serviceName: 'synthetic-test', serviceVersion: '1' })
+    expect(parsed.enabled).toBe(false)
+    expect(parsed.endpoint).toBeUndefined()
+
+    const ctx = context()
+    await ctx.fiber.await()
+    const createEventReporter = vi.spyOn(ctx.otel, 'createEventReporter')
+    const fiber = await ctx.plugin(ProductTelemetry, parsed)
+    expect(ctx.productTelemetry).toBeDefined()
+    expect(createEventReporter).not.toHaveBeenCalled()
+    expect(() => { ctx.productTelemetry.emit(event) }).not.toThrow()
+    await fiber.dispose()
+    expect(createEventReporter).not.toHaveBeenCalled()
+  })
+
+  it('rejects missing endpoint only when enabled is true', () => {
+    const ctx = context()
+    expect(() => new ProductTelemetry(ctx, Config({ enabled: true, serviceName: 'synthetic-test', serviceVersion: '1' })))
+      .toThrow('product-telemetry-otel: endpoint must be a valid HTTP(S) URL')
+    expect(ctx.get('productTelemetry')).toBeUndefined()
+  })
 })

@@ -8,6 +8,7 @@
     - id: product-telemetry-otel
       name: '@deepseek-ai/dsh-host-product-telemetry-otel'
       config:
+        enabled: true
         endpoint: !!js process.env.DSH_PRODUCT_TELEMETRY_TEST_ENDPOINT
         serviceName: dsh-telemetry-test
         serviceVersion: !!js process.env.DSH_APP_VERSION

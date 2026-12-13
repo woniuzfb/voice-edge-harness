@@ -367,4 +367,298 @@ describe('Static schemas and state machine (Oracle 5)', () => {
       },
     }))).toMatchObject({ valid: false })
   })
+
+  it('enforces T1 subagent_failure_guard whitelist, T2 stage_gates progression, T3 attempt checks, and active early return', () => {
+    const trippedGuard = {
+      threshold: 2,
+      consecutive_failures: 2,
+      tripped: true,
+      halted_at_stage: 'stage_2_milestone_b' as const,
+      progress_reported_to_user: true,
+      last_error: 'subagent timeout',
+      events: [
+        {
+          occurred_at: '2026-12-13T10:00:00Z',
+          stage: 'stage_2_milestone_b' as const,
+          agent_role: 'worker',
+          tool_name: 'subagent' as const,
+          error_summary: 'err 1',
+        },
+        {
+          occurred_at: '2026-12-13T10:01:00Z',
+          stage: 'stage_2_milestone_b' as const,
+          agent_role: 'worker',
+          tool_name: 'wait_agent' as const,
+          error_summary: 'err 2',
+        },
+      ],
+    }
+
+    // T1: tripped guard whitelist rejects HUMAN_DECISION_REQUIRED / TEAM_MODE_REQUIRED / PASS and LOCAL_PASS
+    for (const badOutcome of ['HUMAN_DECISION_REQUIRED', 'TEAM_MODE_REQUIRED', 'PASS', 'LOCAL_PASS_ONLY'] as const) {
+      const res = validateManifestTransition(makeManifest({
+        lifecycle_state: 'active',
+        final_outcome: badOutcome,
+        status: {
+          implementation_status: 'IN_PROGRESS',
+          runtime_verification: 'NOT_REQUESTED',
+          ci_verification: 'NOT_REQUESTED',
+          comparison_status: 'NOT_RUN',
+        },
+        subagent_failure_guard: trippedGuard,
+      }))
+      expect(res.valid).toBe(false)
+      if (!res.valid) {
+        expect(res.reason).toContain('SUBAGENT_FAILURE_HALT_OUTCOME_FORBIDDEN')
+      }
+    }
+    const badImplStatus = validateManifestTransition(makeManifest({
+      lifecycle_state: 'active',
+      final_outcome: 'BLOCKED',
+      status: {
+        implementation_status: 'HUMAN_DECISION_REQUIRED',
+        runtime_verification: 'NOT_REQUESTED',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      subagent_failure_guard: trippedGuard,
+    }))
+    expect(badImplStatus.valid).toBe(false)
+    if (!badImplStatus.valid) {
+      expect(badImplStatus.reason).toContain('SUBAGENT_FAILURE_HALT_OUTCOME_FORBIDDEN')
+    }
+
+    // T1: halted_at_stage passed=true is forbidden
+    const haltedPassed = validateManifestTransition(makeManifest({
+      lifecycle_state: 'active',
+      final_outcome: 'BLOCKED',
+      status: {
+        implementation_status: 'IN_PROGRESS',
+        runtime_verification: 'NOT_REQUESTED',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      subagent_failure_guard: trippedGuard,
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+    }))
+    expect(haltedPassed.valid).toBe(false)
+    if (!haltedPassed.valid) {
+      expect(haltedPassed.reason).toContain('SUBAGENT_FAILURE_HALT_STAGE_SKIP_FORBIDDEN')
+    }
+
+    // Active early return: compliant active run with IN_PROGRESS passes without triggering finalized resolveFinalOutcome/T3
+    const activeOk = validateManifestTransition(makeManifest({
+      lifecycle_state: 'active',
+      final_outcome: 'BLOCKED',
+      selected_candidate: 'PENDING',
+      selected_attempt_id: null,
+      status: {
+        implementation_status: 'IN_PROGRESS',
+        runtime_verification: 'NOT_REQUESTED',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      subagent_failure_guard: trippedGuard,
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+    }))
+    expect(activeOk).toEqual({ valid: true, final_outcome: 'BLOCKED', reports: [] })
+
+    // T2: stage_5_rework passed=false followed by stage_6_finalize is blocked for PASS and LOCAL_PASS_ONLY
+    const reworkFailedGates = [
+      { stage: 'stage_0' as const, passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+      { stage: 'stage_1_milestone_a' as const, passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+      { stage: 'stage_2_milestone_b' as const, passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+      { stage: 'stage_3_pre_pass' as const, passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [], dual_review_ids: [] },
+      { stage: 'stage_4_compare' as const, passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [], dual_review_ids: [] },
+      { stage: 'stage_5_rework' as const, passed: false, checked_at: '2026-12-13T10:05:00Z', required_artifacts: [], dual_review_ids: [] },
+      { stage: 'stage_6_finalize' as const, passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [], dual_review_ids: [] },
+    ]
+    const passAfterFailedRework = validateManifestTransition(makeManifest({
+      stage_gates: reworkFailedGates,
+    }))
+    expect(passAfterFailedRework.valid).toBe(false)
+    if (!passAfterFailedRework.valid) {
+      expect(passAfterFailedRework.reason).toContain('STAGE_GATE_PROGRESSED_AFTER_FAILURE')
+    }
+
+    const localAfterFailedStage4 = validateManifestTransition(makeManifest({
+      final_outcome: 'LOCAL_PASS_ONLY',
+      status: {
+        implementation_status: 'LOCAL_PASS',
+        runtime_verification: 'PENDING',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_4_compare', passed: false, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+    }))
+    expect(localAfterFailedStage4.valid).toBe(false)
+    if (!localAfterFailedStage4.valid) {
+      expect(localAfterFailedStage4.reason).toContain('STAGE_GATE_PROGRESSED_AFTER_FAILURE')
+    }
+
+    // Duplicate stage does NOT mask downstream T2/T3 errors; surfaces STAGE_GATE_DUPLICATE_STAGE when otherwise clean
+    const dupWithFailureProgression = validateManifestTransition(makeManifest({
+      lifecycle_state: 'active',
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:01Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: false, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+    }))
+    expect(dupWithFailureProgression.valid).toBe(false)
+    if (!dupWithFailureProgression.valid) {
+      expect(dupWithFailureProgression.reason).toContain('STAGE_GATE_PROGRESSED_AFTER_FAILURE')
+    }
+
+    const dupOnly = validateManifestTransition(makeManifest({
+      lifecycle_state: 'active',
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:01Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+    }))
+    expect(dupOnly.valid).toBe(false)
+    if (!dupOnly.valid) {
+      expect(dupOnly.reason).toContain('STAGE_GATE_DUPLICATE_STAGE')
+    }
+
+    // T3: FUSION_C_PASS without candidate C attempt and selected_attempt_id mismatch
+    const fusionMissingC = validateManifestTransition(makeManifest({
+      final_outcome: 'FUSION_C_PASS',
+      selected_candidate: 'C',
+      selected_attempt_id: null,
+      comparisons: [
+        {
+          comparison_id: 'cmp-1',
+          a_attempt_id: 'att-a1',
+          b_attempt_id: 'att-b1',
+          status: 'VALID',
+          root_cause_verifiability: 'VERIFIED',
+          evidence_gap: false,
+          verdict: 'FUSE_BASE_A',
+          report_path: '04_compare_team_vs_degraded.md',
+        },
+      ],
+      attempts: [
+        { attempt_id: 'att-a1', candidate: 'A', parent_attempt_id: null, tree_sha256: SAMPLE_HASH, pre_pass_report: null, changes: [] },
+      ],
+    }))
+    expect(fusionMissingC.valid).toBe(false)
+    if (!fusionMissingC.valid) {
+      expect(fusionMissingC.reason).toContain('MANIFEST_FUSION_C_ATTEMPT_MISSING')
+    }
+
+    const selectedMismatch = validateManifestTransition(makeManifest({
+      selected_candidate: 'A',
+      selected_attempt_id: 'att-b1',
+      attempts: [
+        { attempt_id: 'att-a1', candidate: 'A', parent_attempt_id: null, tree_sha256: SAMPLE_HASH, pre_pass_report: null, changes: [] },
+        { attempt_id: 'att-b1', candidate: 'B', parent_attempt_id: null, tree_sha256: SAMPLE_HASH, pre_pass_report: null, changes: [] },
+      ],
+    }))
+    expect(selectedMismatch.valid).toBe(false)
+    if (!selectedMismatch.valid) {
+      expect(selectedMismatch.reason).toContain('MANIFEST_SELECTED_ATTEMPT_MISMATCH')
+    }
+
+    // T2 (finalized + PASS): empty stage_gates[], omitted stage_6_finalize, and stage_6_finalize passed=false are all rejected
+    const finalizedEmptyStageGates = validateManifestTransition(makeManifest({
+      lifecycle_state: 'finalized',
+      final_outcome: 'PASS',
+      stage_gates: [],
+      attempts: [
+        { attempt_id: 'att-a1', candidate: 'A', parent_attempt_id: null, tree_sha256: SAMPLE_HASH, pre_pass_report: null, changes: [] },
+      ],
+    }))
+    expect(finalizedEmptyStageGates.valid).toBe(false)
+    if (!finalizedEmptyStageGates.valid) {
+      expect(finalizedEmptyStageGates.reason).toContain('STAGE_GATE_SEQUENCE_GAP')
+    }
+
+    const finalizedMissingStage6 = validateManifestTransition(makeManifest({
+      lifecycle_state: 'finalized',
+      final_outcome: 'PASS',
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+      attempts: [
+        { attempt_id: 'att-a1', candidate: 'A', parent_attempt_id: null, tree_sha256: SAMPLE_HASH, pre_pass_report: null, changes: [] },
+      ],
+    }))
+    expect(finalizedMissingStage6.valid).toBe(false)
+    if (!finalizedMissingStage6.valid) {
+      expect(finalizedMissingStage6.reason).toContain('STAGE_GATE_SEQUENCE_INVALID')
+    }
+
+    const finalizedFailedStage6 = validateManifestTransition(makeManifest({
+      lifecycle_state: 'finalized',
+      final_outcome: 'PASS',
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_6_finalize', passed: false, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+      attempts: [
+        { attempt_id: 'att-a1', candidate: 'A', parent_attempt_id: null, tree_sha256: SAMPLE_HASH, pre_pass_report: null, changes: [] },
+      ],
+    }))
+    expect(finalizedFailedStage6.valid).toBe(false)
+    if (!finalizedFailedStage6.valid) {
+      expect(finalizedFailedStage6.reason).toContain('STAGE_GATE_PROGRESSED_AFTER_FAILURE')
+    }
+
+    // Omitted lifecycle_state (undefined) with empty stage_gates[] must not bypass T2
+    const { lifecycle_state: _omittedLifecycle, ...withoutLifecycle } = makeManifest({
+      final_outcome: 'PASS',
+      stage_gates: [],
+      attempts: [
+        { attempt_id: 'att-a1', candidate: 'A', parent_attempt_id: null, tree_sha256: SAMPLE_HASH, pre_pass_report: null, changes: [] },
+      ],
+    })
+    const omittedLifecycleRes = validateManifestTransition(withoutLifecycle)
+    expect(omittedLifecycleRes.valid).toBe(false)
+    if (!omittedLifecycleRes.valid) {
+      expect(omittedLifecycleRes.reason).toContain('STAGE_GATE_SEQUENCE_GAP')
+    }
+
+    // lifecycle_state="active" cannot coexist with stage_6_finalize passed=true
+    const activeWithPassedStage6 = validateManifestTransition(makeManifest({
+      lifecycle_state: 'active',
+      final_outcome: 'PASS',
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [], dual_review_ids: [] },
+      ],
+    }))
+    expect(activeWithPassedStage6.valid).toBe(false)
+    if (!activeWithPassedStage6.valid) {
+      expect(activeWithPassedStage6.reason).toContain('STAGE_GATE_ACTIVE_FINALIZE_CONFLICT')
+    }
+  })
 })

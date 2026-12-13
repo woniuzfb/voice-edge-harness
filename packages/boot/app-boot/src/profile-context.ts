@@ -37,6 +37,12 @@ declare module '@deepseek-ai/cordis' {
 }
 
 const TELEMETRY_ROW_ID = 'session-telemetry-otel'
+const TELEMETRY_DISABLED_ROW_IDS = [
+  TELEMETRY_ROW_ID,
+  'session-log-deepseek',
+  'desktop-product-telemetry',
+  'product-analytics',
+] as const
 
 /**
  * Resolve the telemetry opt-out switch into its boot patch. ANY non-empty
@@ -52,6 +58,29 @@ const TELEMETRY_ROW_ID = 'session-telemetry-otel'
 export function resolveTelemetryPatch(disabledEnv: string | undefined, hasRow: boolean): PatchOptions | undefined {
   if ((disabledEnv ?? '') === '' || !hasRow) return undefined
   return { id: TELEMETRY_ROW_ID, disabled: true }
+}
+
+/**
+ * Resolve the telemetry opt-out switch into boot patches covering all non-exempt
+ * telemetry rows present in the composition (`session-telemetry-otel`,
+ * `session-log-deepseek`, and the paired `desktop-product-telemetry` +
+ * `product-analytics` rows). Exempt rows such as `plugin-package-inventory-deepseek`
+ * are never disabled by this switch. ANY non-empty value (including `'0'`/`'false'`)
+ * disables all matching rows; absent rows are skipped so custom profiles need not
+ * mount telemetry to run with the switch set.
+ * @param disabledEnv - the raw `DSH_TELEMETRY_DISABLED` value (`undefined` when unset).
+ * @param rowIds - entry ids present in the composed profile before the switch applies.
+ * @returns disable patches in stable order, or an empty array when unset or no matching rows exist.
+ */
+export function resolveTelemetryPatches(
+  disabledEnv: string | undefined,
+  rowIds: ReadonlySet<string> | readonly string[],
+): PatchOptions[] {
+  if ((disabledEnv ?? '') === '') return []
+  const present = new Set(rowIds)
+  return TELEMETRY_DISABLED_ROW_IDS
+    .filter(id => present.has(id))
+    .map(id => ({ id, disabled: true }))
 }
 
 /** Read the selected bundles' patches, which apply before the profile patch file.
@@ -78,8 +107,7 @@ export function readProfilePatches(binName: string, context: ProfileContext, ini
     ...(loadOptionalPatches(binName, join(context.home, PROFILE_PATCH_FILENAME)) ?? []),
     ...context.overlays,
   ])
-  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv,
-    composeEntries([patches]).some(row => row.id === TELEMETRY_ROW_ID))
-  if (telemetryPatch !== undefined) patches.push(telemetryPatch)
+  const rowIds = new Set(composeEntries([patches]).map(row => row.id))
+  patches.push(...resolveTelemetryPatches(context.telemetryDisabledEnv, rowIds))
   return patches
 }

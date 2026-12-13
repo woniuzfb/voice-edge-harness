@@ -514,7 +514,7 @@ describe('validation-contract [BUG_REPRO]', () => {
   it('deduplicates inline artifact hints strictly within displayed slice in buildForemanFollowupPrompt', () => {
     const issues: ArtifactValidationIssue[] = Array.from({ length: 6 }, (_, i) => ({
       kind: 'run_manifest',
-      owner: 'team_lead',
+      owner: 'impl-lead',
       file: `.memory/DEGRADED_REVIEW/r${i + 1}/manifest.json`,
       code: 'schema_invalid',
       message: 'field "phase" invalid. Allowed: milestone_a | stage_3_initial.',
@@ -545,15 +545,15 @@ describe('validation-contract [PRESERVATION]', () => {
     expect(validRes.issues).toEqual([])
     expect(Object.keys(validRes).sort()).toEqual(['checkedCount', 'issues', 'ok', 'repoRoot'])
 
-    // Owner partitioning preserved across foreman / team_lead / audit_team_lead
+    // Owner partitioning preserved across foreman / impl-lead / audit-lead
     const mixedIssues: ArtifactValidationIssue[] = [
       { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/foreman/extra.txt', code: 'schema_invalid', message: 'm1' },
-      { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra.txt', code: 'schema_invalid', message: 'm2' },
-      { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra.txt', code: 'schema_invalid', message: 'm3' },
+      { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra.txt', code: 'schema_invalid', message: 'm2' },
+      { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra.txt', code: 'schema_invalid', message: 'm3' },
     ]
     expect(partitionArtifactIssuesForRole(mixedIssues, 'foreman').actionable).toHaveLength(1)
-    expect(partitionArtifactIssuesForRole(mixedIssues, 'team_lead').actionable).toHaveLength(1)
-    expect(partitionArtifactIssuesForRole(mixedIssues, 'audit_team_lead').actionable).toHaveLength(1)
+    expect(partitionArtifactIssuesForRole(mixedIssues, 'impl-lead').actionable).toHaveLength(1)
+    expect(partitionArtifactIssuesForRole(mixedIssues, 'audit-lead').actionable).toHaveLength(1)
 
     // Invalid artifact stays Fail-Closed with zero extra keys on ArtifactValidationIssue & DraftGateCheckResult
     await writeFile(join(runDir, 'manifest.json'), '{bad json', 'utf8')

@@ -1409,7 +1409,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       repoArtifactIssues: [
         {
           kind: 'role_lessons',
-          owner: 'team_lead',
+          owner: 'impl-lead',
           file: '.memory/ve/roles/impl-lead/extra.md',
           code: 'schema_invalid',
           message: 'Unexpected file under role lessons directory: .memory/ve/roles/impl-lead/extra.md.',
@@ -1761,18 +1761,18 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       pendingProposalCount: 0,
       repoArtifactIssues: [
         { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/rogue', code: 'schema_invalid', message: 'unknown role' },
-        { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra1.md', line: 3, code: 'schema_invalid', message: 'extra 1' },
-        { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra2.md', code: 'schema_invalid', message: 'extra 2' },
-        { kind: 'role_lessons', owner: 'team_lead', file: '.memory/ve/roles/impl-lead/extra3.md', code: 'schema_invalid', message: 'extra 3' },
-        { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra4.md', code: 'schema_invalid', message: 'extra 4' },
-        { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra5.md', code: 'schema_invalid', message: 'extra 5' },
-        { kind: 'role_lessons', owner: 'audit_team_lead', file: '.memory/ve/roles/audit-lead/extra6.md', code: 'schema_invalid', message: 'extra 6' },
+        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra1.md', line: 3, code: 'schema_invalid', message: 'extra 1' },
+        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra2.md', code: 'schema_invalid', message: 'extra 2' },
+        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra3.md', code: 'schema_invalid', message: 'extra 3' },
+        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra4.md', code: 'schema_invalid', message: 'extra 4' },
+        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra5.md', code: 'schema_invalid', message: 'extra 5' },
+        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra6.md', code: 'schema_invalid', message: 'extra 6' },
       ],
     })
     expect(mixedPrompt).toContain('Foreman-actionable')
     expect(mixedPrompt).toContain('.memory/ve/roles/rogue')
     expect(mixedPrompt).toContain('Deferred to other owners')
-    expect(mixedPrompt).toContain('[owner=team_lead/schema_invalid] .memory/ve/roles/impl-lead/extra1.md:3')
+    expect(mixedPrompt).toContain('[owner=impl-lead/schema_invalid] .memory/ve/roles/impl-lead/extra1.md:3')
     expect(mixedPrompt).toContain('... and 1 more deferred issue(s).')
 
     // 7. formatStatusSnapshot with uninitialized seedVersion (null)
@@ -2346,5 +2346,13 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain('ADOPT_B')
     expect(runImplText).toContain('04_compare_team_vs_degraded.md')
     expect(runImplText).toContain('06_finalize.md')
+
+    // 5. BUG_REPRO (Gate 1 guidance): Foreman wakeup prompt includes Gate 1 placeholder compliance reminder
+    const taskCall = makeInvocation('task gate1 reminder check')
+    const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
+    expect(taskRes.kind).toBe('success')
+    const taskText = (taskCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    expect(taskText).toContain('For Gate 1 compliance, fill or remove every real template placeholder')
+    expect(taskText).toContain('\\<...>')
   })
 })

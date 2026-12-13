@@ -26,6 +26,9 @@ import type {
   RunManifest,
   SeedMetaFile,
   SmallScopeExemptionEvidence,
+  SubagentFailureEvent,
+  SubagentFailureGuard,
+  SubagentFailureToolName,
   ValidatedRunManifest,
   VerificationStatus,
   WorkflowStageId,
@@ -66,6 +69,9 @@ import {
   SMALL_SCOPE_EXEMPTION_KINDS,
   STAGE_GATE_ALLOWED_KEY_LIST,
   STOP_REASONS,
+  SUBAGENT_FAILURE_EVENT_ALLOWED_KEY_LIST,
+  SUBAGENT_FAILURE_GUARD_ALLOWED_KEY_LIST,
+  SUBAGENT_FAILURE_TOOL_NAMES,
   TARGET_STATES,
   TERMINAL_DECISIONS,
   VERIFICATION_STATUSES,
@@ -171,6 +177,9 @@ const DUAL_REVIEW_REQUIRED_BOOLEANS = [
 const DUAL_REVIEW_REQUIRED_COUNTS = ['p0_count', 'p1_count', 'p2_count'] as const
 const SMALL_SCOPE_EXEMPTION_ALLOWED_KEYS: ReadonlySet<string> = new Set(SMALL_SCOPE_EXEMPTION_ALLOWED_KEY_LIST)
 const STAGE_GATE_ALLOWED_KEYS: ReadonlySet<string> = new Set(STAGE_GATE_ALLOWED_KEY_LIST)
+const VALID_SUBAGENT_FAILURE_TOOL_NAMES: ReadonlySet<unknown> = new Set(SUBAGENT_FAILURE_TOOL_NAMES)
+const SUBAGENT_FAILURE_GUARD_ALLOWED_KEYS: ReadonlySet<string> = new Set(SUBAGENT_FAILURE_GUARD_ALLOWED_KEY_LIST)
+const SUBAGENT_FAILURE_EVENT_ALLOWED_KEYS: ReadonlySet<string> = new Set(SUBAGENT_FAILURE_EVENT_ALLOWED_KEY_LIST)
 const MANIFEST_ALLOWED_KEYS: ReadonlySet<string> = new Set(MANIFEST_ALLOWED_KEY_LIST)
 const JOURNAL_REQUIRED_STRINGS = ['decision_id', 'prop_id', 'expected_patch_sha256', 'target_file', 'timestamp'] as const
 const JOURNAL_OPTIONAL_STRINGS = ['next_review_at', 'note'] as const
@@ -537,6 +546,134 @@ function validateStageGateEntry(
   }
 }
 
+function validateSubagentFailureEvent(
+  item: unknown,
+  prefix: string,
+  errors: string[],
+): SubagentFailureEvent | null {
+  if (!isPlainRecord(item)) {
+    errors.push(`${prefix} must be an object. ${formatAllowedKeys(SUBAGENT_FAILURE_EVENT_ALLOWED_KEY_LIST)}`)
+    return null
+  }
+  const startLen = errors.length
+  for (const key of Object.keys(item)) {
+    if (!SUBAGENT_FAILURE_EVENT_ALLOWED_KEYS.has(key)) {
+      errors.push(`${prefix}: unexpected property "${key}". ${formatAllowedKeys(SUBAGENT_FAILURE_EVENT_ALLOWED_KEY_LIST)}`)
+    }
+  }
+  if (!isNonEmptyString(item.occurred_at) || !Number.isFinite(Date.parse(item.occurred_at))) {
+    errors.push(`${prefix}: field "occurred_at" must be a valid ISO-8601 timestamp string.`)
+  }
+  if (!isWorkflowStageId(item.stage)) {
+    errors.push(`${prefix}: field "stage" must be a valid WorkflowStageId. ${formatAllowedValues(WORKFLOW_STAGE_IDS)}`)
+  }
+  if (!isNonEmptyString(item.agent_role)) {
+    errors.push(`${prefix}: field "agent_role" must be a non-empty string.`)
+  }
+  if (!VALID_SUBAGENT_FAILURE_TOOL_NAMES.has(item.tool_name)) {
+    errors.push(`${prefix}: field "tool_name" is invalid. ${formatAllowedValues(SUBAGENT_FAILURE_TOOL_NAMES)}`)
+  }
+  if (!isNonEmptyString(item.error_summary)) {
+    errors.push(`${prefix}: field "error_summary" must be a non-empty string.`)
+  }
+  if (errors.length > startLen) {
+    return null
+  }
+  return {
+    occurred_at: item.occurred_at as string,
+    stage: item.stage as WorkflowStageId,
+    agent_role: item.agent_role as string,
+    tool_name: item.tool_name as SubagentFailureToolName,
+    error_summary: item.error_summary as string,
+  }
+}
+
+function validateSubagentFailureGuard(
+  item: unknown,
+  prefix: string,
+  errors: string[],
+): SubagentFailureGuard | null {
+  if (!isPlainRecord(item)) {
+    errors.push(`${prefix} must be an object. ${formatAllowedKeys(SUBAGENT_FAILURE_GUARD_ALLOWED_KEY_LIST)}`)
+    return null
+  }
+  const startLen = errors.length
+  for (const key of Object.keys(item)) {
+    if (!SUBAGENT_FAILURE_GUARD_ALLOWED_KEYS.has(key)) {
+      errors.push(`${prefix}: unexpected property "${key}". ${formatAllowedKeys(SUBAGENT_FAILURE_GUARD_ALLOWED_KEY_LIST)}`)
+    }
+  }
+  const hasConsecutiveFailures = isNonNegativeInt(item.consecutive_failures)
+  if (!hasConsecutiveFailures) {
+    errors.push(`${prefix}: field "consecutive_failures" must be an integer >= 0.`)
+  }
+  const hasThreshold = typeof item.threshold === 'number' && Number.isInteger(item.threshold) && item.threshold >= 2
+  if (!hasThreshold) {
+    errors.push(`${prefix}: field "threshold" must be an integer >= 2.`)
+  }
+  const hasTripped = typeof item.tripped === 'boolean'
+  if (!hasTripped) {
+    errors.push(`${prefix}: field "tripped" must be a boolean.`)
+  }
+  const hasHaltedAtStage = item.halted_at_stage === null || isWorkflowStageId(item.halted_at_stage)
+  if (!hasHaltedAtStage) {
+    errors.push(`${prefix}: field "halted_at_stage" must be null or a valid WorkflowStageId. ${formatAllowedValues(WORKFLOW_STAGE_IDS)}`)
+  }
+  if (typeof item.progress_reported_to_user !== 'boolean') {
+    errors.push(`${prefix}: field "progress_reported_to_user" must be a boolean.`)
+  }
+  if (item.last_error !== null && typeof item.last_error !== 'string') {
+    errors.push(`${prefix}: field "last_error" must be a string or null.`)
+  }
+  const events: SubagentFailureEvent[] = []
+  if (!Array.isArray(item.events)) {
+    errors.push(`${prefix}: field "events" must be an array.`)
+  } else {
+    for (let i = 0; i < item.events.length; i += 1) {
+      const ev = validateSubagentFailureEvent(item.events[i], `${prefix}.events[${i}]`, errors)
+      if (ev !== null) events.push(ev)
+    }
+  }
+  if (hasConsecutiveFailures && hasThreshold && hasTripped) {
+    const consecutive = item.consecutive_failures as number
+    const threshold = item.threshold as number
+    const tripped = item.tripped as boolean
+    if (consecutive >= threshold && !tripped) {
+      errors.push(`${prefix}: field "tripped" must be true when consecutive_failures (${consecutive}) >= threshold (${threshold}).`)
+    }
+    if (tripped) {
+      if (consecutive < threshold) {
+        errors.push(`${prefix}: field "consecutive_failures" (${consecutive}) must be >= threshold (${threshold}) when tripped is true.`)
+      }
+      if (item.halted_at_stage === null) {
+        errors.push(`${prefix}: field "halted_at_stage" must be a non-null WorkflowStageId when tripped is true.`)
+      }
+      if (!isNonEmptyString(item.last_error)) {
+        errors.push(`${prefix}: field "last_error" must be a non-empty string when tripped is true.`)
+      }
+      if (Array.isArray(item.events) && item.events.length < threshold) {
+        errors.push(`${prefix}: field "events" must contain at least ${threshold} entries when tripped is true (got ${item.events.length}).`)
+      }
+      const lastEvent = events.at(-1)
+      if (hasHaltedAtStage && typeof item.halted_at_stage === 'string' && lastEvent !== undefined && item.halted_at_stage !== lastEvent.stage) {
+        errors.push(`${prefix}: field "halted_at_stage" ("${item.halted_at_stage}") must match the last failure event stage ("${lastEvent.stage}").`)
+      }
+    }
+  }
+  if (errors.length > startLen) {
+    return null
+  }
+  return {
+    consecutive_failures: item.consecutive_failures as number,
+    threshold: item.threshold as number,
+    tripped: item.tripped as boolean,
+    halted_at_stage: item.halted_at_stage as WorkflowStageId | null,
+    progress_reported_to_user: item.progress_reported_to_user as boolean,
+    last_error: item.last_error as string | null,
+    events,
+  }
+}
+
 /**
  * Validate a `manifest.json` payload for global lesson stats aggregation.
  *
@@ -750,6 +887,16 @@ export function validateRunManifest(
     }
   }
 
+  let subagentFailureGuard: SubagentFailureGuard | undefined
+  if (raw.subagent_failure_guard !== undefined) {
+    const guard = validateSubagentFailureGuard(
+      raw.subagent_failure_guard,
+      `${sourceLabel}: subagent_failure_guard`,
+      errors,
+    )
+    if (guard !== null) subagentFailureGuard = guard
+  }
+
   if (errors.length > 0) {
     return { ok: false, errors }
   }
@@ -790,6 +937,7 @@ export function validateRunManifest(
       new_proposal_ids: raw.new_proposal_ids as readonly string[],
       ...(dualReviews !== undefined ? { dual_reviews: dualReviews } : {}),
       ...(stageGates !== undefined ? { stage_gates: stageGates } : {}),
+      ...(subagentFailureGuard !== undefined ? { subagent_failure_guard: subagentFailureGuard } : {}),
     },
   }
 }

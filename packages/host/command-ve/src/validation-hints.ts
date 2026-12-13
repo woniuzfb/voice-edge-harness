@@ -26,6 +26,7 @@ import type {
   ReviewSeverity,
   ReviewVerdict,
   RoleLessonRole,
+  SubagentFailureToolName,
   VeDecisionKind,
   VerificationStatus,
   WorkflowStageId,
@@ -361,6 +362,34 @@ export const STAGE_GATE_ALLOWED_KEY_LIST: readonly string[] = [
   'dual_review_ids',
 ] as const
 
+/** Allowed `subagent_failure_guard.events[].tool_name` enum values. */
+export const SUBAGENT_FAILURE_TOOL_NAMES: readonly SubagentFailureToolName[] = [
+  'subagent',
+  'subagent_fork',
+  'send_message',
+  'wait_agent',
+] as const
+
+/** Allowed keys for `manifest.json -> subagent_failure_guard`. */
+export const SUBAGENT_FAILURE_GUARD_ALLOWED_KEY_LIST: readonly string[] = [
+  'consecutive_failures',
+  'threshold',
+  'tripped',
+  'halted_at_stage',
+  'progress_reported_to_user',
+  'last_error',
+  'events',
+] as const
+
+/** Allowed keys for each `subagent_failure_guard.events[]` entry. */
+export const SUBAGENT_FAILURE_EVENT_ALLOWED_KEY_LIST: readonly string[] = [
+  'occurred_at',
+  'stage',
+  'agent_role',
+  'tool_name',
+  'error_summary',
+] as const
+
 /** Allowed top-level keys for `manifest.json`. */
 export const MANIFEST_ALLOWED_KEY_LIST: readonly string[] = [
   'schema_version',
@@ -389,6 +418,7 @@ export const MANIFEST_ALLOWED_KEY_LIST: readonly string[] = [
   'new_proposal_ids',
   'dual_reviews',
   'stage_gates',
+  'subagent_failure_guard',
 ] as const
 
 /** Allowed keys for new-protocol `ExternalReviewRecord` JSON files. */
@@ -589,6 +619,8 @@ export const ARTIFACT_SHARED_HINTS = {
     'Write a valid Schema v2 manifest.json at the expected path (integer schema_version=2, nested status object, no unknown keys) and re-run ve_check_artifacts.',
   manifestPathSafety:
     'Replace the path with a regular UTF-8 JSON file (no symlinks or directories) conforming to RunManifest Schema v2.',
+  reportPathSafety:
+    'Ensure .memory/report/<run_id>/ is a real directory containing readable regular UTF-8 Markdown report files (<= 1 MiB; no symlinks or directories masquerading as report files).',
   manifestInvalidJson:
     'Repair JSON syntax (valid double-quoted keys, no trailing commas or comments) and re-run ve_check_artifacts.',
   manifestSchemaInvalid:
@@ -605,6 +637,28 @@ export const ARTIFACT_SHARED_HINTS = {
     'Ensure every required_artifacts path is a non-empty regular file inside .memory/report/<run_id>/ or .memory/DEGRADED_REVIEW/<run_id>/.',
   stageGateArtifactMissing:
     'Create the missing non-empty regular artifact file inside .memory/report/<run_id>/ or .memory/DEGRADED_REVIEW/<run_id>/ before passing the stage gate.',
+  subagentFailureHaltInconsistent:
+    'Restore subagent_failure_guard (tripped=true, halted_at_stage, consecutive_failures >= threshold, events[]) and keep lifecycle_state="active" with final_outcome="BLOCKED" whenever halt artifacts or standalone VE_SUBAGENT_HALT:TRIPPED markers exist.',
+  subagentFailureHaltFinalizeForbidden:
+    'Do not finalize a run after consecutive subagent failures trip the circuit breaker; keep lifecycle_state="active", set final_outcome="BLOCKED", and report progress and consecutive errors to the user.',
+  subagentFailureHaltOutcomeForbidden:
+    'While subagent_failure_guard is tripped, keep lifecycle_state="active", final_outcome="BLOCKED", and status.implementation_status as "IN_PROGRESS" or "BLOCKED".',
+  subagentFailureHaltStageSkip:
+    'Halt in place at halted_at_stage without advancing stage_gates[] past halted_at_stage or marking halted_at_stage as passed=true while subagent_failure_guard is tripped.',
+  subagentFailureHaltForgedReport:
+    'Remove any canonical stage report written past halted_at_stage and halt in place after reporting progress and consecutive subagent errors to the user.',
+  stageGateMissingRequiredArtifact:
+    'Write the required terminal canonical report (03_team_final_pass.md for non-C PASS*, 05_fusion_c_pass.md for FUSION_C_PASS*) with substantive content before finalizing.',
+  stageGateForbiddenArtifactForOutcome:
+    'Remove forbidden PASS reports (03_team_final_pass.md / 05_fusion_c_pass.md) when final_outcome is BLOCKED or TEAM_MODE_REQUIRED.',
+  reportSubstantiveStructureInvalid:
+    'Populate the stage/review report with substantive Markdown content (meeting minimum byte size, at least one ATX heading, at least 3 non-empty lines, and >= 80 substantive characters after stripping placeholders/symbols).',
+  stageGateProgressedAfterFailure:
+    'Do not record later stage_gates[] entries after a failed predecessor stage gate; resolve and re-pass the failed stage first.',
+  manifestSelectedAttemptMismatch:
+    'Set selected_attempt_id to a valid attempts[].attempt_id whose candidate matches selected_candidate.',
+  manifestFusionCAttemptMissing:
+    'Record a candidate="C" attempt in manifest.json -> attempts[] before finalizing as FUSION_C_PASS*.',
   proposalPathSafety:
     'Ensure pending_global_backprop.jsonl is a regular UTF-8 JSONL file (no symlinks or directories) inside the repository.',
   proposalInvalidJsonl:
@@ -685,7 +739,7 @@ export const DRAFT_GATE_FIXES: Readonly<Record<DraftGateFailureCategory, string>
   execution_guard_summary:
     'Draft execution guard (design summary): ensure the trailing `## 二、本版 Prompt 设计要点摘要` section is non-empty, contains no `VE_FROZEN_PROOF` markers, and has no top-level `#` ATX headings outside closed code fences.',
   gate_1_placeholders:
-    'Gate 1 (placeholders): write a new immutable `versions/v(NNN+1).md` replacing every reported `<...>` placeholder with concrete repo-verified details, update `state.json` (`revision`, `current_version_file`, `current_version_sha256`), and re-run `ve_check_draft`.',
+    'Gate 1 (placeholders): write a new immutable `versions/v(NNN+1).md` resolving every reported `<...>` hit — (1) if it is an unfilled template slot, replace it with concrete repo-verified details or remove it; (2) if it is a legitimate code example, parameter syntax, or literal text, wrap it in backtick inline code / a fenced code block or escape it as `\\<...>` — then update `state.json` (`revision`, `current_version_file`, `current_version_sha256`) and re-run `ve_check_draft`.',
   gate_2_open_blockers:
     'Gate 2 (open blockers): resolve every item in `state.json -> open_blockers` (obtaining user decisions where required), record the resolution in a new `versions/v(NNN+1).md`, clear `open_blockers: []`, and re-run `ve_check_draft`.',
   gate_3_review_schema:

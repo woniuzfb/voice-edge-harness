@@ -225,6 +225,42 @@ it('composes current files from profile data and retains launch overlay and tele
   expect(composeEntries([readProfilePatches('test', { ...enabled, overlays: [] })])[0]?.disabled).toBe(false)
 })
 
+it('disables T2, T3, and paired T1 rows under DSH_TELEMETRY_DISABLED without disabling exempt T4', () => {
+  const home = tmp()
+  const installAnchor = stageInstallation({
+    base: {
+      patch: [
+        '- insert:',
+        '  - id: session-telemetry-otel',
+        '    name: telemetry',
+        '  - id: session-log-deepseek',
+        '    name: session-log',
+        '  - id: desktop-product-telemetry',
+        '    name: product-telemetry',
+        '  - id: product-analytics',
+        '    name: product-analytics',
+        '  - id: plugin-package-inventory-deepseek',
+        '    name: package-inventory',
+        '',
+      ].join('\n'),
+    },
+  })
+  const dir = resolveProfileDir('telemetry-all', home)
+  initProfile(dir, ['base'])
+  const context = {
+    name: 'telemetry-all', dir, patchPath: join(dir, 'application.patch.yml'), installAnchor, home, cwd: home,
+    startedBundles: ['base'],
+    overlays: [],
+    telemetryDisabledEnv: '1',
+  }
+  const rows = composeEntries([readProfilePatches('test', context)])
+  expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBe(true)
+  expect(rows.find(row => row.id === 'session-log-deepseek')?.disabled).toBe(true)
+  expect(rows.find(row => row.id === 'desktop-product-telemetry')?.disabled).toBe(true)
+  expect(rows.find(row => row.id === 'product-analytics')?.disabled).toBe(true)
+  expect(rows.find(row => row.id === 'plugin-package-inventory-deepseek')?.disabled).toBeUndefined()
+})
+
 describe('initProfile', () => {
   it('creates manifest, user patch layer, and pnpm workspace once, never overwriting', () => {
     const home = tmp()

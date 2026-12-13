@@ -46,6 +46,10 @@ kind: "package-reference"
 
 成功确认字段：`conversation_key`、`harness_session_id`（诊断用）、`synced`、`sequence`。失败返回 `{ synced: false, error: { message, type } }` 与对应 HTTP 状态码。客户端不能交付的 `type`（`voice-edge/tool-call`、`voice-edge/tool-result` 及未知值）以 `unsupported_event`（400）失败。
 
+### 桥接态 `wait_agent` 结算唤醒
+
+由于镜像会话的 Harness Agent 从不启动 agent loop，其状态恒为 `idle`，子代理自然完成的结算通知（`source.kind === 'subagent-settled'`）会进入 `agent.inbox.nextTurn` 而非 `nextStep`。当 `/tool/execute` 执行已注册的 `wait_agent` 且参数合法（`timeout_ms` 省略或为 `[10_000, 3_600_000]` ms 安全整数，原样透传不做 45s 截断，但总等待时长仍受外层 `toolTimeoutMs` 默认 `120_000` ms 限制）时，桥接会监听 `agent/inbox/inserted` 并借助会话级去重游标（`reportedNextTurnIds`）扫描 `agent.inbox.nextTurn`。命中未报告的结算通知时立即以 `{"timedOut":false}` 唤醒 `wait_agent`（并成对记录 `voice-edge/tool-call` / `voice-edge/tool-result`）且不消费收件箱消息，同时保留按会话串行执行（`convo.chain`）与原生超时语义。
+
 -----
 
 <a id="session-events"></a>
