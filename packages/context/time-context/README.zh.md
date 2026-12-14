@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-time-context` 给模型一只时钟：在符合条件的步骤上，它追加一条持久、带来源的读数，包含当前时间、附加到当前开放请求的浏览器时区，以及自前一条模型可见消息以来的经过时长。它帮助模型按用户的浏览器时区解释未明确限定时区的日期与时间；时区来源混杂或缺失时，它告诉模型去询问。随发行版交付的 Web 组合不含该行；`standard`、`cordis` 与 `ptc` 声明它。读数默认采用 10 分钟的最小间隔；`refreshIntervalMs: 0` 会在每个符合条件的步骤注入。
+`dsh-time-context` 给模型一只时钟。注入默认关闭（`enabled: false`）：未显式设置 `enabled: true` 时，不会注册投影也不会注入任何消息。启用后，符合条件的步骤会追加一条持久、带来源的读数，包含当前时间、请求浏览器时区及自前一条模型可见消息以来的经过时长，帮助模型解析未限定的日期与时间，并在浏览器时区混杂或缺失时要求用户澄清。随发行版交付的 Web 组合不含该项；`standard`、`cordis` 与 `ptc` 声明它并沿用默认关闭行为。读数默认采用 10 分钟间隔（`refreshIntervalMs: 0` 会在每个符合条件的步骤注入）。
 
 ## 目录
 
@@ -25,7 +25,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-当模型需要按用户所在时区解释未限定的日期与时间，且请求本地浏览器时区可用或已配置的回退值可接受时，挂载此插件。每次注入都是持久历史中额外的一条 user 角色消息；当按步骤读数超出对话需要时，用 `refreshIntervalMs` 调度。随发行版交付的 Web 组合不含宿主 `time-context` 行，由 `standard`、`cordis` 与 `ptc` preset 把它声明在消费它的提醒工具旁，而 `minimal` 两者都不声明。
+当模型需要按用户所在时区解释未限定的日期与时间，且请求本地浏览器时区可用或已配置的回退值可接受时，通过 `enabled: true` 挂载并开启此插件。每次注入都是持久历史中额外的一条 user 角色消息；当按步骤读数超出对话需要时，用 `refreshIntervalMs` 调度。随发行版交付的 Web 组合不含宿主 `time-context` 行，由 `standard`、`cordis` 与 `ptc` preset 把它声明在消费它的提醒工具旁（默认关闭注入，需显式设置 `enabled: true` 开启），而 `minimal` 两者都不声明。
 
 ### 模型能得到什么
 
@@ -33,16 +33,18 @@ kind: "package-reference"
 
 ### 配置
 
-最小挂载无需任何配置。正的 `refreshIntervalMs` 会抑制距最近一次注入不足该毫秒数的注入；省略时采用 600000 毫秒（10 分钟），设为 `0` 时，每个信号尚未中止且将进入步骤的合格 pre-step 都会注入。
+时间上下文注入默认关闭（`enabled: false`）。需显式设置 `enabled: true` 才会激活按步骤时钟注入。即使 `enabled` 为 `false`，任何显式配置的 `timeZone` 或 `refreshIntervalMs` 仍会在插件加载时校验并在值非法时立即报错。正的 `refreshIntervalMs` 会抑制距最近一次注入不足该毫秒数的注入；省略时采用 600000 毫秒（10 分钟），设为 `0` 时，每个信号尚未中止且将进入步骤的合格 pre-step 都会注入。
 
 ```yaml
 - name: '@deepseek-ai/dsh-time-context'
   config:
+    enabled: true
     timeZone: Asia/Shanghai
 ```
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
+| `enabled` | `false` | 启用按步骤持久化时间上下文注入 |
 | `timeZone` | 进程时区 | 当前开放轮次没有唯一浏览器时区时的显示回退时区 |
 | `refreshIntervalMs` | `600000`（10 分钟） | 同一会话中两次持久注入之间的最小毫秒数 |
 

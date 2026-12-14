@@ -17,6 +17,7 @@ import { resolveRepoRoot } from './broker.ts'
 import { checkDraftGates } from './drafts.ts'
 import { executeVeCommand, formatDraftGateCheckResult } from './handler.ts'
 import { WORKFLOW_STAGE_IDS } from './schemas.ts'
+import { promoteAgreedRoleLessons } from './seeds.ts'
 import {
   buildVeRoleSystemPromptSection,
   getVeSessionRoleState,
@@ -25,6 +26,7 @@ import {
   registerVeRoleProjectionHandle,
   veRoleProjectionDefinition,
 } from './session-role.ts'
+import { installSubagentFailureReminder } from './subagent-failure-reminder.ts'
 import type { DraftGateCheckResult, RepoArtifactsCheckResult, WorkflowStageId } from './types.ts'
 
 /** Cordis plugin name for `@deepseek-ai/dsh-command-ve`. */
@@ -158,12 +160,30 @@ export async function apply(ctx: Context): Promise<void> {
     recordFallbackVeSessionRoleEvent(session, event)
   })
 
+  // Stateless runtime subagent failure reminder for top-level impl-lead and audit-lead sessions.
+  installSubagentFailureReminder(ctx)
+
   // Optional Cordis service mount: keeps `inject = ['commands']` unchanged so
   // minimal hosts without `tools` compose cleanly without extra dependencies.
   ctx.inject(['tools'] as never, (inner: Context) => {
     const toolsService = inner.get('tools') as MinimalToolsService | undefined
     if (toolsService === undefined || typeof toolsService.register !== 'function') {
       return
+    }
+
+    const MAX_PENDING_PROMOTION_NOTES = 64
+    const pendingPromotionNotes = new Map<string, string>()
+    const makePromotionNoteKey = (r: RepoArtifactsCheckResult): string =>
+      `${r.repoRoot}\0${r.runId ?? ''}\0${r.stage ?? ''}\0${r.checkedCount}\0${String(r.ok)}`
+    const setPendingPromotionNote = (key: string, note: string): void => {
+      pendingPromotionNotes.delete(key)
+      pendingPromotionNotes.set(key, note)
+      if (pendingPromotionNotes.size > MAX_PENDING_PROMOTION_NOTES) {
+        const oldestKey = pendingPromotionNotes.keys().next().value
+        if (oldestKey !== undefined) {
+          pendingPromotionNotes.delete(oldestKey)
+        }
+      }
     }
 
     const disposeDraft = toolsService.register({
@@ -295,10 +315,21 @@ export async function apply(ctx: Context): Promise<void> {
           additionalProperties: false,
         },
         render(_args, value) {
-          return [{ type: 'text', text: formatRepoArtifactsReport(value as RepoArtifactsCheckResult) }]
+          const typed = value as RepoArtifactsCheckResult
+          const report = formatRepoArtifactsReport(typed)
+          let note: string | undefined
+          if (typed.ok) {
+            const key = makePromotionNoteKey(typed)
+            const pending = pendingPromotionNotes.get(key)
+            if (pending !== undefined) {
+              pendingPromotionNotes.delete(key)
+              note = pending
+            }
+          }
+          return [{ type: 'text', text: note !== undefined ? `${report}\n${note}` : report }]
         },
       },
-      isConcurrencySafe: () => true,
+      isConcurrencySafe: args => (args as { readonly stage?: unknown } | undefined)?.stage !== 'stage_6_finalize',
       async execute(args: unknown, exec?: unknown) {
         if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
           throw new Error('ve_check_artifacts requires an object argument when provided.')
@@ -326,11 +357,47 @@ export async function apply(ctx: Context): Promise<void> {
             ...(raw.stage !== undefined ? { stage: raw.stage as WorkflowStageId } : {}),
           }
           : undefined
-        return checkRepoArtifacts(repoRoot, options)
+        const result = await checkRepoArtifacts(repoRoot, options)
+        if (raw.stage === 'stage_6_finalize') {
+          const noteKey = makePromotionNoteKey(result)
+          pendingPromotionNotes.delete(noteKey)
+          if (result.ok) {
+            try {
+              const summary = await promoteAgreedRoleLessons(repoRoot)
+              const notes: string[] = []
+              if (summary.totalPromoted > 0) {
+                const details = summary.entries
+                  .filter(entry => entry.status === 'promoted' && entry.promotedCount > 0)
+                  .map(entry => `${entry.role}(${entry.promotedCount})`)
+                  .join(', ')
+                notes.push(`Layer 2 role lessons auto-promoted (${summary.totalPromoted}): ${details} -> [同行判定通过].`)
+              }
+              const unsafeEntries = summary.entries.filter(
+                (entry): entry is Extract<typeof entry, { readonly status: 'unsafe' }> => entry.status === 'unsafe',
+              )
+              if (unsafeEntries.length > 0) {
+                const unsafeDetails = unsafeEntries.map(entry => `${entry.role} (${entry.reason})`).join('; ')
+                notes.push(`Warning: Layer 2 role lessons auto-promotion skipped unsafe target(s): ${unsafeDetails}.`)
+              }
+              if (notes.length > 0) {
+                setPendingPromotionNote(noteKey, notes.join('\n'))
+              }
+            } catch (error) {
+              // Non-fatal IO/lock failure must never fail a passing stage_6_finalize check.
+              const msg = error instanceof Error ? error.message : String(error)
+              setPendingPromotionNote(
+                noteKey,
+                `Warning: Layer 2 role lessons auto-promotion failed (non-fatal): ${msg}`,
+              )
+            }
+          }
+        }
+        return result
       },
     })
 
     inner.effect(() => () => {
+      pendingPromotionNotes.clear()
       disposeDraft()
       disposeArtifacts()
     })

@@ -388,7 +388,7 @@ describe('Static schemas and state machine (Oracle 5)', () => {
           occurred_at: '2026-12-13T10:01:00Z',
           stage: 'stage_2_milestone_b' as const,
           agent_role: 'worker',
-          tool_name: 'wait_agent' as const,
+          tool_name: 'send_message' as const,
           error_summary: 'err 2',
         },
       ],

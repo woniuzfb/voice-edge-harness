@@ -262,7 +262,6 @@ export const STOP_REASONS: readonly ExternalReviewStopReason[] = [
   'converged_zero_defects',
   'terminal_round_recheck_closed',
   'max_rounds_reached',
-  'human_architecture_decision',
   'basis_stale',
   'oscillation',
   'read_only_report',
@@ -282,7 +281,6 @@ export const READ_ONLY_STOP_REASONS: readonly ExternalReviewStopReason[] = STOP_
 /** Allowed escalation `stop_reason` values for revisable final handoff. */
 export const REVISABLE_ESCALATION_STOP_REASONS: readonly ExternalReviewStopReason[] = [
   'max_rounds_reached',
-  'human_architecture_decision',
   'basis_stale',
   'oscillation',
   'user_intent_deviation',
@@ -290,7 +288,6 @@ export const REVISABLE_ESCALATION_STOP_REASONS: readonly ExternalReviewStopReaso
 
 /** Allowed early-escalation `stop_reason` values when stopping before `max_rounds`. */
 export const EARLY_ESCALATION_STOP_REASONS: readonly ExternalReviewStopReason[] = [
-  'human_architecture_decision',
   'basis_stale',
   'oscillation',
   'user_intent_deviation',
@@ -374,7 +371,6 @@ export const SUBAGENT_FAILURE_TOOL_NAMES: readonly SubagentFailureToolName[] = [
   'subagent',
   'subagent_fork',
   'send_message',
-  'wait_agent',
 ] as const
 
 /** Allowed keys for `manifest.json -> subagent_failure_guard`. */
@@ -612,9 +608,9 @@ export const MINIMAL_ARTIFACT_EXAMPLES: Readonly<Record<MinimalExampleArtifactTy
     }),
   },
   role_lessons: {
-    label: '.memory/ve/roles/ (allowed layout & v1 cross-session Layer 2 lesson entry)',
+    label: '.memory/ve/roles/ (allowed layout & v1 two-stage cross-session Layer 2 lesson entry)',
     example:
-      '.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md} (header: <!-- ve-layer2-peer-review: v1 -->; new/edited in current session: - [待同行判定: <run_id>] <lesson>; approved by next independent same-role session: - [同行判定通过: <reviewer> @ YYYY-MM-DD] <lesson>)',
+      '.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md} (header: <!-- ve-layer2-peer-review: v1 -->; new/edited in current session: - [待同行判定: <run_id>] <lesson>; agreed by next independent same-role session: - [同行同意: <reviewer> @ YYYY-MM-DD] <lesson>; auto-promoted by ve_check_artifacts on stage_6_finalize pass: - [同行判定通过: <reviewer> @ YYYY-MM-DD] <lesson>)',
   },
 } as const
 
@@ -692,11 +688,9 @@ export const ARTIFACT_SHARED_HINTS = {
   roleLessonsOversized:
     'Back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/, archive older entries into .memory/ve/roles/<role>/ARCHIVE.md, and keep active lessons.md <= 10 KiB.',
   roleLessonsUnreviewed:
-    'Do not leave untagged bare lesson entries in active lessons.md: mark new/edited entries in the current session with [待同行判定] (or [待同行判定: <run_id>], NEVER self-sign [同行判定通过] and NEVER spawn a same-session peer-review subagent) for the next independent same-role session to judge at STARTUP GATE, or back up to .memory/ve/history/ and remove them.',
+    'Do not leave untagged bare lesson entries in active lessons.md: mark new/edited entries in the current session with [待同行判定] (or [待同行判定: <run_id>], NEVER self-sign [同行同意] or [同行判定通过] and NEVER spawn a same-session peer-review subagent) for the next independent same-role session to judge at STARTUP GATE, or back up to .memory/ve/history/ and remove them.',
   roleLessonsInvalidStatus:
-    'Back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/ and remove/archive rejected, draft, or invalid-status entries from active lessons.md.',
-  roleLessonsRedlineConflict:
-    'CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md: back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/ and delete/archive the conflicting entry immediately.',
+    'Back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/ and remove/archive rejected, draft, mixed-stage, or invalid-status entries from active lessons.md.',
   draftStateMissing:
     'Restore or create state.json conforming to DraftState Schema v2 inside the draft directory and re-run ve_check_artifacts.',
   draftStatePathSafety:

@@ -18,20 +18,20 @@
   en: 7c81da053edfcf0b
   zh: 3576bedd46edb94f
 /deepseek-ai-dsh-command-ve/use-this-package/command-reference:
-  en: 8e3887e6747ee102
-  zh: 30d85512468de7a7
+  en: 9551dd5b7239c8a4
+  zh: 6f552f57f751d504
 /deepseek-ai-dsh-command-ve/use-this-package/attachment-validation:
   en: d9469f9be18b931b
   zh: 369eec768f9efbee
 /deepseek-ai-dsh-command-ve/use-this-package/optional-ve-check-draft-and-ve-check-artifacts-tools:
-  en: cefe9804d2b0bd8e
-  zh: d119d4d7f5a5e7fb
+  en: 7d11eeb74b079fa0
+  zh: c73491708d151115
 /deepseek-ai-dsh-command-ve/understand-the-implementation:
   en: 42b15ac6321706aa
   zh: 4ed0861911abaf5d
 /deepseek-ai-dsh-command-ve/understand-the-implementation/source-map:
-  en: 226821f2a289ea3a
-  zh: 4f877f830fae707f
+  en: 33d9d9bc4d2e5992
+  zh: 14bb7420a4cab03a
 /deepseek-ai-dsh-command-ve/further-exploration:
   en: eca0946fcf71f249
   zh: 84b79a7e1d11d175
@@ -71,6 +71,18 @@
 /deepseek-ai-dsh-command-ve/model-experience/three-role-system-prompt-redline-injection-via-systemprompt/kv-cache-effect:
   en: ea87e4f3994bf856
   zh: ee1597df86b4abb3
+/deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-subagent-failure-reminder-via-agent-pre-step:
+  en: 9bf4b446f6a49330
+  zh: fcac260ede39f7da
+/deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-subagent-failure-reminder-via-agent-pre-step/what-the-model-sees:
+  en: 37a225ae39ccbcad
+  zh: fa0240054e2a0927
+/deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-subagent-failure-reminder-via-agent-pre-step/token-effect:
+  en: f433d5e1c6db29bf
+  zh: a5dfa58e8a1fb2be
+/deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-subagent-failure-reminder-via-agent-pre-step/kv-cache-effect:
+  en: ed811251123e657e
+  zh: 3093230c6c7d6248
 /deepseek-ai-dsh-command-ve/model-experience/read-only-ve-check-draft-and-ve-check-artifacts-tools:
   en: 1ab84292936b5c0a
   zh: 1c7f9c562956a7c2

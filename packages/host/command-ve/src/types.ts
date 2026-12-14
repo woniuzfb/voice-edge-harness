@@ -302,8 +302,8 @@ export interface ManifestStageGateRecord {
   readonly dual_review_ids: readonly string[]
 }
 
-/** Allowed subagent delegation or wait tool names tracked by `subagent_failure_guard`. */
-export type SubagentFailureToolName = 'subagent' | 'subagent_fork' | 'send_message' | 'wait_agent'
+/** Allowed subagent delegation or messaging tool names tracked by `subagent_failure_guard`. */
+export type SubagentFailureToolName = 'subagent' | 'subagent_fork' | 'send_message'
 
 /** One recorded subagent invocation failure event inside `subagent_failure_guard.events[]`. */
 export interface SubagentFailureEvent {
@@ -313,7 +313,7 @@ export interface SubagentFailureEvent {
   readonly stage: WorkflowStageId
   /** Target subagent role or identifier. */
   readonly agent_role: string
-  /** Failing subagent delegation or wait tool name. */
+  /** Failing subagent delegation or messaging tool name. */
   readonly tool_name: SubagentFailureToolName
   /** Concise summary of the failure error. */
   readonly error_summary: string
@@ -738,7 +738,6 @@ export type ExternalReviewStopReason =
   | 'converged_zero_defects'
   | 'terminal_round_recheck_closed'
   | 'max_rounds_reached'
-  | 'human_architecture_decision'
   | 'basis_stale'
   | 'oscillation'
   | 'read_only_report'

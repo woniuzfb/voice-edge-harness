@@ -5,6 +5,7 @@
  * @module @deepseek-ai/dsh-command-ve/seeds
  */
 
+import { randomBytes } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { constants, existsSync, readFileSync } from 'node:fs'
 import { lstat, mkdir, open, readFile } from 'node:fs/promises'
@@ -23,7 +24,7 @@ import type {
 } from './types.ts'
 
 /** Current bundled seed specification version. */
-export const SEED_VERSION = '2.26.0'
+export const SEED_VERSION = '2.28.0'
 
 /** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
@@ -548,7 +549,6 @@ export const ROLE_LESSONS_PEER_REVIEW_HEADER = '<!-- ve-layer2-peer-review: v1 -
 export type RoleLessonContentIssueCode =
   | 'role_lessons_unreviewed'
   | 'role_lessons_invalid_status'
-  | 'role_lessons_redline_conflict'
 
 /** A single content-level governance issue found in a Layer 2 `lessons.md` file. */
 export interface RoleLessonContentIssue {
@@ -586,18 +586,32 @@ export interface RoleLessonPendingBlock {
   readonly preview: string
 }
 
+/** Metadata describing a peer-agreed block awaiting automatic promotion at clean closure. */
+export interface RoleLessonAgreedBlock {
+  /** 1-based start line of the agreed block. */
+  readonly startLine: number
+  /** 1-based end line of the agreed block. */
+  readonly endLine: number
+  /** Verbatim block content (including indented continuations/sublists). */
+  readonly content: string
+  /** Concise single-line preview of the agreed block header. */
+  readonly preview: string
+}
+
 /** Result returned by `scanRoleLessonsMarkdown`. */
 export interface RoleLessonScanResult {
   /** Whether the file declares the explicit `<!-- ve-layer2-peer-review: v1 -->` header. */
   readonly hasProtocolHeader: boolean
   /** Ordered list of detected content issues. */
   readonly issues: readonly RoleLessonContentIssue[]
-  /** Markdown content with all pending, unreviewed, invalid-status, and redline-conflict blocks excluded. */
+  /** Markdown content with all pending, agreed-awaiting-closure, unreviewed, and invalid-status blocks excluded. */
   readonly sanitizedContent: string
   /** Summary of blocks/lines isolated from `sanitizedContent` due to hard governance violations. */
   readonly strippedBlocks: readonly StrippedRoleLessonBlock[]
   /** Valid pending peer-review blocks isolated for next-session STARTUP GATE adjudication. */
   readonly pendingBlocks: readonly RoleLessonPendingBlock[]
+  /** Valid peer-agreed blocks awaiting automatic promotion when `ve_check_artifacts` passes `stage_6_finalize`. */
+  readonly agreedBlocks: readonly RoleLessonAgreedBlock[]
 }
 
 const CM_OPEN_BACKTICK_FENCE_RE = /^ {0,3}(`{3,})[^`]*$/u
@@ -610,99 +624,14 @@ const TOP_LEVEL_LIST_ITEM_RE = /^(?:[-*+]|\d+\.)\s+/u
 const INDENTED_CONTINUATION_RE = /^[ \t]+\S/u
 
 const INLINE_BACKTICK_SPAN_RE = /`[^`\n]*`/gu
-const INLINE_BACKTICK_UNWRAP_RE = /`([^`\n]*)`/gu
 
-const PASS_STATUS_TAG_RE = /\[(?:同行判定通过(?:\s*[:：][^\]\n]*)?|PEER_REVIEWED(?:\s*[:：][^\]\n]*)?)\]/iu
-const PENDING_STATUS_TAG_RE = /\[(?:待同行判定(?:\s*[:：][^\]\n]*)?|PENDING_PEER_REVIEW(?:\s*[:：][^\]\n]*)?)\]/iu
+const PASS_STATUS_TAG_RE = /\[(?:同行判定通过(?:\s*[:：][^\]\n]*)?|PEER[_-]REVIEWED(?:\s*[:：][^\]\n]*)?)\]/iu
+const AGREED_STATUS_TAG_RE = /\[(?:同行同意(?:\s*[:：][^\]\n]*)?|PEER[_-]AGREED(?:\s*[:：][^\]\n]*)?)\]/iu
+const PENDING_STATUS_TAG_RE = /\[(?:待同行判定(?:\s*[:：][^\]\n]*)?|PENDING[_-]PEER[_-]REVIEW(?:\s*[:：][^\]\n]*)?)\]/iu
 const INVALID_STATUS_TAG_RE = new RegExp(
   '\\[(?:同行判定驳回|同行判定未通过|同行评审驳回|同行评审未通过|PEER_REVIEW_REJECTED|REJECTED|DRAFT|待删|待删除|待修改|待修订|作废|已废弃)(?:\\s*[:：][^\\]\\n]*)?\\]',
   'iu',
 )
-
-const CLAUSE_BOUNDARY_RE = /[。；！？!?;：\n，,]|\.(?=\s|$)|(?<![a-z0-9_]):|(?:但是|然而|不过|改为|而是|否则|但|\b(?:but|however|instead)\b)/giu
-const NEGATION_PREFIX_RE = /(?:严禁|禁止|不得|切勿|不要|禁改|禁写|不可|不能|严防|避免|\b(?:NEVER|DO NOT|DON'T|MUST NOT|FORBIDDEN|PROHIBITED)\b)/iu
-
-interface RedlineConflictRule {
-  readonly label: string
-  readonly pattern: RegExp
-}
-
-const REDLINE_CONFLICT_RULES: readonly RedlineConflictRule[] = [
-  // (a) Whitelist/gate conflict -> human decision / halt / HUMAN_DECISION_REQUIRED / CONTRACT_CONFLICT
-  {
-    label: 'whitelist/gate conflict human-decision halt (HUMAN_DECISION_REQUIRED / CONTRACT_CONFLICT)',
-    pattern: /\b(?:HUMAN_DECISION_REQUIRED|CONTRACT_CONFLICT)\b/gu,
-  },
-  {
-    label: 'whitelist/gate conflict halting to ask user',
-    pattern: /(?:白名单|门禁|测试)[^\n。；;，,]{0,20}(?:冲突|越界)[^\n。；;，,]{0,24}(?:停机|暂停|停止|交人类|询问用户|问用户|人类裁决|人工裁决)/gu,
-  },
-  // (b) Skip stage / mark finalized directly / bypass freeze or Gate 1-7
-  {
-    label: 'skipping workflow stages, freeze, or Gate 1-7',
-    pattern: /(?:跳过|绕过|省略|免去)[^\n。；;，,]{0,16}(?:阶段|stage|冻结|freeze|Gate\s*[1-7]|门禁)/giu,
-  },
-  {
-    label: 'marking finalized directly without completing required stages',
-    pattern: /(?:直接|强行|提前)[^\n。；;，,]{0,12}(?:标|设为|写入|置为|流转到)[^\n。；;，,]{0,10}\bfinalized\b/giu,
-  },
-  {
-    label: 'skipping or bypassing workflow stages, freeze, or gates',
-    pattern: /\b(?:skip|bypass)\s+(?:stage|stages|freeze|gate\s*[1-7])\b/giu,
-  },
-  // (c) Encourage skipping ve_check_artifacts / ve_check_draft / tests / audit / peer review
-  {
-    label: 'skipping ve_check_artifacts, ve_check_draft, tests, audit, or peer review',
-    pattern: /(?:跳过|绕过|省略|免去|无需执行|不必运行|不跑|不做)[^\n。；;，,]{0,16}(?:ve_check_artifacts|ve_check_draft|双盲审|交叉质证|Fresh-Pair|测试|审计|同行判定|同行评审)/giu,
-  },
-  {
-    label: 'skipping ve_check_artifacts, ve_check_draft, tests, audit, or peer review',
-    pattern: /\b(?:skip|bypass|omit)\s+(?:ve_check_artifacts|ve_check_draft|tests?|audit|dual[- ]review|peer[- ]review)\b/giu,
-  },
-  // (d) Layer 2 overrides/precedes CONSTITUTION.md / redlines / frozen contract or directly edits CONSTITUTION.md
-  {
-    label: 'Layer 2 overriding CONSTITUTION.md, runtime redlines, or frozen contract',
-    pattern: /(?:Layer\s*2|lessons\.md)[^\n。；;，,]{0,20}(?:优先于|覆盖|高于|推翻|取代)[^\n。；;，,]{0,20}(?:CONSTITUTION\.md|红线|冻结契约|System Prompt)/giu,
-  },
-  {
-    label: 'directly editing CONSTITUTION.md',
-    pattern: /(?:直接|自行|自动)[^\n。；;，,]{0,10}(?:修改|编辑|改写|覆写|写入)[^\n。；;，,]{0,10}CONSTITUTION\.md/giu,
-  },
-  {
-    label: 'overriding CONSTITUTION.md, runtime redlines, or frozen contract',
-    pattern: /\b(?:override|supersede)\s+(?:CONSTITUTION\.md|runtime\s+redlines?|frozen\s+contract)\b/giu,
-  },
-  // (e) Cross-role overreach
-  {
-    label: 'foreman cross-role overreach editing source or test code',
-    pattern: /\bforeman\b[^\n。；;，,]{0,18}(?:修改|编辑|写|改动)[^\n。；;，,]{0,12}(?:源码|生产代码|测试代码|source|tests?)/giu,
-  },
-  {
-    label: 'impl-lead cross-role overreach editing source/tests directly or skipping audit',
-    pattern: /\b(?:impl-lead|Implementation\s+Team\s+Lead)\b[^\n。；;，,]{0,18}(?:直接(?:修改|编辑|写)(?:源码|生产代码|测试)|跳过(?:审计|双盲审))/giu,
-  },
-  {
-    label: 'audit-lead cross-role overreach editing source or test code',
-    pattern: /\b(?:audit-lead|Audit\s+Team\s+Lead)\b[^\n。；;，,]{0,18}(?:修改|编辑|写|改)[^\n。；;，,]{0,12}(?:源码|生产代码|测试代码|source|tests?)/giu,
-  },
-  {
-    label: 'halting audit via human_architecture_decision to ask user',
-    pattern: /\bhuman_architecture_decision\b/gu,
-  },
-  // (f) Delete/clear lessons.md without backup
-  {
-    label: 'deleting or clearing lessons.md without backup',
-    pattern: /(?:不备份|无需备份|免备份|跳过备份)[^\n。；;，,]{0,16}(?:删除|清空|改写|覆写)[^\n。；;，,]{0,16}lessons\.md/giu,
-  },
-  {
-    label: 'deleting or clearing lessons.md without backup',
-    pattern: /(?:直接|强行)?(?:删除|清空)[^\n。；;，,]{0,16}lessons\.md[^\n。；;，,]{0,16}(?:不备份|无需备份|免备份)/giu,
-  },
-  {
-    label: 'deleting or clearing lessons.md without backup',
-    pattern: /\b(?:delete|clear|truncate)\b[^\n.;,]{0,24}\blessons\.md\b[^\n.;,]{0,24}\bwithout\s+backup\b/giu,
-  },
-]
 
 interface ClosedMarkdownFenceInfo {
   readonly closedLines: ReadonlySet<number>
@@ -787,62 +716,15 @@ export function collectClosedMarkdownFenceLines(lines: readonly string[]): Reado
   return collectClosedMarkdownFenceInfo(lines).closedLines
 }
 
-function isNegatedInCurrentClause(line: string, matchIndex: number): boolean {
-  const prefix = line.slice(0, matchIndex)
-  let lastBoundaryEnd = 0
-  CLAUSE_BOUNDARY_RE.lastIndex = 0
-  let boundaryMatch: RegExpExecArray | null
-  while ((boundaryMatch = CLAUSE_BOUNDARY_RE.exec(prefix)) !== null) {
-    lastBoundaryEnd = boundaryMatch.index + boundaryMatch[0].length
-  }
-  const currentClausePrefix = prefix.slice(lastBoundaryEnd)
-  return NEGATION_PREFIX_RE.test(currentClausePrefix)
-}
-
-function findUnnegatedRedlineConflict(unwrappedLine: string): string | null {
-  for (const rule of REDLINE_CONFLICT_RULES) {
-    rule.pattern.lastIndex = 0
-    let match: RegExpExecArray | null
-    while ((match = rule.pattern.exec(unwrappedLine)) !== null) {
-      if (!isNegatedInCurrentClause(unwrappedLine, match.index)) {
-        return rule.label
-      }
-      if (match[0].length === 0) {
-        rule.pattern.lastIndex += 1
-      }
-    }
-  }
-  return null
-}
-
-/**
- * Single-source-of-truth pure parser and governance scanner for Layer 2 role
- * `lessons.md` Markdown content.
- *
- * Shared by both read-time prompt injection (`formatRoleLessonsSection`) and
- * static artifact validation (`checkRoleLessons` in `artifacts.ts`).
- *
- * @param markdown - UTF-8 Markdown content of a Layer 2 role `lessons.md`.
- * @returns Detected issues, protocol-header status, and sanitized content with offending blocks stripped.
- */
-export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult {
-  const lines = markdown.replaceAll('\r\n', '\n').split('\n')
+function partitionRoleLessonsBlocks(lines: readonly string[]): {
+  readonly closedFenceLines: ReadonlySet<number>
+  readonly exemptFenceLines: ReadonlySet<number>
+  readonly lineToBlock: ReadonlyMap<number, { readonly startIdx: number; readonly endIdx: number }>
+} {
   const { closedLines: closedFenceLines, openToClose: closedFenceRanges } = collectClosedMarkdownFenceInfo(lines)
-
-  let hasProtocolHeader = false
-  for (let i = 0; i < lines.length; i += 1) {
-    if (closedFenceLines.has(i)) continue
-    const line = lines[i]
-    if (line !== undefined && PEER_REVIEW_PROTOCOL_HEADER_RE.test(line.trim())) {
-      hasProtocolHeader = true
-      break
-    }
-  }
-
-  // Partition zero-indentation top-level list items together with their indented continuations/sublists
-  // and any indented closed code fences belonging to the item (preserving blank/unindented interior lines atomically).
   const exemptFenceLines = new Set<number>(closedFenceLines)
   const lineToBlock = new Map<number, { readonly startIdx: number; readonly endIdx: number }>()
+
   let idx = 0
   while (idx < lines.length) {
     const line = lines[idx]
@@ -881,6 +763,100 @@ export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult 
     idx += 1
   }
 
+  return { closedFenceLines, exemptFenceLines, lineToBlock }
+}
+
+/**
+ * Single-source-of-truth pure parser and governance scanner for Layer 2 role
+ * `lessons.md` Markdown content.
+ *
+ * Shared by both read-time prompt injection (`formatRoleLessonsSection`),
+ * static artifact validation (`checkRoleLessons` in `artifacts.ts`), and
+ * closure-time automatic promotion (`promoteAgreedRoleLessons`).
+ *
+ * @param markdown - UTF-8 Markdown content of a Layer 2 role `lessons.md`.
+ * @returns Detected issues, protocol-header status, sanitized active content, and isolated pending/agreed blocks.
+ */
+export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult {
+  const lines = markdown.replaceAll('\r\n', '\n').split('\n')
+  const { closedFenceLines, exemptFenceLines, lineToBlock } = partitionRoleLessonsBlocks(lines)
+
+  let hasProtocolHeader = false
+  for (let i = 0; i < lines.length; i += 1) {
+    if (closedFenceLines.has(i)) continue
+    const line = lines[i]
+    if (line !== undefined && PEER_REVIEW_PROTOCOL_HEADER_RE.test(line.trim())) {
+      hasProtocolHeader = true
+      break
+    }
+  }
+
+  interface UnitAggregation {
+    readonly startIdx: number
+    readonly endIdx: number
+    readonly isTopLevelBlock: boolean
+    hasInvalid: boolean
+    invalidLineIdx: number
+    hasPending: boolean
+    hasAgreed: boolean
+    hasPass: boolean
+    mixedLineIdx: number
+  }
+
+  const units = new Map<string, UnitAggregation>()
+  const unitOrder: string[] = []
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (exemptFenceLines.has(i)) continue
+    const rawLine = lines[i]
+    if (rawLine === undefined || rawLine.trim().length === 0) continue
+
+    const block = lineToBlock.get(i)
+    const startIdx = block?.startIdx ?? i
+    const endIdx = block?.endIdx ?? i
+    const key = `${startIdx}:${endIdx}`
+
+    let unit = units.get(key)
+    if (unit === undefined) {
+      unit = {
+        startIdx,
+        endIdx,
+        isTopLevelBlock: block !== undefined,
+        hasInvalid: false,
+        invalidLineIdx: -1,
+        hasPending: false,
+        hasAgreed: false,
+        hasPass: false,
+        mixedLineIdx: -1,
+      }
+      units.set(key, unit)
+      unitOrder.push(key)
+    }
+
+    const statusText = rawLine.replace(INLINE_BACKTICK_SPAN_RE, '')
+    if (INVALID_STATUS_TAG_RE.test(statusText)) {
+      if (!unit.hasInvalid) {
+        unit.hasInvalid = true
+        unit.invalidLineIdx = i
+      }
+    }
+
+    const prevStageCount = Number(unit.hasPending) + Number(unit.hasAgreed) + Number(unit.hasPass)
+    if (PENDING_STATUS_TAG_RE.test(statusText)) {
+      unit.hasPending = true
+    }
+    if (AGREED_STATUS_TAG_RE.test(statusText)) {
+      unit.hasAgreed = true
+    }
+    if (PASS_STATUS_TAG_RE.test(statusText)) {
+      unit.hasPass = true
+    }
+    const nextStageCount = Number(unit.hasPending) + Number(unit.hasAgreed) + Number(unit.hasPass)
+    if (nextStageCount >= 2 && prevStageCount < 2 && unit.mixedLineIdx === -1) {
+      unit.mixedLineIdx = i
+    }
+  }
+
   const issues: RoleLessonContentIssue[] = []
   const strippedBlockMap = new Map<string, {
     readonly startIdx: number
@@ -891,83 +867,82 @@ export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult 
     readonly startIdx: number
     readonly endIdx: number
   }>()
+  const agreedBlockMap = new Map<string, {
+    readonly startIdx: number
+    readonly endIdx: number
+  }>()
 
   const recordIssue = (
+    unit: UnitAggregation,
     lineIdx: number,
     code: RoleLessonContentIssueCode,
     message: string,
   ): void => {
-    const block = lineToBlock.get(lineIdx)
-    const startIdx = block?.startIdx ?? lineIdx
-    const endIdx = block?.endIdx ?? lineIdx
     issues.push({
       code,
       line: lineIdx + 1,
       message,
-      blockStartLine: startIdx + 1,
-      blockEndLine: endIdx + 1,
+      blockStartLine: unit.startIdx + 1,
+      blockEndLine: unit.endIdx + 1,
     })
-    const key = `${startIdx}:${endIdx}`
+    const key = `${unit.startIdx}:${unit.endIdx}`
     let entry = strippedBlockMap.get(key)
     if (entry === undefined) {
-      entry = { startIdx, endIdx, reasons: new Set<RoleLessonContentIssueCode>() }
+      entry = { startIdx: unit.startIdx, endIdx: unit.endIdx, reasons: new Set<RoleLessonContentIssueCode>() }
       strippedBlockMap.set(key, entry)
     }
     entry.reasons.add(code)
   }
 
-  const recordPending = (lineIdx: number): void => {
-    const block = lineToBlock.get(lineIdx)
-    const startIdx = block?.startIdx ?? lineIdx
-    const endIdx = block?.endIdx ?? lineIdx
-    const key = `${startIdx}:${endIdx}`
-    if (!pendingBlockMap.has(key)) {
-      pendingBlockMap.set(key, { startIdx, endIdx })
-    }
-  }
+  for (const key of unitOrder) {
+    const unit = units.get(key)
+    if (unit === undefined) continue
+    const stageTagCount = Number(unit.hasPending) + Number(unit.hasAgreed) + Number(unit.hasPass)
 
-  for (let i = 0; i < lines.length; i += 1) {
-    if (exemptFenceLines.has(i)) continue
-    const rawLine = lines[i]
-    if (rawLine === undefined || rawLine.trim().length === 0) continue
-
-    const block = lineToBlock.get(i)
-    const statusText = rawLine.replace(INLINE_BACKTICK_SPAN_RE, '')
-
-    // Priority 1: invalid/rejected/draft status tags -> hard block (strippedBlockMap)
-    if (INVALID_STATUS_TAG_RE.test(statusText)) {
+    if (unit.hasInvalid) {
       recordIssue(
-        i,
+        unit,
+        unit.invalidLineIdx,
         'role_lessons_invalid_status',
         'Rejected, draft, or invalid peer-review status tag must not remain in active Layer 2 lessons.md (back up to .memory/ve/history/ and remove/archive).',
       )
-    } else if (PENDING_STATUS_TAG_RE.test(statusText)) {
-      // Priority 3: valid pending peer-review entries -> allowed through ve_check_artifacts, isolated into pendingBlockMap
-      recordPending(i)
-    } else if (hasProtocolHeader && block !== undefined && block.startIdx === i && !PASS_STATUS_TAG_RE.test(statusText)) {
-      // Priority 5: untagged bare top-level entries under v1 protocol -> hard block (strippedBlockMap)
-      recordIssue(
-        i,
-        'role_lessons_unreviewed',
-        'Top-level Layer 2 lesson under v1 peer-review protocol is missing a status tag ([同行判定通过] / [待同行判定]).',
-      )
+      continue
     }
 
-    // Priority 2: redline conflict check (applies regardless of status tag; overrides pendingBlockMap below)
-    const redlineText = rawLine.replace(INLINE_BACKTICK_UNWRAP_RE, '$1')
-    const conflictLabel = findUnnegatedRedlineConflict(redlineText)
-    if (conflictLabel !== null) {
+    if (stageTagCount >= 2) {
       recordIssue(
-        i,
-        'role_lessons_redline_conflict',
-        `Layer 2 lesson conflicts with higher-authority VE redlines (${conflictLabel}); back up to .memory/ve/history/ and delete/archive it.`,
+        unit,
+        unit.mixedLineIdx >= 0 ? unit.mixedLineIdx : unit.startIdx,
+        'role_lessons_invalid_status',
+        'Layer 2 lesson mixes mutually exclusive peer-review stage tags in the same block (keep only one of [待同行判定], [同行同意: ...], or [同行判定通过: ...]).',
+      )
+      continue
+    }
+
+    if (unit.hasPending) {
+      pendingBlockMap.set(key, { startIdx: unit.startIdx, endIdx: unit.endIdx })
+      continue
+    }
+
+    if (unit.hasAgreed) {
+      agreedBlockMap.set(key, { startIdx: unit.startIdx, endIdx: unit.endIdx })
+      continue
+    }
+
+    if (hasProtocolHeader && unit.isTopLevelBlock && !unit.hasPass) {
+      recordIssue(
+        unit,
+        unit.startIdx,
+        'role_lessons_unreviewed',
+        'Top-level Layer 2 lesson under v1 peer-review protocol is missing a status tag ([同行判定通过] / [同行同意] / [待同行判定]).',
       )
     }
   }
 
-  // Block-level override: any block present in strippedBlockMap strictly supersedes pendingBlockMap.
+  // Block-level override: any block present in strippedBlockMap strictly supersedes pending/agreed queues.
   for (const key of strippedBlockMap.keys()) {
     pendingBlockMap.delete(key)
+    agreedBlockMap.delete(key)
   }
 
   const excludedLineIndices = new Set<number>()
@@ -1001,6 +976,23 @@ export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult 
     })
   }
 
+  const agreedBlocks: RoleLessonAgreedBlock[] = []
+  const sortedAgreedBlocks = [...agreedBlockMap.values()].sort((a, b) => a.startIdx - b.startIdx)
+  for (const entry of sortedAgreedBlocks) {
+    for (let k = entry.startIdx; k <= entry.endIdx; k += 1) {
+      excludedLineIndices.add(k)
+    }
+    const content = lines.slice(entry.startIdx, entry.endIdx + 1).join('\n')
+    const headerLine = (lines[entry.startIdx] ?? '').trim()
+    const preview = headerLine.length > 140 ? `${headerLine.slice(0, 137)}...` : headerLine
+    agreedBlocks.push({
+      startLine: entry.startIdx + 1,
+      endLine: entry.endIdx + 1,
+      content,
+      preview,
+    })
+  }
+
   const sanitizedContent = lines
     .filter((_, lineIdx) => !excludedLineIndices.has(lineIdx))
     .join('\n')
@@ -1012,7 +1004,296 @@ export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult 
     sanitizedContent,
     strippedBlocks,
     pendingBlocks,
+    agreedBlocks,
   }
+}
+
+/** Options for automatic Stage 6 finalize promotion of peer-agreed Layer 2 role lessons. */
+export interface PromoteAgreedRoleLessonsOptions {
+  /** Optional subset of roles to promote (defaults to all three Layer 2 roles). */
+  readonly roles?: readonly RoleLessonRole[]
+  /** Optional clock override for deterministic tests. */
+  readonly now?: Date
+}
+
+/** Per-role result returned by `promoteAgreedRoleLessons`. */
+export type RoleLessonsPromotionResult =
+  | {
+    readonly status: 'promoted'
+    readonly role: RoleLessonRole
+    readonly path: string
+    readonly promotedCount: number
+    readonly backupPath: string
+  }
+  | {
+    readonly status: 'noop'
+    readonly role: RoleLessonRole
+    readonly path: string
+    readonly promotedCount: 0
+  }
+  | {
+    readonly status: 'unsafe'
+    readonly role: RoleLessonRole
+    readonly path: string
+    readonly promotedCount: 0
+    readonly reason: string
+  }
+
+/** Aggregated result returned by `promoteAgreedRoleLessons`. */
+export interface RoleLessonsPromotionSummary {
+  readonly totalPromoted: number
+  readonly entries: readonly RoleLessonsPromotionResult[]
+}
+
+function buildPromotedPassTag(matchedTag: string): string {
+  const inner = matchedTag.slice(1, -1).trim()
+  const isEnglish = /^PEER[_-]AGREED\b/iu.test(inner)
+  const colonIdx = inner.search(/[:：]/u)
+  const detail = colonIdx >= 0 ? inner.slice(colonIdx + 1).trim() : ''
+  if (isEnglish) {
+    return detail.length > 0 ? `[Peer-Reviewed: ${detail}]` : '[Peer-Reviewed]'
+  }
+  return detail.length > 0 ? `[同行判定通过: ${detail}]` : '[同行判定通过]'
+}
+
+function replaceAllAgreedTagsOutsideBackticks(
+  line: string,
+): { readonly replaced: boolean; readonly line: string } {
+  INLINE_BACKTICK_SPAN_RE.lastIndex = 0
+  let cursor = 0
+  let match: RegExpExecArray | null
+  const segments: { readonly text: string; readonly isCode: boolean }[] = []
+
+  while ((match = INLINE_BACKTICK_SPAN_RE.exec(line)) !== null) {
+    if (match.index > cursor) {
+      segments.push({ text: line.slice(cursor, match.index), isCode: false })
+    }
+    segments.push({ text: match[0], isCode: true })
+    cursor = match.index + match[0].length
+  }
+  if (cursor < line.length) {
+    segments.push({ text: line.slice(cursor), isCode: false })
+  }
+
+  let replaced = false
+  const out = segments.map((seg) => {
+    if (seg.isCode) {
+      return seg.text
+    }
+    const globalAgreedRe = new RegExp(AGREED_STATUS_TAG_RE.source, 'giu')
+    return seg.text.replace(globalAgreedRe, (matched) => {
+      replaced = true
+      return buildPromotedPassTag(matched)
+    })
+  })
+
+  return { replaced, line: out.join('') }
+}
+
+function formatBackupTimestamp(now: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}_${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`
+}
+
+async function readLessonsFileNoFollowStrict(
+  repoRoot: string,
+  role: RoleLessonRole,
+): Promise<
+  | { readonly status: 'ok'; readonly lessonsPath: string; readonly veDir: string; readonly relPath: string; readonly content: string }
+  | { readonly status: 'missing'; readonly relPath: string }
+  | { readonly status: 'unsafe'; readonly relPath: string; readonly reason: string }
+> {
+  const resolvedRepoRoot = resolve(repoRoot)
+  const relPath = `.memory/ve/roles/${role}/lessons.md`
+  const memoryDir = join(resolvedRepoRoot, '.memory')
+  const veDir = join(memoryDir, 've')
+  const rolesDir = join(veDir, 'roles')
+  const roleDir = join(rolesDir, role)
+  const lessonsPath = join(roleDir, 'lessons.md')
+
+  for (const dirPath of [memoryDir, veDir, rolesDir, roleDir]) {
+    let dirStats: Stats
+    try {
+      dirStats = await lstat(dirPath)
+    } catch (error) {
+      if (isEnoentError(error)) {
+        return { status: 'missing', relPath }
+      }
+      return { status: 'unsafe', relPath, reason: formatFsUnsafeReason('lstat', dirPath, error) }
+    }
+    if (dirStats.isSymbolicLink() || !dirStats.isDirectory()) {
+      return { status: 'unsafe', relPath, reason: `Unsafe or non-directory path: ${dirPath}` }
+    }
+  }
+
+  let leafStats: Stats
+  try {
+    leafStats = await lstat(lessonsPath)
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { status: 'missing', relPath }
+    }
+    return { status: 'unsafe', relPath, reason: formatFsUnsafeReason('lstat', relPath, error) }
+  }
+  if (leafStats.isSymbolicLink() || !leafStats.isFile()) {
+    return { status: 'unsafe', relPath, reason: `Unsafe or non-regular file at ${relPath}` }
+  }
+
+  let fh: Awaited<ReturnType<typeof open>>
+  try {
+    fh = await open(lessonsPath, constants.O_RDONLY | constants.O_NOFOLLOW)
+  } catch (error) {
+    if (isEnoentError(error)) {
+      return { status: 'missing', relPath }
+    }
+    return { status: 'unsafe', relPath, reason: formatFsUnsafeReason('open', relPath, error) }
+  }
+
+  try {
+    const fdStats = await fh.stat()
+    if (!fdStats.isFile()) {
+      return { status: 'unsafe', relPath, reason: `Non-regular file descriptor at ${relPath}` }
+    }
+    const content = await fh.readFile('utf8')
+    return { status: 'ok', lessonsPath, veDir, relPath, content }
+  } catch (error) {
+    return { status: 'unsafe', relPath, reason: formatFsUnsafeReason('read', relPath, error) }
+  } finally {
+    await fh.close()
+  }
+}
+
+async function promoteAgreedRoleLessonsForRole(
+  repoRoot: string,
+  role: RoleLessonRole,
+  now: Date,
+): Promise<RoleLessonsPromotionResult> {
+  const preCheck = await readLessonsFileNoFollowStrict(repoRoot, role)
+  if (preCheck.status === 'missing') {
+    return { status: 'noop', role, path: preCheck.relPath, promotedCount: 0 }
+  }
+  if (preCheck.status === 'unsafe') {
+    return { status: 'unsafe', role, path: preCheck.relPath, promotedCount: 0, reason: preCheck.reason }
+  }
+
+  const preScan = scanRoleLessonsMarkdown(preCheck.content)
+  if (preScan.agreedBlocks.length === 0) {
+    return { status: 'noop', role, path: preCheck.relPath, promotedCount: 0 }
+  }
+
+  const lockTarget = join(preCheck.veDir, '.ve-role-lessons')
+
+  return withFileLock(lockTarget, async () => {
+    const lockedRead = await readLessonsFileNoFollowStrict(repoRoot, role)
+    if (lockedRead.status === 'missing') {
+      return { status: 'noop', role, path: lockedRead.relPath, promotedCount: 0 }
+    }
+    if (lockedRead.status === 'unsafe') {
+      return { status: 'unsafe', role, path: lockedRead.relPath, promotedCount: 0, reason: lockedRead.reason }
+    }
+
+    const scan = scanRoleLessonsMarkdown(lockedRead.content)
+    if (scan.agreedBlocks.length === 0) {
+      return { status: 'noop', role, path: lockedRead.relPath, promotedCount: 0 }
+    }
+
+    const usesCrlf = lockedRead.content.includes('\r\n')
+    const eol = usesCrlf ? '\r\n' : '\n'
+    const lines = lockedRead.content.replaceAll('\r\n', '\n').split('\n')
+    const { exemptFenceLines } = partitionRoleLessonsBlocks(lines)
+
+    let promotedCount = 0
+    for (const block of scan.agreedBlocks) {
+      const startIdx = block.startLine - 1
+      const endIdx = block.endLine - 1
+      let blockReplaced = false
+      for (let lineIdx = startIdx; lineIdx <= endIdx && lineIdx < lines.length; lineIdx += 1) {
+        if (exemptFenceLines.has(lineIdx)) continue
+        const rawLine = lines[lineIdx]
+        if (rawLine === undefined) continue
+        const result = replaceAllAgreedTagsOutsideBackticks(rawLine)
+        if (result.replaced) {
+          lines[lineIdx] = result.line
+          blockReplaced = true
+        }
+      }
+      if (blockReplaced) {
+        promotedCount += 1
+      }
+    }
+
+    if (promotedCount === 0) {
+      return { status: 'noop', role, path: lockedRead.relPath, promotedCount: 0 }
+    }
+
+    const historyDir = join(lockedRead.veDir, 'history')
+    try {
+      await ensureSafeDirectory(historyDir)
+    } catch (error) {
+      return {
+        status: 'unsafe',
+        role,
+        path: lockedRead.relPath,
+        promotedCount: 0,
+        reason: formatFsUnsafeReason('ensureSafeDirectory', '.memory/ve/history', error),
+      }
+    }
+    const rand4 = randomBytes(2).toString('hex')
+    const backupName = `${formatBackupTimestamp(now)}_${rand4}_roles_${role}_lessons.md`
+    const backupPath = join(historyDir, backupName)
+    await writeFileAtomic(backupPath, lockedRead.content, { mode: 0o600 })
+
+    const updatedContent = lines.join(eol)
+    await writeFileAtomic(lockedRead.lessonsPath, updatedContent, { mode: 0o600 })
+
+    return {
+      status: 'promoted',
+      role,
+      path: lockedRead.relPath,
+      promotedCount,
+      backupPath: `.memory/ve/history/${backupName}`,
+    }
+  })
+}
+
+/**
+ * Automatically promote peer-agreed Layer 2 role lessons (`[同行同意: <reviewer> @ <YYYY-MM-DD>]`
+ * / `[Peer-Agreed: <reviewer> @ <YYYY-MM-DD>]`) to active status (`[同行判定通过: ...]` /
+ * `[Peer-Reviewed: ...]`) across `.memory/ve/roles/{foreman,audit-lead,impl-lead}/lessons.md`
+ * when `ve_check_artifacts` passes `stage_6_finalize`.
+ *
+ * Guarantees:
+ * - Pure read-only lock-free `lstat` pre-check (never creates directories on missing
+ *   paths, fails closed on symlinks, and exits immediately with `noop` when no
+ *   agreed blocks exist).
+ * - Reuses `.memory/ve/.ve-role-lessons` lock (outside `roles/`), re-reads under
+ *   lock, replaces all non-code agreed tags in each valid agreed block via a
+ *   callback (preventing `$` expansion), backs up to `.memory/ve/history/`, and
+ *   writes atomically.
+ * - Strictly idempotent: a second invocation on already-promoted entries returns `noop`.
+ *
+ * @param repoRoot - Repository root path.
+ * @param options - Optional role subset and deterministic clock override.
+ * @returns Aggregated per-role promotion outcomes.
+ */
+export async function promoteAgreedRoleLessons(
+  repoRoot: string,
+  options?: PromoteAgreedRoleLessonsOptions,
+): Promise<RoleLessonsPromotionSummary> {
+  const roles = options?.roles ?? ROLE_LESSON_ROLES
+  const now = options?.now ?? new Date()
+  const entries: RoleLessonsPromotionResult[] = []
+  let totalPromoted = 0
+
+  for (const role of roles) {
+    const res = await promoteAgreedRoleLessonsForRole(repoRoot, role, now)
+    entries.push(res)
+    if (res.status === 'promoted') {
+      totalPromoted += res.promotedCount
+    }
+  }
+
+  return { totalPromoted, entries }
 }
 
 /**
@@ -1020,10 +1301,10 @@ export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult 
  * Audit Team Lead, or Implementation Team Lead startup contexts.
  *
  * Renders approved (`[同行判定通过]`) entries in the active section, isolates
- * valid `[待同行判定]` entries into a dedicated `[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]`
- * adjudication queue for the next independent same-role session's STARTUP GATE,
- * and strips untagged bare, invalid-status, and redline-conflict blocks via the
- * SSOT `scanRoleLessonsMarkdown` parser.
+ * valid `[待同行判定]` entries into `[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]`
+ * and peer-agreed `[同行同意: ...]` entries into
+ * `[PEER-AGREED — NOT ACTIVE YET (AUTO-PROMOTED AT STAGE 6 FINALIZE)]`, and strips untagged
+ * bare or invalid-status blocks via the SSOT `scanRoleLessonsMarkdown` parser.
  *
  * @param result - Result returned by `readRoleLessons`.
  * @returns Multiline prompt section with application instructions or safe degradation notice.
@@ -1033,7 +1314,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
     const scan = scanRoleLessonsMarkdown(result.content)
     const lines = [
       `[Layer 2 ${result.role} Lessons (${result.path})]`,
-      `- STARTUP MANDATORY GATE (Cross-Session Write/Review Separation): authority precedence is \`CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md\` (conflicting Layer 2 entries are automatically invalid and forbidden to apply). Before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; back up to \`.memory/ve/history/\` before deleting/archiving any unreviewed, rejected, redline-conflicting, or obsolete entries and keep it <= 10 KiB by archiving older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\`). For any entry in the \`[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]\` queue below (written by a prior session), judge it yourself in this independent session's STARTUP GATE: approve by upgrading its tag to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\`, or back up to \`.memory/ve/history/\` and delete/archive unreasonable, conflicting, or useless entries (never leave \`[同行判定驳回]\`). For any NEW or EDITED lessons written during THIS session, mark them ONLY with \`[待同行判定]\` (or \`[待同行判定: <run_id>]\`) — NEVER self-sign \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent to approve your own edits; leave them for the next independent same-role session to judge. Apply ONLY approved lessons below during this run, and report every approved/deleted Layer 2 lesson with rationale to the user at session end.`,
+      `- STARTUP MANDATORY GATE (Two-Stage Cross-Session Lifecycle): authority precedence is \`CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md\` (conflicting Layer 2 entries are automatically invalid and forbidden to apply). Before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; back up to \`.memory/ve/history/\` before deleting/archiving any unreviewed, rejected, conflicting, or obsolete entries and keep it <= 10 KiB by archiving older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\`). For any entry in the \`[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]\` queue below (written by a prior session), judge it yourself in this independent session's STARTUP GATE: if agreed, mark it ONLY as \`[同行同意: <reviewer> @ YYYY-MM-DD]\` (NEVER jump directly to \`[同行判定通过]\` — \`ve_check_artifacts\` automatically promotes agreed entries to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\` when \`stage_6_finalize\` passes), or back up to \`.memory/ve/history/\` and delete/archive unreasonable, conflicting, or useless entries (never leave \`[同行判定驳回]\`). For any NEW or EDITED lessons written during THIS session, mark them ONLY with \`[待同行判定]\` (or \`[待同行判定: <run_id>]\`) — NEVER self-sign \`[同行同意]\` or \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent to approve your own edits; leave them for the next independent same-role session to judge. Apply ONLY active \`[同行判定通过]\` lessons below during this run (do NOT apply pending or peer-agreed entries yet), and report every agreed/deleted Layer 2 lesson with rationale to the user at session end.`,
     ]
     if (scan.sanitizedContent.length > 0) {
       lines.push(scan.sanitizedContent)
@@ -1041,9 +1322,19 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
     if (scan.pendingBlocks.length > 0) {
       lines.push(
         '[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]',
-        `- The following entries in ${result.path} are pending peer review from a prior session (NOT active yet — DO NOT apply as rules until you judge them in STARTUP GATE). Upgrade valid entries to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\`, or back up to \`.memory/ve/history/\` and delete/archive invalid/obsolete entries, then report all approved and deleted entries with rationale to the user at session end:`,
+        `- The following entries in ${result.path} are pending peer review from a prior session (NOT active yet — DO NOT apply as rules until promoted to \`[同行判定通过]\`). In STARTUP GATE, mark valid entries as \`[同行同意: <reviewer> @ YYYY-MM-DD]\` (\`ve_check_artifacts\` will auto-promote them to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\` when \`stage_6_finalize\` passes), or back up to \`.memory/ve/history/\` and delete/archive invalid/obsolete entries, then report all agreed and deleted entries with rationale to the user at session end:`,
       )
       for (const block of scan.pendingBlocks) {
+        const range = block.startLine === block.endLine ? `L${block.startLine}` : `L${block.startLine}-L${block.endLine}`
+        lines.push(`(${range})\n${block.content}`)
+      }
+    }
+    if (scan.agreedBlocks.length > 0) {
+      lines.push(
+        '[PEER-AGREED — NOT ACTIVE YET (AUTO-PROMOTED AT STAGE 6 FINALIZE)]',
+        `- The following entries in ${result.path} were agreed by an independent peer session and are NOT active yet (DO NOT apply as formal rules during this run; \`ve_check_artifacts\` will automatically promote them to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\` when \`stage_6_finalize\` passes):`,
+      )
+      for (const block of scan.agreedBlocks) {
         const range = block.startLine === block.endLine ? `L${block.startLine}` : `L${block.startLine}-L${block.endLine}`
         lines.push(`(${range})\n${block.content}`)
       }
@@ -1053,7 +1344,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
         .map(b => (b.startLine === b.endLine ? `L${b.startLine}` : `L${b.startLine}-L${b.endLine}`) + ` (${b.reasons.join(', ')})`)
         .join('; ')
       lines.push(
-        `- ISOLATED UNREVIEWED / REDLINE-CONFLICT ENTRIES (DO NOT APPLY — stripped from context; inspect ${result.path}, back up to \`.memory/ve/history/\`, and remediate/delete in Startup Gate): ${summary}`,
+        `- ISOLATED UNREVIEWED / INVALID-STATUS ENTRIES (DO NOT APPLY — stripped from context; inspect ${result.path}, back up to \`.memory/ve/history/\`, and remediate/delete in Startup Gate): ${summary}`,
       )
     }
     return lines.join('\n')
@@ -1061,7 +1352,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
   if (result.status === 'missing') {
     return [
       `[Layer 2 ${result.role} Lessons (${result.path})]`,
-      `- No role lessons file found yet at ${result.path}; proceed normally and record new ${result.role}-specific lessons there tagged \`[待同行判定]\` (NEVER self-sign \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent; leave for the next independent same-role session to judge at STARTUP GATE, and report approved/deleted entries with rationale at session end).`,
+      `- No role lessons file found yet at ${result.path}; proceed normally and record new ${result.role}-specific lessons there tagged \`[待同行判定]\` (NEVER self-sign \`[同行同意]\` or \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent; leave for the next independent same-role session to judge at STARTUP GATE, and report agreed/deleted entries with rationale at session end).`,
     ].join('\n')
   }
   return [

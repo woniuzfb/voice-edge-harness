@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -3948,10 +3948,11 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.content).toContain('pre-run non-mutating read-only baseline checks locked in the draft DoD')
     expect(revisable.content).toContain('does NOT violate anti-recursion')
     expect(revisable.content).toContain('NOT_RUN_SIDE_EFFECT')
-    expect(revisable.content).toContain('NEVER write `state.json -> open_blockers` or emit `stop_reason: "human_architecture_decision"` to halt and ask the user')
+    expect(revisable.content).toContain('NEVER write `state.json -> open_blockers` or halt to ask the user')
     expect(revisable.content).toContain('lock targeted-gate and explicit baseline-delta/exemption criteria')
     expect(revisable.content).toContain('For Gate 1 placeholder compliance, fill or remove every real template placeholder')
-    expect(revisable.content).toContain('STRICTLY FORBIDDEN for Audit Lead to emit')
+    expect(revisable.content).toContain('NEVER halt or write `open_blockers` to ask the user about whitelist/gate conflicts')
+    expect(revisable.content).not.toContain('human_architecture_decision')
     expect(revisable.content).toContain('is_final_handoff: true')
     expect(revisable.content).not.toMatch(/before closure/iu)
     expect(revisable.content).not.toContain('CURATION REQUIRED')
@@ -4733,15 +4734,15 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.ok).toBe(true)
     if (!revisable.ok) return
     expect(revisable.content).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
-    expect(revisable.content).toContain('NEVER self-sign `[同行判定通过]`')
-    expect(revisable.content).toContain('report every approved/deleted Layer 2 lesson with rationale to the user at session end')
+    expect(revisable.content).toContain('NEVER self-sign `[同行同意]` or `[同行判定通过]`')
+    expect(revisable.content).toContain('report every agreed/deleted Layer 2 lesson with rationale to the user at session end')
 
     const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(readOnly.ok).toBe(true)
     if (!readOnly.ok) return
     expect(readOnly.content).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
-    expect(readOnly.content).toContain('NEVER self-sign `[同行判定通过]`')
-    expect(readOnly.content).toContain('report every approved/deleted Layer 2 lesson with rationale to the user at session end')
+    expect(readOnly.content).toContain('NEVER self-sign `[同行同意]` or `[同行判定通过]`')
+    expect(readOnly.content).toContain('report every agreed/deleted Layer 2 lesson with rationale to the user at session end')
   })
 
   it('VE 2.26.0 Problem C: passes through authoritative user intent & annotations in both audit modes, Fail-Soft reads malformed decisions.jsonl, blocks Gate 3 with blocking wording on user_intent_deviation, and migrates intent annotations on supersede', async () => {
@@ -4873,5 +4874,61 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.ok).toBe(true)
     if (!revisable.ok) return
     expect(revisable.content).toContain('````text\n' + requirementWithFence + '\n````')
+  })
+
+  it('PRESERVATION ([A-P2-1]): readIntentAnnotations and supersedeFrozenDraftUnlocked fail-soft on expected FS errors and rethrow unexpected errors', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'fail-soft fs error handling', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const draftDir = getDraftDir(repo, draft.draft_id)
+
+    // 1. Missing decisions.jsonl and reviews/ (ENOENT) -> Fail-Soft empty array
+    await rm(join(draftDir, 'decisions.jsonl'), { force: true })
+    await rm(join(draftDir, 'reviews'), { recursive: true, force: true })
+    expect(await readIntentAnnotations(draftDir)).toEqual([])
+
+    // 2. Passing a regular file as draftDir triggers ENOTDIR -> Fail-Soft empty array
+    const regularFile = join(draftDir, 'state.json')
+    expect(await readIntentAnnotations(regularFile)).toEqual([])
+
+    // 3. Non-regular-file decisions.jsonl (directory) and symlink clarification file -> Fail-Soft skipped
+    await mkdir(join(draftDir, 'decisions.jsonl'), { recursive: true })
+    await mkdir(join(draftDir, 'reviews'), { recursive: true })
+    await symlink(join(draftDir, 'state.json'), join(draftDir, 'reviews', 'rev-link-intent-clarification.md'))
+    expect(await readIntentAnnotations(draftDir)).toEqual([])
+
+    // 4. Unreadable decisions.jsonl (EACCES) -> Fail-Soft skipped (when not running as root)
+    await rm(join(draftDir, 'decisions.jsonl'), { recursive: true, force: true })
+    const unreadableFile = join(draftDir, 'decisions.jsonl')
+    await writeFile(
+      unreadableFile,
+      `${JSON.stringify({ id: 'dec-unreadable', category: 'intent_change', summary: 'hidden' })}\n`,
+      'utf8',
+    )
+    if (process.getuid?.() !== 0) {
+      await chmod(unreadableFile, 0o000)
+      try {
+        expect(await readIntentAnnotations(draftDir)).toEqual([])
+      } finally {
+        await chmod(unreadableFile, 0o600)
+      }
+    }
+
+    // 5. supersedeFrozenDraftUnlocked (via resumeDraft) remains Fail-Soft when decisions.jsonl is missing or non-regular
+    await rm(unreadableFile, { force: true })
+    await rm(join(draftDir, 'reviews', 'rev-link-intent-clarification.md'), { force: true })
+    const frozen = await freezeDraft(repo, draft.draft_id, { env })
+    expect(frozen.ok).toBe(true)
+    await mkdir(join(draftDir, 'decisions.jsonl'), { recursive: true })
+    const resumed = await resumeDraft(repo, draft.draft_id, { env })
+    expect(resumed.ok).toBe(true)
+
+    // 6. Unexpected non-FS error (e.g. ERR_INVALID_ARG_VALUE from NUL byte in path) MUST rethrow rather than being swallowed
+    await expect(readIntentAnnotations(`${draftDir}\0unexpected`)).rejects.toThrow()
   })
 })

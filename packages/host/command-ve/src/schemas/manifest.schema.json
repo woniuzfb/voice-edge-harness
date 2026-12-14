@@ -503,8 +503,7 @@
                 "enum": [
                   "subagent",
                   "subagent_fork",
-                  "send_message",
-                  "wait_agent"
+                  "send_message"
                 ]
               },
               "error_summary": {

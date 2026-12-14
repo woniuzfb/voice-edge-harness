@@ -1017,7 +1017,7 @@ async function validateManifestDualReviewsAndStageGates(
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: phase "${dr.phase}" round ${dr.round} exceeds maximum allowed rounds (${MAX_STAGE_3_ROUNDS}).`,
-        hint: `Stage 3 dual review is strictly capped at <= ${MAX_STAGE_3_ROUNDS} rounds; if round ${MAX_STAGE_3_ROUNDS} still triggers fixes, halt and escalate to HUMAN_DECISION_REQUIRED.`,
+        hint: `Stage 3 dual review is strictly capped at <= ${MAX_STAGE_3_ROUNDS} rounds (never run round ${MAX_STAGE_3_ROUNDS + 1}); remove invalid round > ${MAX_STAGE_3_ROUNDS} records and close within rounds 1..${MAX_STAGE_3_ROUNDS}.`,
       })
     }
 
@@ -1488,16 +1488,14 @@ async function validateManifestDualReviewsAndStageGates(
         for (const dr of finalRounds) {
           const initialTotal = (dr.initial_p0_count ?? 0) + (dr.initial_p1_count ?? 0) + (dr.initial_p2_count ?? 0)
           const triggeredFix = dr.triggered_code_change === true || initialTotal > 0
-          if (triggeredFix) {
+          if (triggeredFix && dr.round < MAX_STAGE_3_ROUNDS) {
             issues.push({
               kind: 'run_manifest',
               owner: 'impl-lead',
               file: relManifestPath,
               code: 'stage_gate_dual_review_invalid',
               message: `${relManifestPath}: stage_3_pre_pass final Fresh-Pair "${dr.review_round_id}" (round ${dr.round}) triggered code changes or detected initial defects (triggered_code_change=${String(dr.triggered_code_change ?? false)}, initial_defects=${initialTotal}) and cannot serve as a clean convergence round.`,
-              hint: dr.round < MAX_STAGE_3_ROUNDS
-                ? `After fixing defects and passing original-2-reviewer re-review, dispatch a new zero-prior-findings Fresh-Pair round (round ${dr.round + 1}, <= ${MAX_STAGE_3_ROUNDS}) until a Fresh-Pair passes cleanly with 0/0/0 and triggered_code_change: false.`
-                : `Stage 3 Fresh-Pair reached the maximum ${MAX_STAGE_3_ROUNDS} rounds while still triggering fixes; halt and escalate to HUMAN_DECISION_REQUIRED.`,
+              hint: `After fixing defects and passing original-2-reviewer re-review, dispatch a new zero-prior-findings Fresh-Pair round (round ${dr.round + 1}, <= ${MAX_STAGE_3_ROUNDS}) until a Fresh-Pair passes cleanly with 0/0/0 and triggered_code_change: false (or close on terminal round ${MAX_STAGE_3_ROUNDS} after original-2-reviewer re-review confirms 0/0/0 closure).`,
             })
           }
         }
@@ -2123,9 +2121,7 @@ function scanRoleLessonsContent(
   for (const item of scan.issues) {
     const hint = item.code === 'role_lessons_unreviewed'
       ? ARTIFACT_SHARED_HINTS.roleLessonsUnreviewed
-      : item.code === 'role_lessons_invalid_status'
-        ? ARTIFACT_SHARED_HINTS.roleLessonsInvalidStatus
-        : ARTIFACT_SHARED_HINTS.roleLessonsRedlineConflict
+      : ARTIFACT_SHARED_HINTS.roleLessonsInvalidStatus
     issues.push({
       kind: 'role_lessons',
       owner,

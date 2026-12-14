@@ -207,10 +207,10 @@ describe('Python SDK dsh profile keyless smoke', () => {
         expect(toolNames.includes('str_replace_editor')).toBe(editorEnabled)
         expect(toolNames).not.toContain('list_subagent_models')
       }
-      for (const text of ['Tokens prefixed with @', 'Prefer showing the primary results',
-        'Time sampled while preparing']) {
+      for (const text of ['Tokens prefixed with @', 'Prefer showing the primary results']) {
         expect(requestText.includes(text), text).toBe(true)
       }
+      expect(requestText).not.toContain('Time sampled while preparing')
       expect(requestText).not.toContain('Current DeepSeek Harness implementation checkout:')
       expect(requestText).not.toContain('Current DeepSeek Harness Web GUI URL:')
 

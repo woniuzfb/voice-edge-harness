@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`dsh-time-context` gives the model a clock: on eligible steps it appends a durable, source-attributed reading with the current time, the browser zone attached to the open request, and the elapsed time since the preceding model-visible message. It helps the model interpret otherwise-unqualified dates and times in the user's browser zone, and tells it to ask when current-turn browser zones are mixed or missing. The shipped Web composition carries no row for it; `standard`, `cordis`, and `ptc` declare it. Readings default to a 10-minute minimum interval; `refreshIntervalMs: 0` injects at every eligible step.
+`dsh-time-context` gives the model a clock. Injection is off by default (`enabled: false`): without `enabled: true`, it registers no projection and injects no messages. When enabled, eligible steps append a durable, source-attributed reading with the current time, request browser zone, and elapsed time since the preceding model-visible message, helping the model resolve unqualified dates and times or ask when browser zones are mixed or missing. The shipped Web composition omits it; `standard`, `cordis`, and `ptc` declare it disabled by default. Readings default to a 10-minute interval (`refreshIntervalMs: 0` injects every eligible step).
 
 ## Table of Contents
 
@@ -25,7 +25,7 @@ English | [中文](README.zh.md)
 <a id="use-this-package"></a>
 ## Use this package
 
-Mount this plugin when the model should interpret unqualified dates and times in the user's zone, and when a request-local browser zone is available or a configured fallback is acceptable. Each injection is one additional user-role message in the durable history; schedule it with `refreshIntervalMs` when per-step readings are more than the conversation needs. The shipped Web composition carries no Host `time-context` row, and the `standard`, `cordis`, and `ptc` presets declare it beside the reminder tools that consume it, while `minimal` declares neither.
+Mount this plugin with `enabled: true` when the model should interpret unqualified dates and times in the user's zone, and when a request-local browser zone is available or a configured fallback is acceptable. Each injection is one additional user-role message in the durable history; schedule it with `refreshIntervalMs` when per-step readings are more than the conversation needs. The shipped Web composition carries no Host `time-context` row, and the `standard`, `cordis`, and `ptc` presets declare it beside the reminder tools that consume it (with injection off by default until `enabled: true` is set), while `minimal` declares neither.
 
 ### What the model gets
 
@@ -33,16 +33,18 @@ Each injected reading has three lines: an ISO-shaped timestamp with numeric offs
 
 ### Configuration
 
-The minimal mount needs no configuration. A positive `refreshIntervalMs` suppresses injections that fall within that many milliseconds of the latest one; omission uses 600000 ms (10 minutes), while `0` injects at every eligible entering pre-step whose signal is not already aborted.
+Time-context injection is disabled by default (`enabled: false`). Set `enabled: true` explicitly to activate per-step clock injection. Even when `enabled` is `false`, any explicitly configured `timeZone` or `refreshIntervalMs` is validated at plugin load and fails loud on invalid values. A positive `refreshIntervalMs` suppresses injections that fall within that many milliseconds of the latest one; omission uses 600000 ms (10 minutes), while `0` injects at every eligible entering pre-step whose signal is not already aborted.
 
 ```yaml
 - name: '@deepseek-ai/dsh-time-context'
   config:
+    enabled: true
     timeZone: Asia/Shanghai
 ```
 
 | Field | Default | Meaning |
 |---|---|---|
+| `enabled` | `false` | Enable durable per-step time-context injection |
 | `timeZone` | process zone | Fallback display zone when the open turn has no unique browser zone |
 | `refreshIntervalMs` | `600000` (10 minutes) | Minimum milliseconds between durable injections in one session |
 

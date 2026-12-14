@@ -37,11 +37,19 @@ afterEach(() => {
   else process.env['TZ'] = ORIGINAL_TIME_ZONE
 })
 
+function enabledConfig(config: Config): Config {
+  return {
+    enabled: config.enabled ?? true,
+    ...(config.timeZone !== undefined ? { timeZone: config.timeZone } : {}),
+    ...(config.refreshIntervalMs !== undefined ? { refreshIntervalMs: config.refreshIntervalMs } : {}),
+  }
+}
+
 async function mount(config: Config = {}) {
   const ctx = new Context()
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
-  const fiber = await ctx.plugin(timeContext, config)
+  const fiber = await ctx.plugin(timeContext, enabledConfig(config))
   return { ctx, fiber }
 }
 
@@ -149,7 +157,7 @@ async function loopHarness(adapter: ScriptedAdapter, config: Config = {}): Promi
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
   await ctx.plugin(AgentLoop, { agents: [] })
-  await ctx.plugin(timeContext, config)
+  await ctx.plugin(timeContext, enabledConfig(config))
   ctx.llm.registerAdapter(['mock'], adapter)
   return ctx
 }
@@ -381,11 +389,47 @@ describe('configuration and lifecycle', () => {
     expect(contextTexts(session)[0]).toContain('2026-07-14T08:00:00+08:00[Asia/Shanghai]')
   })
 
+  it('disables injection, projection registration, and system zone probing by default', async () => {
+    expect(timeContext.Config({})).toMatchObject({ enabled: false })
+
+    const formatSpy = vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(() => {
+      throw new RangeError('system zone should not be probed when disabled')
+    })
+    const ctx = new Context()
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(timeContext, {})
+    expect(formatSpy).not.toHaveBeenCalled()
+
+    const session = Session.create(SessionId('default-disabled'))
+    openMessageTurn(session, 1)
+    await fire(ctx, sessionAgent(session), 1, 1)
+
+    expect(contextTexts(session)).toHaveLength(0)
+    expect(ctx.sessionProjections.checkpoint(session)).not.toHaveProperty('timeContext')
+  })
+
+  it('fails loud for invalid explicit config even when disabled by default', async () => {
+    const invalidZone = new Context()
+    await invalidZone.plugin(SessionProjectionRegistry)
+    await invalidZone.plugin(AgentRegistry)
+    await expect(invalidZone.plugin(timeContext, { enabled: false, timeZone: 'Not/A_Real_Zone' })).rejects.toThrow(
+      /invalid IANA timeZone/,
+    )
+
+    const invalidInterval = new Context()
+    await invalidInterval.plugin(SessionProjectionRegistry)
+    await invalidInterval.plugin(AgentRegistry)
+    await expect(invalidInterval.plugin(timeContext, { enabled: false, refreshIntervalMs: -1 })).rejects.toThrow(
+      'time-context: refreshIntervalMs must be a non-negative safe integer',
+    )
+  })
+
   it('fails loud for an invalid explicit zone or an unavailable process zone', async () => {
     const invalid = new Context()
     await invalid.plugin(SessionProjectionRegistry)
     await invalid.plugin(AgentRegistry)
-    await expect(invalid.plugin(timeContext, { timeZone: 'Not/A_Real_Zone' })).rejects.toThrow(
+    await expect(invalid.plugin(timeContext, { enabled: true, timeZone: 'Not/A_Real_Zone' })).rejects.toThrow(
       /invalid IANA timeZone/,
     )
 
@@ -395,7 +439,9 @@ describe('configuration and lifecycle', () => {
     const unresolved = new Context()
     await unresolved.plugin(SessionProjectionRegistry)
     await unresolved.plugin(AgentRegistry)
-    await expect(unresolved.plugin(timeContext, {})).rejects.toThrow(/failed to resolve the system time zone/)
+    await expect(unresolved.plugin(timeContext, { enabled: true })).rejects.toThrow(
+      /failed to resolve the system time zone/,
+    )
   })
 
   it('rejects invalid refresh intervals at plugin load with one diagnostic', async () => {
@@ -648,7 +694,7 @@ describe('real Loader export path', () => {
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
     const plugin = loader.unwrapExports(timeContext) as Parameters<Context['plugin']>[0]
-    await ctx.plugin(plugin)
+    await ctx.plugin(plugin, { enabled: true })
     const session = Session.create(SessionId('loader'))
     openMessageTurn(session, 1)
     await fire(ctx, sessionAgent(session), 1, 1)

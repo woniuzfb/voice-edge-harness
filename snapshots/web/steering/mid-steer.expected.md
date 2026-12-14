@@ -11,7 +11,6 @@
 - button "Copy"
 - button "Context injection runtime-context"
 - button "Context injection skill-catalog"
-- button "Context injection time-context"
 - text: Running
 - button "Ask question waiting"
 - status: Deep diving

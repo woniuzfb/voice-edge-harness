@@ -50,6 +50,8 @@ export const inject = ['agents', 'sessionProjections']
 
 /** Request-preparation clock formatting and append scheduling. Invalid values fail plugin load. */
 export interface Config {
+  /** Enable durable per-step time-context injection. Defaults to false (opt-in). */
+  enabled?: boolean
   /** Fallback display zone when the open turn has no unique browser zone. Omit to use the process zone. */
   timeZone?: string
   /** Minimum milliseconds between durable injections in one session. Defaults to 600000 (10 minutes); 0 injects at every eligible step. */
@@ -58,6 +60,7 @@ export interface Config {
 
 /** Schemastery validation for {@link Config}. */
 export const Config: z<Config> = z.object({
+  enabled: z.boolean().default(false).description('Enable durable per-step time-context injection.'),
   timeZone: z.string(),
   refreshIntervalMs: z.number(),
 })
@@ -134,6 +137,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const timeZone = config.timeZone
   const refreshIntervalMs = config.refreshIntervalMs ?? 600_000
   validateRefreshInterval(refreshIntervalMs)
+  if (!config.enabled) {
+    if (timeZone !== undefined) {
+      try {
+        createTimestampFormatter(timeZone)
+      } catch (error: unknown) {
+        throw new Error(`time-context: invalid IANA timeZone ${JSON.stringify(timeZone)}`, { cause: error })
+      }
+    }
+    return
+  }
   let fallbackFormatter: Intl.DateTimeFormat
   try {
     fallbackFormatter = createTimestampFormatter(timeZone)

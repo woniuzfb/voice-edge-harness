@@ -371,7 +371,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
     expect(revisableRes.ok).toBe(false)
     if (!revisableRes.ok) {
       expect(revisableRes.errors[0]).toBe(
-        'revisable.json: audit_mode "revisable" forbids stop_reason "read_only_report". Allowed: converged_zero_defects | terminal_round_recheck_closed | max_rounds_reached | human_architecture_decision | basis_stale | oscillation | user_intent_deviation.',
+        'revisable.json: audit_mode "revisable" forbids stop_reason "read_only_report". Allowed: converged_zero_defects | terminal_round_recheck_closed | max_rounds_reached | basis_stale | oscillation | user_intent_deviation.',
       )
     }
 
@@ -387,7 +387,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
     expect(readOnlyRes.ok).toBe(false)
     if (!readOnlyRes.ok) {
       expect(readOnlyRes.errors[0]).toBe(
-        'readonly.json: audit_mode "read_only" forbids stop_reason "oscillation". Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | read_only_report | user_intent_deviation.',
+        'readonly.json: audit_mode "read_only" forbids stop_reason "oscillation". Allowed: converged_zero_defects | max_rounds_reached | basis_stale | read_only_report | user_intent_deviation.',
       )
     }
   })
@@ -436,13 +436,13 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
     expect(violations).toHaveLength(2)
     const deduped = deduplicateAllowedClauses(violations.map(v => v.message))
     expect(deduped[0]).toContain(
-      'continue to the next round or set an allowed early-escalation stop_reason. Allowed: human_architecture_decision | basis_stale | oscillation | user_intent_deviation.',
+      'continue to the next round or set an allowed early-escalation stop_reason. Allowed: basis_stale | oscillation | user_intent_deviation.',
     )
     expect(deduped[1]).toContain(
       'continue to the next round or set an allowed early-escalation stop_reason. (see Allowed #1)',
     )
     const joined = deduped.join('\n')
-    expect(countOccurrences(joined, 'Allowed: human_architecture_decision | basis_stale | oscillation | user_intent_deviation.')).toBe(1)
+    expect(countOccurrences(joined, 'Allowed: basis_stale | oscillation | user_intent_deviation.')).toBe(1)
     expect(countOccurrences(joined, 'continue to the next round or set an allowed early-escalation stop_reason.')).toBe(2)
   })
 

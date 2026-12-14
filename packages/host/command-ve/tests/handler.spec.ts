@@ -2347,8 +2347,8 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain('04_compare_team_vs_degraded.md')
     expect(runImplText).toContain('06_finalize.md')
     expect(runImplText).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
-    expect(runImplText).toContain('NEVER self-sign `[同行判定通过]`')
-    expect(runImplText).toContain('report every approved/deleted Layer 2 lesson with rationale to the user at session end')
+    expect(runImplText).toContain('NEVER self-sign `[同行同意]` or `[同行判定通过]`')
+    expect(runImplText).toContain('report every agreed/deleted Layer 2 lesson with rationale to the user at session end')
 
     // 5. BUG_REPRO (Gate 1 & VE 2.25.0 Layer 2 startup gate): Foreman wakeup prompt checks
     const taskCall = makeInvocation('task gate1 reminder check')
@@ -2358,8 +2358,8 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(taskText).toContain('For Gate 1 compliance, fill or remove every real template placeholder')
     expect(taskText).toContain('\\<...>')
     expect(taskText).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
-    expect(taskText).toContain('NEVER self-sign `[同行判定通过]`')
-    expect(taskText).toContain('report every approved/deleted Layer 2 lesson with rationale to the user at session end')
+    expect(taskText).toContain('NEVER self-sign `[同行同意]` or `[同行判定通过]`')
+    expect(taskText).toContain('report every agreed/deleted Layer 2 lesson with rationale to the user at session end')
     expect(taskText).toContain('category: "intent_change"')
 
     // 6. BUG_REPRO (VE 2.26.0 Problem C): /ve run impl physically passes through state.requirement,

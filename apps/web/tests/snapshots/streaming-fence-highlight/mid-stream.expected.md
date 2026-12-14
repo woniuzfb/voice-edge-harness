@@ -11,7 +11,6 @@
 - button "Copy"
 - button "Context injection runtime-context"
 - button "Context injection skill-catalog"
-- button "Context injection time-context"
 - text: ts
 - button "Wrap lines" [pressed]
 - button "Copy"

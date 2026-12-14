@@ -95,7 +95,7 @@ async function writeEveryStepOverlay(dir: string): Promise<string> {
   if (row === undefined) throw new Error('the shipped Web surface declares no preset-standard row')
   const config = row.config as { plugins: Array<{ id?: string; config?: unknown }> }
   const plugins = config.plugins.map(plugin => plugin.id === 'time-context'
-    ? { ...plugin, config: { refreshIntervalMs: 0 } }
+    ? { ...plugin, config: { enabled: true, refreshIntervalMs: 0 } }
     : plugin)
   const path = join(dir, 'time-context-every-step.patch.yml')
   await writeFile(path, dump([

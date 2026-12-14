@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   isPlainRecord,
@@ -17,6 +19,14 @@ import {
   validateSeedMetaFile,
   validateWorkspaceRegistry,
 } from '../src/schemas.ts'
+import {
+  EARLY_ESCALATION_STOP_REASONS,
+  READ_ONLY_STOP_REASONS,
+  REVISABLE_ESCALATION_STOP_REASONS,
+  REVISABLE_STOP_REASONS,
+  STOP_REASONS,
+  SUBAGENT_FAILURE_TOOL_NAMES,
+} from '../src/validation-hints.ts'
 
 const SHA = 'a'.repeat(64)
 
@@ -766,7 +776,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     expect(validateExternalReviewRecord({
       ...baseNew,
       verdict: 'FIX_BEFORE_FREEZE',
-      stop_reason: 'human_architecture_decision',
+      stop_reason: 'basis_stale',
       is_final_handoff: true,
     }, 'valid-esc.json').ok).toBe(true)
 
@@ -999,7 +1009,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     }
 
     // BUG_REPRO-2a: fake-green READY with escalation stop_reasons must fail
-    for (const badStop of ['max_rounds_reached', 'human_architecture_decision', 'basis_stale', 'oscillation'] as const) {
+    for (const badStop of ['max_rounds_reached', 'basis_stale', 'oscillation', 'user_intent_deviation'] as const) {
       const fakeGreenStop = validateExternalReviewRecord({
         review_id: `rev-fake-${badStop}`,
         draft_id: '2026-12-10_0300_term',
@@ -1082,7 +1092,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     expect(readOnlyTerminal.ok).toBe(false)
     if (!readOnlyTerminal.ok) {
       expect(readOnlyTerminal.errors[0]).toContain(
-        'Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | read_only_report | user_intent_deviation.',
+        'Allowed: converged_zero_defects | max_rounds_reached | basis_stale | read_only_report | user_intent_deviation.',
       )
     }
 
@@ -1267,5 +1277,170 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       },
     ])
     expect(batchViolations).toEqual([])
+  })
+
+  it('BUG_REPRO: rejects removed stop_reason human_architecture_decision and excludes it from all stop_reason lists', () => {
+    expect(STOP_REASONS).toEqual([
+      'converged_zero_defects',
+      'terminal_round_recheck_closed',
+      'max_rounds_reached',
+      'basis_stale',
+      'oscillation',
+      'read_only_report',
+      'user_intent_deviation',
+    ])
+    expect(REVISABLE_STOP_REASONS).toEqual([
+      'converged_zero_defects',
+      'terminal_round_recheck_closed',
+      'max_rounds_reached',
+      'basis_stale',
+      'oscillation',
+      'user_intent_deviation',
+    ])
+    expect(READ_ONLY_STOP_REASONS).toEqual([
+      'converged_zero_defects',
+      'max_rounds_reached',
+      'basis_stale',
+      'read_only_report',
+      'user_intent_deviation',
+    ])
+    expect(REVISABLE_ESCALATION_STOP_REASONS).toEqual([
+      'max_rounds_reached',
+      'basis_stale',
+      'oscillation',
+      'user_intent_deviation',
+    ])
+    expect(EARLY_ESCALATION_STOP_REASONS).toEqual([
+      'basis_stale',
+      'oscillation',
+      'user_intent_deviation',
+    ])
+    expect((STOP_REASONS as readonly string[]).includes('human_architecture_decision')).toBe(false)
+
+    for (const auditMode of ['revisable', 'read_only'] as const) {
+      const rejected = validateExternalReviewRecord({
+        review_id: `rev-removed-${auditMode}`,
+        draft_id: '2026-12-14_1646_removed',
+        target_state: 'DRAFT',
+        prompt_sha256: SHA,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: `batch-removed-${auditMode}`,
+        audit_mode: auditMode,
+        round: 1,
+        max_rounds: 3,
+        review_kind: auditMode === 'revisable' ? 'initial_dual' : 'read_only_dual',
+        stop_reason: 'human_architecture_decision',
+        is_final_handoff: true,
+        findings: [],
+      }, `removed-${auditMode}.json`)
+      expect(rejected.ok).toBe(false)
+      if (!rejected.ok) {
+        const firstErr = rejected.errors[0] ?? ''
+        expect(firstErr).toContain(
+          'Allowed: converged_zero_defects | terminal_round_recheck_closed | max_rounds_reached | basis_stale | oscillation | read_only_report | user_intent_deviation.',
+        )
+        const allowedClause = firstErr.split('Allowed:')[1] ?? ''
+        expect(allowedClause).not.toContain('human_architecture_decision')
+      }
+    }
+  })
+
+  it('enforces the 3-tool subagent_failure_guard.events[].tool_name whitelist in runtime validation and manifest.schema.json', async () => {
+    expect(SUBAGENT_FAILURE_TOOL_NAMES).toEqual(['subagent', 'subagent_fork', 'send_message'])
+
+    const schemaRaw = await readFile(
+      join(process.cwd(), 'packages/host/command-ve/src/schemas/manifest.schema.json'),
+      'utf8',
+    )
+    const schemaJson = JSON.parse(schemaRaw) as {
+      properties: {
+        subagent_failure_guard: {
+          properties: {
+            events: {
+              items: {
+                properties: {
+                  tool_name: { enum: string[] }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(schemaJson.properties.subagent_failure_guard.properties.events.items.properties.tool_name.enum).toEqual([
+      'subagent',
+      'subagent_fork',
+      'send_message',
+    ])
+
+    const makeManifestWithTool = (toolName: string) => ({
+      schema_version: 2,
+      run_id: '2026-12-14_1200_schema_tool_whitelist',
+      repo_root: '/tmp/demo',
+      draft_id: '2026-12-14_1141_schema_tool_whitelist',
+      task_prompt: '.memory/prompt/2026-12-14_1141_schema_tool_whitelist.md',
+      task_prompt_sha256: SHA,
+      lifecycle_state: 'active',
+      status: {
+        implementation_status: 'BLOCKED',
+        runtime_verification: 'NOT_REQUESTED',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      final_outcome: 'BLOCKED',
+      selected_candidate: 'PENDING',
+      selected_attempt_id: null,
+      base_head: 'deadbeef',
+      stage0_tmp_dir: '/tmp/stage0',
+      base_tree_hash_algorithm: 'sha256-sorted-relpath-type-mode-hash',
+      base_a_tree_manifest_sha256: SHA,
+      base_b_tree_manifest_sha256: null,
+      frozen_contracts: {},
+      runtime_meta: { agents: [] },
+      attempts: [],
+      comparisons: [],
+      verifications: [],
+      applied_lessons: [],
+      new_proposal_ids: [],
+      subagent_failure_guard: {
+        consecutive_failures: 2,
+        threshold: 2,
+        tripped: true,
+        halted_at_stage: 'stage_2_milestone_b',
+        progress_reported_to_user: true,
+        last_error: 'timeout',
+        events: [
+          {
+            occurred_at: '2026-12-14T12:00:00.000Z',
+            stage: 'stage_2_milestone_b',
+            agent_role: 'worker-a',
+            tool_name: toolName,
+            error_summary: 'timeout 1',
+          },
+          {
+            occurred_at: '2026-12-14T12:00:05.000Z',
+            stage: 'stage_2_milestone_b',
+            agent_role: 'worker-a',
+            tool_name: toolName,
+            error_summary: 'timeout 2',
+          },
+        ],
+      },
+    })
+
+    for (const allowedTool of ['subagent', 'subagent_fork', 'send_message'] as const) {
+      const accepted = validateRunManifest(makeManifestWithTool(allowedTool), 'manifest.json')
+      expect(accepted.ok, `${allowedTool} must be accepted`).toBe(true)
+    }
+
+    for (const rejectedTool of ['workflow', 'wait_agent'] as const) {
+      const rejected = validateRunManifest(makeManifestWithTool(rejectedTool), 'manifest.json')
+      expect(rejected.ok, `${rejectedTool} must be rejected`).toBe(false)
+      if (!rejected.ok) {
+        expect(rejected.errors.some(e => e.includes('"tool_name"') && e.includes('Allowed: subagent | subagent_fork | send_message.'))).toBe(true)
+      }
+    }
   })
 })

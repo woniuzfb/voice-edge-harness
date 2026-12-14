@@ -32,7 +32,7 @@ describe('time-context activation', () => {
       return handle
     })
     onTestFinished(() => { spy.mockRestore() })
-    const fiber = ctx.plugin(timeContext, { timeZone: 'UTC' })
+    const fiber = ctx.plugin(timeContext, { enabled: true, timeZone: 'UTC' })
     await registered.promise
     const preparing = Promise.withResolvers<undefined>()
     ctx.on('agent/pre-step', (_payload, next) => {

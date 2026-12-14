@@ -93,7 +93,7 @@ describe('web e2e: plan review takeover round trip', () => {
     expect(firstPrompt?.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n'))
       .toContain('You are in plan mode.')
     const clock = sessionEvents.find(event => event.type === 'user/message' && event.data.source.kind === 'time-context')
-    expect(clock?.seq).toBeLessThan(firstHeader!.seq)
+    expect(clock).toBeUndefined()
     // The plan-review request must NOT land on the generic question flow.
     expect(await page.locator('[data-question-key]').count()).toBe(0)
     await expect.poll(() => card.getByText('Plan review').count(), { timeout: 10_000 }).toBeGreaterThan(0)

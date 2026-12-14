@@ -25,6 +25,8 @@
 
     - id: time-context
       name: '@deepseek-ai/dsh-time-context'
+      config:
+        enabled: true
 
 - id: sandbox-policy
   inject: []

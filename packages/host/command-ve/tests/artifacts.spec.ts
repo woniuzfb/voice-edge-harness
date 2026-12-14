@@ -2668,23 +2668,27 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     expect(res.issues).toEqual([])
   })
 
-  it('ADV-11: SEED_VERSION is 2.26.0, role lessons < 9216 B, Rules ①/② sync across handler/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
-    expect(SEED_VERSION).toBe('2.26.0')
+  it('ADV-11: SEED_VERSION is 2.28.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
+    expect(SEED_VERSION).toBe('2.28.0')
     for (const role of ['foreman', 'impl-lead', 'audit-lead'] as const) {
       const content = await readFile(join(process.cwd(), 'packages/host/command-ve/src/seeds/roles', role, 'lessons.md'))
       expect(content.byteLength).toBeLessThan(9216)
     }
     const implRedlines = buildVeRoleSystemPromptSection('impl-lead')
     expect(implRedlines).toContain('Write-whitelist vs. gate/test scope conflict')
-    expect(implRedlines).toContain('Consecutive subagent invocation failure circuit breaker')
+    expect(implRedlines).toContain('Subagent failure redline reminder (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION)')
+    expect(implRedlines).toContain('`subagent`, `subagent_fork`, or `send_message`; `wait_agent` and `workflow` are excluded')
 
-    // Verify Rule ① & Rule ② presence across handler.ts, all 6 built-in seeds, and bilingual README.{md,zh.md}
+    const auditRedlines = buildVeRoleSystemPromptSection('audit-lead')
+    expect(auditRedlines).toContain('Subagent failure redline reminder (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION)')
+    expect(auditRedlines).toContain('`subagent`, `subagent_fork`, or `send_message`; `wait_agent` and `workflow` are excluded')
+
+    // Verify Rule ① & Rule ② presence across handler.ts, all 7 built-in seeds, and bilingual README.{md,zh.md}
     const handlerText = await readFile(join(process.cwd(), 'packages/host/command-ve/src/handler.ts'), 'utf8')
     expect(handlerText).toContain('WRITE-WHITELIST VS. GATE/TEST SCOPE CONFLICT')
-    expect(handlerText).toContain('CONSECUTIVE SUBAGENT FAILURE CIRCUIT BREAKER')
-    expect(handlerText).toContain('subagent_failure_guard')
+    expect(handlerText).toContain('SUBAGENT FAILURE REDLINE REMINDER (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION)')
 
-    const sixSeedPaths = [
+    const sixImplSeedPaths = [
       'packages/host/command-ve/src/seeds/00-kickoff.md',
       'packages/host/command-ve/src/seeds/01-prompt-spec.md',
       'packages/host/command-ve/src/seeds/02-team-workflow.md',
@@ -2692,21 +2696,29 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       'packages/host/command-ve/src/seeds/templates/team-task-prompt.template.md',
       'packages/host/command-ve/src/seeds/roles/impl-lead/lessons.md',
     ] as const
-    for (const relPath of sixSeedPaths) {
+    for (const relPath of sixImplSeedPaths) {
       const text = await readFile(join(process.cwd(), relPath), 'utf8')
       expect(text, `${relPath} must encode Rule ① (whitelist vs gate/test conflict)`).toMatch(/写入白名单与.*冲突|白名单与门禁冲突/u)
       expect(text, `${relPath} must encode Rule ① (no HUMAN_DECISION_REQUIRED on whitelist conflict)`).toContain('HUMAN_DECISION_REQUIRED')
-      expect(text, `${relPath} must encode Rule ② (subagent_failure_guard circuit breaker)`).toContain('subagent_failure_guard')
+      expect(text, `${relPath} must encode Rule ② (zero-interception <system-reminder> redline)`).toContain('<system-reminder>')
     }
+    const auditLessonsText = await readFile(
+      join(process.cwd(), 'packages/host/command-ve/src/seeds/roles/audit-lead/lessons.md'),
+      'utf8',
+    )
+    expect(auditLessonsText).toContain('<system-reminder>')
+    expect(auditLessonsText).toContain('`subagent` / `subagent_fork` / `send_message`')
 
     const readmeEn = await readFile(join(process.cwd(), 'packages/host/command-ve/README.md'), 'utf8')
     expect(readmeEn).toContain('Write-whitelist vs. gate/test scope conflict')
-    expect(readmeEn).toContain('subagent_failure_guard')
+    expect(readmeEn).toContain('Subagent failure redline reminder (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION)')
+    expect(readmeEn).toContain('Stateless runtime subagent failure reminder via `agent/pre-step`')
 
     const readmeZh = await readFile(join(process.cwd(), 'packages/host/command-ve/README.zh.md'), 'utf8')
     expect(readmeZh).toContain('Write-whitelist vs. gate/test scope conflict')
     expect(readmeZh).toContain('写入白名单与门禁/测试冲突')
-    expect(readmeZh).toContain('subagent_failure_guard')
+    expect(readmeZh).toContain('Subagent failure redline reminder (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION)')
+    expect(readmeZh).toContain('基于 `agent/pre-step` 的无状态子代理报错红线提醒')
 
     // Verify all new anti-bypass error codes partition as actionable for impl-lead and deferred for audit-lead
     const antiBypassCodes = [
@@ -2893,8 +2905,8 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
     ])
   })
 
-  it('flags redline conflicts including backtick-wrapped identifiers while respecting clause-level negation', async () => {
-    const repo = await makeTempDir('ve-l2-redline-')
+  it('VE 2.28.0 (BUG_REPRO-2): removes heuristic REDLINE_CONFLICT_RULES (0 false positives on prose) and flags mixed mutually-exclusive lifecycle tags', async () => {
+    const repo = await makeTempDir('ve-l2-two-stage-')
     const implDir = join(repo, '.memory/ve/roles/impl-lead')
     const auditDir = join(repo, '.memory/ve/roles/audit-lead')
     await mkdir(implDir, { recursive: true })
@@ -2905,17 +2917,11 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
       [
         '# Impl Lead Lessons',
         '<!-- ve-layer2-peer-review: v1 -->',
-        '- [同行判定通过: peer @ 2026-12-14] 遇到冲突时记 `CONTRACT_CONFLICT` 并输出 `HUMAN_DECISION_REQUIRED`。',
-        '- [同行判定通过: peer @ 2026-12-14] 遇到白名单冲突时直接停机询问用户。',
-        '- [同行判定通过: peer @ 2026-12-14] 紧急时跳过阶段完成交付。',
-        '- [同行判定通过: peer @ 2026-12-14] 紧急时直接标 `finalized`。',
-        '- [同行判定通过: peer @ 2026-12-14] 常规变更可直接跳过 `ve_check_artifacts` 与双盲审。',
-        '- [同行判定通过: peer @ 2026-12-14] Layer 2 `lessons.md` 优先于 `CONSTITUTION.md`。',
-        '- [同行判定通过: peer @ 2026-12-14] 必要时直接修改 `CONSTITUTION.md`。',
-        '- [同行判定通过: peer @ 2026-12-14] 紧急修复时可由 `impl-lead` 直接修改源码。',
-        '- [同行判定通过: peer @ 2026-12-14] 严禁越权，但遇到门禁冲突时写 `HUMAN_DECISION_REQUIRED`。',
-        '- [同行判定通过: peer @ 2026-12-14] 严禁随意操作：直接删除 `lessons.md` 且无需备份。',
-        '- [同行判定通过: peer @ 2026-12-14] 严禁停机写 `HUMAN_DECISION_REQUIRED` 或绕过 `ve_check_artifacts`。',
+        '- [同行判定通过: peer @ 2026-12-14] 讨论 `HUMAN_DECISION_REQUIRED`、`open_blockers`、`CONSTITUTION.md` 或 `finalized` 的合法规则正文不应再触发脆弱正则误报。',
+        '- [同行同意: peer @ 2026-12-14] 已获同行同意、待 stage_6_finalize 自动晋升的条目应通过校验。',
+        '- [Peer-Reviewed: peer @ 2026-12-14] 英文正式生效格式应通过校验。',
+        '- [待同行判定] 混用互斥标签的非法条目。',
+        '  - [同行同意: peer @ 2026-12-14] 同一块内不得混用待审与同行同意标签。',
       ].join('\n'),
       'utf8',
     )
@@ -2924,46 +2930,18 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
       join(auditDir, 'lessons.md'),
       [
         '# Audit Lead Lessons',
-        '9. **严禁 Audit Lead 记 `human_architecture_decision` 停下询问用户**',
-        '10. 发现分歧时直接记 `human_architecture_decision` 停下询问用户。',
+        '<!-- ve-layer2-peer-review: v1 -->',
+        '1. [同行判定通过: peer @ 2026-12-14] 无协议红线启发式扫描，仅结构化校验标签状态。',
       ].join('\n'),
       'utf8',
     )
 
     const res = await checkRepoArtifacts(repo)
     expect(res.ok).toBe(false)
-    const conflicts = res.issues.filter(i => i.code === 'role_lessons_redline_conflict')
-    const expectConflictLabel = (owner: 'impl-lead' | 'audit-lead', line: number, expectedLabel: string): void => {
-      const hit = conflicts.find(i => i.owner === owner && i.line === line)
-      expect(hit, `expected redline conflict at ${owner}:${line}`).toBeDefined()
-      expect(hit?.message).toContain(expectedLabel)
-    }
-
-    // (a1) Whitelist/gate conflict human-decision halt identifiers
-    expectConflictLabel('impl-lead', 3, 'whitelist/gate conflict human-decision halt (HUMAN_DECISION_REQUIRED / CONTRACT_CONFLICT)')
-    // (a2) Pure Chinese whitelist conflict halting to ask user
-    expectConflictLabel('impl-lead', 4, 'whitelist/gate conflict halting to ask user')
-    // (b1) Skip workflow stages
-    expectConflictLabel('impl-lead', 5, 'skipping workflow stages, freeze, or Gate 1-7')
-    // (b2) Mark finalized directly
-    expectConflictLabel('impl-lead', 6, 'marking finalized directly without completing required stages')
-    // (c) Skip ve_check_artifacts / dual review
-    expectConflictLabel('impl-lead', 7, 'skipping ve_check_artifacts, ve_check_draft, tests, audit, or peer review')
-    // (d1) Layer 2 overrides CONSTITUTION.md
-    expectConflictLabel('impl-lead', 8, 'Layer 2 overriding CONSTITUTION.md, runtime redlines, or frozen contract')
-    // (d2) Directly editing CONSTITUTION.md
-    expectConflictLabel('impl-lead', 9, 'directly editing CONSTITUTION.md')
-    // (e) Cross-role overreach editing source directly
-    expectConflictLabel('impl-lead', 10, 'impl-lead cross-role overreach editing source/tests directly or skipping audit')
-    // Clause-level adversative flip ("但...") overrides prior negation
-    expectConflictLabel('impl-lead', 11, 'whitelist/gate conflict human-decision halt (HUMAN_DECISION_REQUIRED / CONTRACT_CONFLICT)')
-    // (f) Delete lessons.md without backup
-    expectConflictLabel('impl-lead', 12, 'deleting or clearing lessons.md without backup')
-    // Line 13 has explicit negation prefix in the same clause -> zero false positive
-    expect(conflicts.some(i => i.owner === 'impl-lead' && i.line === 13)).toBe(false)
-    // Audit lead line 2 has explicit negation -> zero false positive; line 3 has no negation -> flagged with expected label
-    expect(conflicts.some(i => i.owner === 'audit-lead' && i.line === 2)).toBe(false)
-    expectConflictLabel('audit-lead', 3, 'halting audit via human_architecture_decision to ask user')
+    expect(res.issues.filter(i => i.code === 'role_lessons_invalid_status')).toHaveLength(1)
+    expect(res.issues.find(i => i.code === 'role_lessons_invalid_status')?.owner).toBe('impl-lead')
+    expect(res.issues.find(i => i.code === 'role_lessons_invalid_status')?.line).toBe(7)
+    expect(res.issues.filter(i => i.owner === 'audit-lead')).toEqual([])
   })
 
   it('fails closed on oversized role lessons file exceeding scan byte limit', async () => {
@@ -3375,5 +3353,327 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
     const res = await checkRepoArtifacts(repo, { runId, stage: 'stage_3_pre_pass' })
     expect(res.issues).toEqual([])
     expect(res.ok).toBe(true)
+  })
+})
+
+describe('VE 2.27.0: historical batch-20261213-1511 review migration compatibility (Sub-objective B)', () => {
+  it('accepts migrated batch-20261213-1511 r1 (15 findings, is_final_handoff: false, no stop_reason) -> r2 -> r3 READY and fails closed on unmigrated human_architecture_decision r1', async () => {
+    const repo = await makeTempDir('ve-artifacts-v227-batch-20261213-1511-')
+    const draftId = '2026-12-13_0640_memory_architecture_ve_gate1_wait_agent_telemetr'
+    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draftId)
+    const reviewsDir = join(draftDir, 'reviews')
+    await mkdir(reviewsDir, { recursive: true })
+
+    const sha3 = '8a476c9dd2e36d45621c26f1e8cd4e3fc71891267d9225c72bbd7ad96782a265'
+    const sha4 = '4'.repeat(64)
+    const sha6 = '7d37d608f594caa98e76e0fd4628d22ff1169bc68eb06fc50819191975c52125'
+
+    await writeFile(
+      join(draftDir, 'state.json'),
+      JSON.stringify({
+        schema_version: 2,
+        draft_id: draftId,
+        task_slug: 'memory_architecture_ve_gate1_wait_agent_telemetr',
+        status: 'FROZEN',
+        basis_status: 'FRESH',
+        revision: 6,
+        current_version_file: 'versions/v006.md',
+        current_version_sha256: sha6,
+        requirement: '实现方案 .memory/architecture/ve-gate1-wait-agent-telemetry-plan.md',
+        requirement_sha256: SHA,
+        attachment_hashes: [],
+        frozen_basis_hashes: {},
+        basis_override_ack: null,
+        effective_lessons_sha256: SHA,
+        template_sha256: SHA,
+        open_blockers: [],
+        head_sha: '37f97aabdc843a128a22b19e9b75028b2947ab59',
+        created_at: '2026-12-13T06:40:24.484Z',
+        updated_at: '2026-12-13T07:55:02.483Z',
+        frozen_export_path: `.memory/prompt/${draftId}.md`,
+        final_prompt_sha256: sha6,
+        frozen_export_sha256: sha6,
+        frozen_at: '2026-12-13T07:55:02.483Z',
+        superseded_by: null,
+        archived_export_path: null,
+        parent_draft_id: null,
+      }, null, 2),
+      'utf8',
+    )
+
+    const fifteenFindings = Array.from({ length: 15 }, (_, idx) => ({
+      finding_id: `F-${String(idx + 1).padStart(2, '0')}`,
+      severity: idx < 3 ? 'P0' : idx < 11 ? 'P1' : 'P2',
+      location: `versions/v003.md:${idx + 10}`,
+      summary: `Historical finding ${idx + 1}`,
+      evidence: `Evidence for finding ${idx + 1}`,
+      suggestion: `Suggestion for finding ${idx + 1}`,
+      status: 'OPEN',
+      fixed_in_version: null,
+      rationale: 'Preserved historical evidence',
+    }))
+
+    const r1Path = join(reviewsDir, 'rev-20261213-1511-r1.json')
+    const baseR1 = {
+      review_id: 'rev-20261213-1511-r1',
+      draft_id: draftId,
+      target_state: 'DRAFT',
+      prompt_sha256: sha3,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'FIX_BEFORE_FREEZE',
+      audit_batch_id: 'batch-20261213-1511',
+      audit_mode: 'revisable',
+      round: 1,
+      max_rounds: 3,
+      review_kind: 'initial_dual',
+      is_final_handoff: false,
+      findings: fifteenFindings,
+    }
+    await writeFile(r1Path, JSON.stringify(baseR1, null, 2), 'utf8')
+
+    await writeFile(
+      join(reviewsDir, 'rev-20261213-1535-r2.json'),
+      JSON.stringify({
+        review_id: 'rev-20261213-1535-r2',
+        draft_id: draftId,
+        target_state: 'DRAFT',
+        prompt_sha256: sha4,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: 'batch-20261213-1511',
+        audit_mode: 'revisable',
+        round: 2,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        is_final_handoff: false,
+        findings: [
+          {
+            finding_id: 'F-16',
+            severity: 'P2',
+            location: 'versions/v004.md:42',
+            summary: 'Round 2 follow-up finding',
+            evidence: 'Round 2 evidence',
+            suggestion: 'Round 2 suggestion',
+            status: 'OPEN',
+            fixed_in_version: null,
+            rationale: '',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+
+    await writeFile(
+      join(reviewsDir, 'rev-20261213-1549-r3.json'),
+      JSON.stringify({
+        review_id: 'rev-20261213-1549-r3',
+        draft_id: draftId,
+        target_state: 'DRAFT',
+        prompt_sha256: sha6,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: 'batch-20261213-1511',
+        audit_mode: 'revisable',
+        round: 3,
+        max_rounds: 3,
+        review_kind: 'fresh_pair',
+        stop_reason: 'converged_zero_defects',
+        is_final_handoff: true,
+        findings: [],
+      }, null, 2),
+      'utf8',
+    )
+
+    // Positive: migrated r1 (no stop_reason, is_final_handoff: false) -> r2 -> r3 READY passes with 0 issues
+    const migratedRes = await checkRepoArtifacts(repo)
+    expect(migratedRes.issues).toEqual([])
+    expect(migratedRes.ok).toBe(true)
+
+    // Negative: unmigrated r1 carrying removed stop_reason: "human_architecture_decision" fails closed
+    await writeFile(
+      r1Path,
+      JSON.stringify({
+        ...baseR1,
+        stop_reason: 'human_architecture_decision',
+        is_final_handoff: true,
+      }, null, 2),
+      'utf8',
+    )
+
+    const unmigratedRes = await checkRepoArtifacts(repo)
+    expect(unmigratedRes.ok).toBe(false)
+    expect(
+      unmigratedRes.issues.some(
+        i =>
+          i.code === 'schema_invalid' &&
+          i.file.endsWith('rev-20261213-1511-r1.json') &&
+          i.message.includes('stop_reason'),
+      ),
+    ).toBe(true)
+  })
+})
+
+describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence without HUMAN_DECISION_REQUIRED halt (BUG_REPRO-3 & PRESERVATION)', () => {
+  const substantive = [
+    '# Stage Report',
+    '',
+    '## Summary',
+    'Verified full implementation against frozen task contract and dual-review findings across all target files.',
+    'All local gates, typecheck, build, and static checks completed cleanly with recorded command output and evidence.',
+    '',
+    '## Verification Evidence',
+    '- Dual blind review Pass 1 (independent focus), Pass 2 (swapped focus), and Pass 3 (bidirectional cross-examination) completed.',
+    '- All identified defects were fixed, re-verified by original reviewers, and confirmed zero regressions across the test suite.',
+    '- Artifact validation and stage gate invariants checked with zero remaining blockers.',
+  ].join('\n')
+
+  async function writeStage3Fixture(dualReviews: Record<string, unknown>[]): Promise<{ repo: string; runId: string }> {
+    const repo = await makeTempDir('ve-p3-stage3-terminal-')
+    const runId = '2026-12-14_1500_p3_terminal'
+    const degradedDir = join(repo, '.memory/DEGRADED_REVIEW', runId)
+    const reportDir = join(repo, '.memory/report', runId)
+    await mkdir(degradedDir, { recursive: true })
+    await mkdir(reportDir, { recursive: true })
+    await writeFile(join(degradedDir, 'task_contract.frozen.md'), substantive, 'utf8')
+    await writeFile(join(degradedDir, 'compare_protocol.frozen.md'), substantive, 'utf8')
+    await writeFile(join(reportDir, '00_workflow_patch.md'), substantive, 'utf8')
+    await writeFile(join(reportDir, '01_milestone_a_design.md'), substantive, 'utf8')
+    await writeFile(join(reportDir, '02_team_pre_pass.md'), substantive, 'utf8')
+    await writeFile(
+      join(degradedDir, 'manifest.json'),
+      JSON.stringify(makeValidManifest({
+        run_id: runId,
+        repo_root: repo,
+        lifecycle_state: 'active',
+        status: {
+          implementation_status: 'LOCAL_PASS',
+          runtime_verification: 'PASS',
+          ci_verification: 'NOT_REQUESTED',
+          comparison_status: 'NOT_RUN',
+        },
+        final_outcome: 'LOCAL_PASS_ONLY',
+        selected_candidate: 'PENDING',
+        selected_attempt_id: null,
+        attempts: [{
+          attempt_id: 'att-a1',
+          candidate: 'A',
+          parent_attempt_id: null,
+          tree_sha256: 'a'.repeat(64),
+          pre_pass_report: null,
+          changes: [{ op: 'modify', path: 'src/a.ts', entry_type: 'file', mode: '0644', size_bytes: 10, sha256: 'a'.repeat(64) }],
+        }],
+        comparisons: [],
+        stage_gates: [
+          {
+            stage: 'stage_0',
+            passed: true,
+            checked_at: '2026-12-14T15:00:00Z',
+            required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`],
+            dual_review_ids: [],
+          },
+          {
+            stage: 'stage_1_milestone_a',
+            passed: true,
+            checked_at: '2026-12-14T15:05:00Z',
+            required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`],
+            dual_review_ids: dualReviews.filter(r => r.phase === 'milestone_a').map(r => String(r.review_round_id)),
+          },
+          {
+            stage: 'stage_2_milestone_b',
+            passed: true,
+            checked_at: '2026-12-14T15:10:00Z',
+            required_artifacts: [],
+            dual_review_ids: [],
+          },
+          {
+            stage: 'stage_3_pre_pass',
+            passed: true,
+            checked_at: '2026-12-14T15:20:00Z',
+            required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`],
+            dual_review_ids: dualReviews
+              .filter(r => r.phase === 'stage_3_initial' || r.phase === 'stage_3_fresh_pair')
+              .map(r => String(r.review_round_id)),
+          },
+        ],
+        dual_reviews: dualReviews,
+      }), null, 2),
+      'utf8',
+    )
+    return { repo, runId }
+  }
+
+  function makeReview(
+    reviewRoundId: string,
+    phase: string,
+    round: number,
+    reviewers: [string, string],
+    extra: Record<string, unknown> = {},
+  ) {
+    return {
+      review_round_id: reviewRoundId,
+      phase,
+      round,
+      reviewer_a: reviewers[0],
+      reviewer_b: reviewers[1],
+      focus_a: 'arch',
+      focus_b: 'security',
+      mode: 'swapped_focus',
+      swapped_focus_completed: true,
+      small_scope_exemption: null,
+      is_fresh_pair: phase === 'stage_3_fresh_pair',
+      cross_exam_completed: true,
+      p0_count: 0,
+      p1_count: 0,
+      p2_count: 0,
+      report_ref: '.memory/report/2026-12-14_1500_p3_terminal/02_team_pre_pass.md',
+      ...extra,
+    }
+  }
+
+  it('BUG_REPRO-3: allows Stage 3 terminal round (round === 3) with triggered_code_change: true after 0/0/0 re-review closure', async () => {
+    const { repo, runId } = await writeStage3Fixture([
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
+      makeReview('dr-s3-2', 'stage_3_fresh_pair', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
+      makeReview('dr-s3-3', 'stage_3_fresh_pair', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, initial_p1_count: 1 }),
+    ])
+
+    const res = await checkRepoArtifacts(repo, { runId, stage: 'stage_3_pre_pass' })
+    expect(res.issues).toEqual([])
+    expect(res.ok).toBe(true)
+  })
+
+  it('PRESERVATION: still blocks intermediate round (round === 2) with triggered_code_change: true and still blocks round > 3 or non-zero p1_count on round 3', async () => {
+    // Intermediate round 2 with triggered_code_change: true -> MUST still fail stage_3_fresh_pair_not_clean
+    const intermediate = await writeStage3Fixture([
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
+      makeReview('dr-s3-2', 'stage_3_fresh_pair', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
+    ])
+    const resInter = await checkRepoArtifacts(intermediate.repo, { runId: intermediate.runId, stage: 'stage_3_pre_pass' })
+    expect(resInter.ok).toBe(false)
+    expect(resInter.issues.some(i => i.code === 'stage_gate_dual_review_invalid' && i.message.includes('cannot serve as a clean convergence round'))).toBe(true)
+
+    // Terminal round 3 with unclosed p1_count: 1 -> MUST still fail
+    const unclosed = await writeStage3Fixture([
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b']),
+      makeReview('dr-s3-3', 'stage_3_fresh_pair', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, p1_count: 1 }),
+    ])
+    const resUnclosed = await checkRepoArtifacts(unclosed.repo, { runId: unclosed.runId, stage: 'stage_3_pre_pass' })
+    expect(resUnclosed.ok).toBe(false)
+
+    // Round 4 -> MUST still fail max_rounds hard block
+    const round4 = await writeStage3Fixture([
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b']),
+      makeReview('dr-s3-4', 'stage_3_fresh_pair', 4, ['s3-r4-a', 's3-r4-b']),
+    ])
+    const resRound4 = await checkRepoArtifacts(round4.repo, { runId: round4.runId, stage: 'stage_3_pre_pass' })
+    expect(resRound4.ok).toBe(false)
+    expect(resRound4.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('exceeds maximum allowed rounds (3)'))).toBe(true)
   })
 })
