@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /** A portalled menu follows its anchor's interactive lifetime. */
 import { useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Menu } from '../src/Menu.tsx'
@@ -168,4 +169,40 @@ it('returns focus to the input that opened an external-anchor menu', () => {
   expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: 'Copy' }))
   fireEvent.keyDown(document, { key: 'Escape' })
   expect(document.activeElement).toBe(input)
+})
+
+it('keeps nested portal DOM order as anchor -> list -> ownBacking without disturbing sibling menus', () => {
+  function Fixture() {
+    const externalAnchor = useRef<HTMLButtonElement>(null)
+    return <>
+      <Menu open portal anchor={<button type="button">First</button>}
+        items={[{ id: 'first', label: 'First item' }]} onClose={vi.fn()} />
+      <Menu open portal anchor={null} anchorRef={externalAnchor}
+        items={[{ id: 'second', label: 'Second item' }]} onClose={vi.fn()} />
+      {createPortal(
+        <div data-testid="nested-dialog">
+          <button ref={externalAnchor} type="button">Nested</button>
+          <Menu open portal anchor={<button type="button">Inside</button>}
+            items={[{ id: 'inside', label: 'Inside item' }]} onClose={vi.fn()} />
+        </div>,
+        document.body,
+      )}
+    </>
+  }
+  render(<Fixture />)
+  const nestedAnchor = screen.getByRole('button', { name: 'Nested' })
+  const insideAnchor = screen.getByRole('button', { name: 'Inside' })
+  const menus = screen.getAllByRole('menu')
+  const firstMenu = menus.find(el => el.textContent?.includes('First item'))!
+  const secondMenu = menus.find(el => el.textContent?.includes('Second item'))!
+  const insideMenu = menus.find(el => el.textContent?.includes('Inside item'))!
+  const backings = [...document.body.querySelectorAll<HTMLElement>('[data-menu-backing]')]
+  const backingFor = (menu: HTMLElement): HTMLElement =>
+    backings.find(el => el.style.getPropertyValue('--dsh-menu-anchor') === menu.style.getPropertyValue('--dsh-menu-anchor'))!
+
+  expect(nestedAnchor.compareDocumentPosition(secondMenu) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+  expect(secondMenu.nextElementSibling).toBe(backingFor(secondMenu))
+  expect(insideAnchor.compareDocumentPosition(insideMenu) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
+  expect(insideMenu.nextElementSibling).toBe(backingFor(insideMenu))
+  expect(firstMenu.compareDocumentPosition(backingFor(firstMenu)) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0)
 })

@@ -22,6 +22,7 @@ import {
   parseFrozenExport,
   readDraftReviews,
   readDraftState,
+  readIntentAnnotations,
   resolveEffectivePromptHash,
   resumeDraft,
   slugifyTask,
@@ -4716,5 +4717,161 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       '<Foo | TBD>',
       '<string, TODO>',
     ])
+  })
+
+  it('VE 2.25.0: revisable and read-only audit startup gates enforce four-tier precedence, no self-signing peer review, and session-end Layer 2 lesson reporting', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const draft = await createDraft(repo, 'audit v225 startup gate check', {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const revisable = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 3 })
+    expect(revisable.ok).toBe(true)
+    if (!revisable.ok) return
+    expect(revisable.content).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
+    expect(revisable.content).toContain('NEVER self-sign `[同行判定通过]`')
+    expect(revisable.content).toContain('report every approved/deleted Layer 2 lesson with rationale to the user at session end')
+
+    const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
+    expect(readOnly.ok).toBe(true)
+    if (!readOnly.ok) return
+    expect(readOnly.content).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
+    expect(readOnly.content).toContain('NEVER self-sign `[同行判定通过]`')
+    expect(readOnly.content).toContain('report every approved/deleted Layer 2 lesson with rationale to the user at session end')
+  })
+
+  it('VE 2.26.0 Problem C: passes through authoritative user intent & annotations in both audit modes, Fail-Soft reads malformed decisions.jsonl, blocks Gate 3 with blocking wording on user_intent_deviation, and migrates intent annotations on supersede', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const requirement = 'Original user requirement: keep full scope intact without silent narrowing'
+    const draft = await createDraft(repo, requirement, {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+    const draftDir = getDraftDir(repo, draft.draft_id)
+    await mkdir(join(draftDir, 'reviews'), { recursive: true })
+
+    // 1) Fail-Soft readIntentAnnotations on malformed JSONL + valid decisions + reviews/*-intent-clarification.md
+    await writeFile(
+      join(draftDir, 'decisions.jsonl'),
+      [
+        '{not valid json',
+        JSON.stringify({ id: 'dec-1', timestamp: '2026-12-14T10:00:00Z', category: 'intent_change', actor: 'foreman', summary: 'User approved adding dark mode' }),
+        JSON.stringify({ id: 'dec-2', timestamp: '2026-12-14T10:05:00Z', category: 'other_note', actor: 'foreman', summary: 'Unrelated note' }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(draftDir, 'reviews', 'rev-001-intent-clarification.md'),
+      '# Intent Clarification\nUser clarified that dark mode is optional.\n',
+      'utf8',
+    )
+
+    const annotations = await readIntentAnnotations(draftDir)
+    expect(annotations.some(a => a.category === 'intent_change' && a.summary.includes('dark mode'))).toBe(true)
+    expect(annotations.some(a => a.category === 'intent_clarification' && a.summary.includes('dark mode is optional'))).toBe(true)
+    expect(annotations.some(a => a.summary.includes('Unrelated note'))).toBe(false)
+
+    // 2) generateAuditPrompt (both revisable and --read-only) physically passes through requirement, sha256, and annotations
+    const revisable = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 3 })
+    expect(revisable.ok).toBe(true)
+    if (!revisable.ok) return
+    expect(revisable.content).toContain('[Authoritative User Intent & Prior Intent Annotations]')
+    expect(revisable.content).toContain(requirement)
+    expect(revisable.content).toContain(draft.requirement_sha256)
+    expect(revisable.content).toContain('User approved adding dark mode')
+    expect(revisable.content).toContain('user_intent_deviation')
+
+    const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
+    expect(readOnly.ok).toBe(true)
+    if (!readOnly.ok) return
+    expect(readOnly.content).toContain('[Authoritative User Intent & Prior Intent Annotations]')
+    expect(readOnly.content).toContain(requirement)
+    expect(readOnly.content).toContain(draft.requirement_sha256)
+    expect(readOnly.content).toContain('reviews/<review_id>-intent-clarification.md')
+
+    // 3) Gate 3 blocks user_intent_deviation with 'blocking ' wording
+    await writeFile(
+      join(draftDir, 'reviews', 'rev-intent-dev.json'),
+      JSON.stringify({
+        review_id: 'rev-intent-dev',
+        draft_id: draft.draft_id,
+        target_state: 'DRAFT',
+        prompt_sha256: draft.current_version_sha256,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: 'batch-intent-dev',
+        audit_mode: 'revisable',
+        round: 1,
+        max_rounds: 3,
+        review_kind: 'initial_dual',
+        stop_reason: 'user_intent_deviation',
+        is_final_handoff: true,
+        findings: [
+          {
+            finding_id: 'F-INTENT-1',
+            severity: 'P1',
+            location: 'v001.md:1',
+            summary: 'Unauthorized intent deviation',
+            evidence: 'requirement mismatch',
+            suggestion: 'Ask user',
+            status: 'OPEN',
+            fixed_in_version: null,
+            rationale: '',
+          },
+        ],
+      }, null, 2),
+      'utf8',
+    )
+    const gateCheck = await checkDraftGates(repo, draft.draft_id, { env })
+    expect(gateCheck.ok).toBe(false)
+    expect(gateCheck.failures.some(f => f.includes('user_intent_deviation') && f.includes('blocking '))).toBe(true)
+
+    // Remove blocking review so we can freeze and test supersedeFrozenDraftUnlocked migration
+    await rm(join(draftDir, 'reviews', 'rev-intent-dev.json'))
+    const frozen = await freezeDraft(repo, draft.draft_id, { env })
+    expect(frozen.ok).toBe(true)
+
+    const fixedNow = new Date('2026-12-14T15:00:00.000Z')
+    const resumed = await resumeDraft(repo, draft.draft_id, { env, now: fixedNow })
+    expect(resumed.ok).toBe(true)
+    if (!resumed.ok) return
+    expect(resumed.supersededFrom).toBe(draft.draft_id)
+    const derivedDir = getDraftDir(repo, resumed.state.draft_id)
+    const derivedDecisionsRaw = await readFile(join(derivedDir, 'decisions.jsonl'), 'utf8')
+    expect(derivedDecisionsRaw).toContain('dec-1')
+    expect(derivedDecisionsRaw).toContain('migrated-rev-001-intent-clarification.md')
+    expect(derivedDecisionsRaw).toContain('2026-12-14T15:00:00.000Z')
+    // Deterministic deduplication: exactly one migrated entry for rev-001-intent-clarification.md
+    expect(derivedDecisionsRaw.split('migrated-rev-001-intent-clarification.md').length - 1).toBe(1)
+  })
+
+  it('uses a dynamic backtick fence when original_user_requirement contains triple backticks', async () => {
+    const repo = await makeRepo()
+    const env = await makeIsolatedEnv()
+    const requirementWithFence = [
+      'Preserve fenced snippet verbatim:',
+      '```ts',
+      'const x = 1',
+      '```',
+    ].join('\n')
+    const draft = await createDraft(repo, requirementWithFence, {
+      initialContent: CLEAN_PROMPT,
+      effectiveLessonsSha256: LESSONS_HASH,
+      templateSha256: TEMPLATE_HASH,
+      env,
+    })
+
+    const revisable = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 3 })
+    expect(revisable.ok).toBe(true)
+    if (!revisable.ok) return
+    expect(revisable.content).toContain('````text\n' + requirementWithFence + '\n````')
   })
 })

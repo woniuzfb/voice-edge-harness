@@ -49,7 +49,6 @@ const TITLE_CONFIG = { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes:
 const LLM_CONFIG = {
   targetWords: 5,
   targetCjkCharacters: 10,
-  maxInputBytes: 1_000,
   maxOutputTokens: 32,
   timeoutMs: 1_000,
   provider: 'title-route',
@@ -58,7 +57,6 @@ const LLM_CONFIG = {
 const INHERITED_LLM_CONFIG = {
   targetWords: 5,
   targetCjkCharacters: 10,
-  maxInputBytes: 1_000,
   maxOutputTokens: 32,
   timeoutMs: 1_000,
 } as const
@@ -310,6 +308,28 @@ describe('all-messages LLM title provider', () => {
       .toThrow(/targetCjkCharacters.*positive integer/)
     expect(() => { providerPlugin.apply(ctx, { ...LLM_CONFIG, extra: true } as never) })
       .toThrow(/unknown config key "extra"/)
+    expect(() => { providerPlugin.apply(ctx, { ...LLM_CONFIG, maxInputBytes: 4_096 } as never) })
+      .toThrow(/unknown config key "maxInputBytes"/)
+  })
+
+  it('always dispatches oversized multibyte UTF-8 prompt history (> 64 KiB) without byte truncation', async () => {
+    const { ctx, adapter } = await harness()
+    const session = ctx.sessions.create(SessionId('all-oversized-utf8'))
+    const oversizedFirst = '超大历史中文消息🚀'.repeat(2_000)
+    const oversizedSecond = '继续补充长文说明✨'.repeat(2_000)
+    expect(Buffer.byteLength(oversizedFirst + oversizedSecond, 'utf8')).toBeGreaterThan(64 * 1024)
+    const first = appendHumanPrompt(session, oversizedFirst)
+    const second = appendHumanPrompt(session, oversizedSecond)
+
+    await ctx.sessionTitle.refresh(session)
+
+    expect(adapter.requests).toHaveLength(1)
+    expect(textOf(adapter.requests[0])).toBe(initialInput([
+      { seq: first.seq, text: oversizedFirst },
+      { seq: second.seq, text: oversizedSecond },
+    ]))
+    expect(session.snapshotEvents().some(event => event.type === 'session/title-llm-request')).toBe(true)
+    expect(ctx.sessionTitle.get(session)?.title).toBe('All messages model title')
   })
 
   it('preserves an accepted title unchanged when the model returns it verbatim', async () => {

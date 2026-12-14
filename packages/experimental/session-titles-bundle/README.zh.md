@@ -63,7 +63,7 @@ kind: "package-bundle"
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- 自动标题生成失败时保留旧标题。标题输入预算为 4096 字节，包含传入的当前生成标题，超限时拒绝输入而不截断对话历史。
+- 自动标题生成失败时保留旧标题，不截断对话历史。
 
 -----
 

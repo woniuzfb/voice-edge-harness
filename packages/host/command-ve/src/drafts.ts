@@ -1609,12 +1609,139 @@ export async function syncManualEdit(
  * Build the self-contained default revisable external audit prompt locking the full
  * `ExternalReviewRecord` JSON schema, cross-round closure rules, and READY handoff commands.
  */
+/** One read-only intent change or clarification annotation collected from a draft directory. */
+export interface IntentAnnotationEntry {
+  /** Source file relative to the draft directory (`decisions.jsonl` or `reviews/<name>-intent-clarification.md`). */
+  readonly source: string
+  /** Annotation category (`intent_change` or `intent_clarification`). */
+  readonly category: 'intent_change' | 'intent_clarification'
+  /** Record identifier or filename. */
+  readonly id: string
+  /** Concise summary or verbatim clarification content. */
+  readonly summary: string
+  /** Optional ISO-8601 timestamp when available. */
+  readonly timestamp?: string
+}
+
+/**
+ * Read-only, Fail-Soft loader for intent-change and user-intent-clarification annotations
+ * stored under `<draftDir>/decisions.jsonl` and `<draftDir>/reviews/*-intent-clarification.md`.
+ *
+ * Never creates or mutates any files; skips blank lines and malformed JSONL entries gracefully.
+ *
+ * @param draftDir - Absolute path to `.memory/foreman/drafts/<draft_id>`.
+ * @returns Ordered list of intent annotations (empty when none exist).
+ */
+export async function readIntentAnnotations(draftDir: string): Promise<readonly IntentAnnotationEntry[]> {
+  const entries: IntentAnnotationEntry[] = []
+  const decisionsPath = join(draftDir, 'decisions.jsonl')
+  if (existsSync(decisionsPath)) {
+    try {
+      const stat = await lstat(decisionsPath)
+      if (stat.isFile()) {
+        const raw = await readFile(decisionsPath, 'utf8')
+        const lines = raw.replaceAll('\r\n', '\n').split('\n')
+        for (const line of lines) {
+          const trimmed = line.trim()
+          if (trimmed.length === 0) continue
+          const parsed = parseJsonSafe(trimmed, decisionsPath)
+          if (!parsed.ok || !isPlainRecord(parsed.value)) continue
+          const rec = parsed.value
+          if (rec.category !== 'intent_change' && rec.category !== 'intent_clarification') continue
+          if (typeof rec.summary !== 'string' || rec.summary.trim().length === 0) continue
+          const id = typeof rec.id === 'string' && rec.id.trim().length > 0 ? rec.id.trim() : 'unnamed'
+          const timestamp = typeof rec.timestamp === 'string' && rec.timestamp.trim().length > 0
+            ? rec.timestamp.trim()
+            : undefined
+          entries.push({
+            source: 'decisions.jsonl',
+            category: rec.category,
+            id,
+            summary: rec.summary.trim(),
+            ...(timestamp !== undefined ? { timestamp } : {}),
+          })
+        }
+      }
+    } catch {
+      // Fail-Soft: unreadable decisions.jsonl never blocks audit or impl startup.
+    }
+  }
+
+  const reviewsDir = join(draftDir, 'reviews')
+  if (existsSync(reviewsDir)) {
+    try {
+      const dirStat = await lstat(reviewsDir)
+      if (dirStat.isDirectory()) {
+        const names = (await readdir(reviewsDir))
+          .filter(name => name.endsWith('-intent-clarification.md'))
+          .sort((a, b) => a.localeCompare(b))
+        for (const name of names) {
+          const filePath = join(reviewsDir, name)
+          try {
+            const fileStat = await lstat(filePath)
+            if (!fileStat.isFile()) continue
+            const content = (await readFile(filePath, 'utf8')).trim()
+            if (content.length === 0) continue
+            entries.push({
+              source: `reviews/${name}`,
+              category: 'intent_clarification',
+              id: name,
+              summary: content,
+            })
+          } catch {
+            // Fail-Soft on individual clarification files.
+          }
+        }
+      }
+    } catch {
+      // Fail-Soft on reviews directory read errors.
+    }
+  }
+
+  return entries
+}
+
+/**
+ * Format the authoritative original user intent and prior intent-change / clarification
+ * annotations for physical passthrough into `audit-lead` or `impl-lead` startup prompts.
+ */
+export function formatAuthoritativeUserIntentBlock(
+  draftId: string,
+  state: DraftState,
+  annotations: readonly IntentAnnotationEntry[],
+  heading: string,
+): readonly string[] {
+  const maxBacktickRun = Math.max(0, ...Array.from(state.requirement.matchAll(/`+/g), m => m[0].length))
+  const fence = '`'.repeat(Math.max(3, maxBacktickRun + 1))
+  const lines: string[] = [
+    heading,
+    `- authoritative_state_json: \`.memory/foreman/drafts/${draftId}/state.json\``,
+    `- authoritative_decisions_jsonl: \`.memory/foreman/drafts/${draftId}/decisions.jsonl\``,
+    `- requirement_sha256: \`${state.requirement_sha256}\``,
+    '- original_user_requirement (immutable verbatim):',
+    `${fence}text`,
+    state.requirement,
+    fence,
+  ]
+  if (annotations.length === 0) {
+    lines.push('- prior_intent_annotations: (none recorded in `decisions.jsonl` or `reviews/*-intent-clarification.md`; also inspect the draft body for any inline Foreman authorized intent-change notes)')
+  } else {
+    lines.push(`- prior_intent_annotations (${annotations.length} recorded):`)
+    for (const entry of annotations) {
+      const ts = entry.timestamp !== undefined ? ` @ ${entry.timestamp}` : ''
+      lines.push(`  - [${entry.category}] (${entry.source} / ${entry.id}${ts}): ${entry.summary}`)
+    }
+  }
+  return lines
+}
+
 function buildRevisableAuditPrompt(
   draftId: string,
   state: DraftState,
   versionTag: string,
   maxRounds: number,
   auditLessons: RoleLessonsReadResult,
+  intentAnnotations: readonly IntentAnnotationEntry[],
   auditLayer2Health?: Layer2RoleLessonsHealth,
 ): string {
   const budgetWarning = formatLayer2BudgetWarning(auditLayer2Health)
@@ -1623,6 +1750,12 @@ function buildRevisableAuditPrompt(
     formatRoleLessonsSection(auditLessons),
     ...(budgetWarning !== null ? ['', budgetWarning] : []),
   ]
+  const intentBlockLines = formatAuthoritativeUserIntentBlock(
+    draftId,
+    state,
+    intentAnnotations,
+    '## [Authoritative User Intent & Prior Intent Annotations]',
+  )
   return [
     `# External Audit Team Lead Prompt (${draftId} / ${versionTag})`,
     '',
@@ -1633,8 +1766,11 @@ function buildRevisableAuditPrompt(
     `- max_rounds: \`${maxRounds}\``,
     `- allowed_write_dir: \`.memory/foreman/drafts/${draftId}/{versions/,reviews/,state.json,decisions.jsonl}\` + Layer 2 Audit Team Lead autonomous lessons \`.memory/ve/roles/audit-lead/{lessons.md,ARCHIVE.md}\` + Layer 1 whitelisted cross-role feedback \`.memory/ve/03-lessons.md\` (all with pre-write backup to \`.memory/ve/history/\`)`,
     '',
+    ...intentBlockLines,
+    '',
     '## Mandatory Audit Protocol (Revisable Multi-Round Default)',
-    '0. Startup mandatory Layer 2 lessons self-check & curation gate (STRICT): BEFORE dispatching reviewers or starting external audit work, Audit Team Lead MUST inspect and curate its own Layer 2 `.memory/ve/roles/audit-lead/lessons.md` first (read the full file if truncated; if near or over the 10 KiB budget or containing stale backlog, back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_audit-lead_lessons.md` and compact/archive older items to `.memory/ve/roles/audit-lead/ARCHIVE.md` right away so it stays <= 10 KiB). NEVER touch other roles\' Layer 2 lessons (`.memory/ve/roles/foreman/`, `.memory/ve/roles/impl-lead/`) or Layer 1 `.memory/ve/{ARCHIVE.md,03-lessons.stats.json,pending_global_backprop.jsonl}`.',
+    '0. Startup mandatory Layer 2 lessons self-check & curation gate (STRICT): BEFORE dispatching reviewers or starting external audit work, Audit Team Lead MUST inspect and curate its own Layer 2 `.memory/ve/roles/audit-lead/lessons.md` first (cross-session write/review separation; authority precedence: `CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md`; read the full file if truncated; back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_audit-lead_lessons.md` before deleting/archiving any unreviewed, rejected, redline-conflicting, or obsolete entries and keep it <= 10 KiB via `.memory/ve/roles/audit-lead/ARCHIVE.md`; personally adjudicate any `[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]` entries from prior sessions in STARTUP GATE; for any NEW/EDITED entries written in THIS session, mark ONLY `[待同行判定]` and NEVER self-sign `[同行判定通过]` or spawn a same-session peer-review subagent; report every approved/deleted Layer 2 lesson with rationale to the user at session end). NEVER touch other roles\' Layer 2 lessons (`.memory/ve/roles/foreman/`, `.memory/ve/roles/impl-lead/`) or Layer 1 `.memory/ve/{ARCHIVE.md,03-lessons.stats.json,pending_global_backprop.jsonl}`.',
+    '0.5. Architectural user-intent deviation verification (STRICT — MUST run BEFORE drafting revisions): verify the draft against `original_user_requirement` (`state.json.requirement` / `requirement_sha256`) and all Foreman authorized intent-change annotations (`decisions.jsonl` `intent_change` / `intent_clarification` entries and draft body notes). If the draft deviates from the original user intent WITHOUT explicit user authorization, you MUST halt and ask the user for their true intent by persisting `verdict: "FIX_BEFORE_FREEZE"`, `stop_reason: "user_intent_deviation"`, at least one `OPEN` `P0`/`P1` finding, and `is_final_handoff: true` (this dedicated stop channel is strictly for unauthorized user-intent deviation conflicts and NEVER weakens the ban on `human_architecture_decision` or asking about whitelist/gate conflicts). After receiving the user\'s clarification, append a `category: "intent_clarification"` record to `.memory/foreman/drafts/' + draftId + '/decisions.jsonl` AND document the clarification in the next immutable `versions/v(NNN+1).md` so subsequent audit rounds and downstream `impl-lead` sessions can verify it.',
     '1. Mandatory 2-reviewer swapped-focus blind review & cross-examination (with Fail-Closed small-document single-round rule): dispatch 2 fresh-context, read-only, non-spawning reviewers (`reviewer-arch-r<k>` and `reviewer-exec-r<k>`) with distinct focuses per round for parallel independent blind review (交叉盲审) without seeing each other\'s conclusions. Tool-call-level Pass 1 / Pass 2 physical separation (STRICT): unless the Fail-Closed small-document single-round exemption holds, the initial concurrent `subagent` dispatch for Pass 1 MUST contain ONLY each reviewer\'s single Pass 1 Focus — STRICTLY FORBIDDEN to merge, append, embed, or preview Pass 2 (swapped-focus) instructions inside the Pass 1 `subagent` prompt (never collapse Pass 1 + Pass 2 into two subsections of a single turn). Regardless of whether Pass 1 finds any defects (无论首轮是否审出问题), first collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms), THEN concurrently call `send_message` to the same 2 reviewers to dispatch Pass 2 (their single swapped Focus, 交叉互换 Focus) in a separate tool/message round (still without seeing each other\'s conclusions) so both focuses are independently audited by both reviewers. Small-document Fail-Closed single-round exception: ONLY when the entire target draft document (`versions/vNNN.md`) is `≤ 120 lines` AND does not add/refactor multi-stage state machines, permission matrices, or complex A/B comparison contracts (NEVER exempt Focus swap based on a small local diff or partial rework excerpt!), the 2 reviewers may each independently blind-review the full document in 1 round without splitting Focus (recording quantitative evidence in the review report); if any condition fails, Fail-Closed to dual-Focus + mandatory swapped-focus two-round blind review. Only after BOTH original-focus and swapped-focus blind reviews finish with 0 P0/P1/P2 findings (or single-round small-document blind review finishes with 0 P0/P1/P2 findings) and zero disagreements/open questions may the round be treated as a clean 0 P0/P1/P2 pass; Pass 3 mandatory bidirectional concurrent cross-examination (STRICT): after both blind-review passes complete, whenever EITHER reviewer reports any defect (any P0/P1/P2) or any disagreement/open question exists, Lead MUST concurrently call `send_message` to BOTH reviewer A and reviewer B exchanging each other\'s complete findings list for bidirectional cross-examination (交叉盘问 / 交叉确认) — STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking — to deduplicate and confirm the final fix list. Any adopted or persisted finding MUST be independently detected by both reviewers or confirmed by both reviewers via cross-examination.',
     '   - **No Lead self-investigation without subagents (STRICT)**: Audit Team Lead MUST NEVER self-investigate root causes without delegating to subagents in either regular audit or rework phases; always dispatch read-only review subagents for code/test inspection and root-cause verification.',
     '   - **Pre-existing / suspicious test & gate failure baseline pre-check, immediate disclosure, and closed-loop remediation (STRICT)**: In Round 1 blind review, delegate read-only review subagents to pre-run non-mutating read-only baseline checks locked in the draft DoD (e.g., target-package unit tests, typecheck, read-only linter, concrete-terms check, or read-only doc checks without `--write`; this read-only verification does NOT violate anti-recursion). STRICTLY FORBIDDEN to run `build`, `--write`/`--fix`, snapshot refresh, or side-effecting E2E commands (e.g., commands writing `.artifacts/*.png`); explicitly mark skipped commands as `NOT_RUN_SIDE_EFFECT` with rationale in the review report. Whenever dual review confirms any pre-existing or suspicious test/gate failure, immediately report the exact command, failing file:line, and whitelist ownership to the user (NEVER dismiss as legacy/unrelated) and enforce closed-loop remediation by whitelist: (i) whitelisted / target-package failures -> classify as valid `P1`, absorb into the next immutable draft version\'s Goals/Oracle/DoD for mandatory fix-to-zero, and close via original-2-reviewer re-review + Fresh-Pair; (ii) out-of-whitelist / unclear-scope / suspicious failures -> NEVER silently expand the write whitelist, NEVER approve `READY` while unresolved, and NEVER write `state.json -> open_blockers` or emit `stop_reason: "human_architecture_decision"` to halt and ask the user; directly lock targeted-gate and explicit baseline-delta/exemption criteria (recording exact command, failing file:line, and non-whitelist ownership) into the next immutable draft version and continue dual-review convergence to `READY`.',
@@ -1642,7 +1778,7 @@ function buildRevisableAuditPrompt(
     '3. Verify `prompt_sha256` before and after each review round; on `PROMPT_HASH_MISMATCH`, halt immediately and do not create a new version.',
     '4. Persist `reviews/rev-<ts>-r<k>.md` and `reviews/rev-<ts>-r<k>.json` after every round.',
     '5. Mandatory fix, original-2-reviewer re-review, and Fresh-Pair 0 P0/P1/P2 / terminal-round closure: (a) Only after cross-examination confirms the final fix list, apply the agreed fixes into a new immutable `versions/v(NNN+1).md` and update `state.json`/`reviews/`; (b) Fix re-review (复审) MUST return to the original 2 reviewers who raised those findings to confirm every agreed issue is truly fixed and closed; (c) While `round < max_rounds`, once the original 2 reviewers confirm all fixes have passed re-review, when `max_rounds >= 2`, Audit Lead MUST dispatch a brand-new Fresh-Pair of strictly read-only reviewers with zero prior-findings context (严禁注入任何此前审查出的问题上下文), NEVER mentioning what the Lead edited/fixed or any historical edit trail (严禁向 Fresh-Pair 提及团队 Lead 修正过的内容或历史修改脉络), and NEVER restricting or narrowing Fresh-Pair review scope beyond the Focus split itself (除 Focus 划分本身外严禁额外限制审查重点), to execute a full blind review including tool-call-level physically separated Pass 1 / Pass 2 swapped-focus re-audit (Pass 1 首次并发 `subagent` 仅含各自首轮单一 Focus、严禁合并/夹带/预告 Pass 2 -> `wait_agent` 收齐双方 Pass 1 报告 -> 无论是否审出问题并发 `send_message` 下发 Pass 2 互换单一 Focus 再盲审一遍 -> 任一方审出问题或存在分歧时并发向 A/B 双向 `send_message` 互发对方完整发现清单交叉质询、严禁单向抽查；仅在满足全文 `≤ 120` 行 Fail-Closed 条件时允许一轮完整盲审) — NEVER skip Fresh-Pair while `round < max_rounds` when `max_rounds >= 2`; (d) On intermediate rounds (`round < max_rounds`), the loop closes with `READY` (`stop_reason: "converged_zero_defects"`) ONLY when the Fresh-Pair swapped-focus blind audit confirms 0 P0/P1/P2 findings and zero disagreements/open questions (mark only purely subjective style or out-of-scope `P2` as `REJECTED / DEFERRED` with explicit rationale after cross-examination), and if that Fresh-Pair detects any new defect, continue through cross-examination -> fix -> original-2-reviewer re-review -> next Fresh-Pair within `max_rounds`; (e) On the terminal round (`round === max_rounds`, whether `max_rounds === 1` `initial_dual` or `max_rounds >= 2` terminal `fresh_pair`), once all valid P0/P1/P2 findings from that round are fixed into a new immutable `versions/v(NNN+1).md` and confirmed CLOSED by the same round\'s original 2 reviewers (0 active `OPEN`/`ACCEPTED`/`NEEDS_RECONFIRM` findings and zero `basis_stale` / `oscillation` blockers), do NOT dispatch round `N+1` and do NOT fall back to `FIX_BEFORE_FREEZE` / `max_rounds_reached`: directly persist a `verdict: "READY"` review (`stop_reason: "terminal_round_recheck_closed"`, `is_final_handoff: true`) bound to the latest `current_version_sha256`.',
-    `6. Exact \`--max-rounds N\` budget & non-\`--read-only\` handoff rule (STRICT): \`--max-rounds ${maxRounds}\` is the strict total dual-review round cap (Round 1 initial blind review = round 1; post-fix Fresh-Pair = round 2; NEVER dispatch round \`N+1\`; when \`max_rounds === 1\`, NEVER dispatch Fresh-Pair after fixing; when \`max_rounds >= 2\`, any defect in an earlier round requires closing \`READY\` via \`review_kind: "fresh_pair"\`; when \`max_rounds >= 3\`, stop immediately as soon as a Fresh-Pair converges at 0 P0/P1/P2 without dispatching a higher round). On the terminal round (\`round === ${maxRounds}\`), if all valid P0/P1/P2 findings are fixed into the latest immutable version and confirmed CLOSED by the original 2 reviewers with zero unresolved blockers, close directly as \`verdict: "READY"\` with \`stop_reason: "terminal_round_recheck_closed"\` and \`is_final_handoff: true\` — NEVER downgrade a closed terminal round to \`FIX_BEFORE_FREEZE\` / \`max_rounds_reached\`. Only emit \`FIX_BEFORE_FREEZE\` + \`max_rounds_reached\` at \`round === ${maxRounds}\` when active P0/P1/P2 findings remain unclosed or a real blocker persists. In default revisable mode (\`audit_mode: "revisable"\`), while \`round < ${maxRounds}\`, you are STRICTLY FORBIDDEN from handing back \`verdict: "FIX_BEFORE_FREEZE"\` to the user — fix and continue inside the loop until convergence or a real circuit breaker (\`max_rounds_reached\` at \`round === ${maxRounds}\` with unclosed defects, \`basis_stale\`, or \`oscillation\` across 2 consecutive rounds; NEVER halt with \`stop_reason: "human_architecture_decision"\` or \`open_blockers\` to ask the user).`,
+    `6. Exact \`--max-rounds N\` budget & non-\`--read-only\` handoff rule (STRICT): \`--max-rounds ${maxRounds}\` is the strict total dual-review round cap (Round 1 initial blind review = round 1; post-fix Fresh-Pair = round 2; NEVER dispatch round \`N+1\`; when \`max_rounds === 1\`, NEVER dispatch Fresh-Pair after fixing; when \`max_rounds >= 2\`, any defect in an earlier round requires closing \`READY\` via \`review_kind: "fresh_pair"\`; when \`max_rounds >= 3\`, stop immediately as soon as a Fresh-Pair converges at 0 P0/P1/P2 without dispatching a higher round). On the terminal round (\`round === ${maxRounds}\`), if all valid P0/P1/P2 findings are fixed into the latest immutable version and confirmed CLOSED by the original 2 reviewers with zero unresolved blockers, close directly as \`verdict: "READY"\` with \`stop_reason: "terminal_round_recheck_closed"\` and \`is_final_handoff: true\` — NEVER downgrade a closed terminal round to \`FIX_BEFORE_FREEZE\` / \`max_rounds_reached\`. Only emit \`FIX_BEFORE_FREEZE\` + \`max_rounds_reached\` at \`round === ${maxRounds}\` when active P0/P1/P2 findings remain unclosed or a real blocker persists. In default revisable mode (\`audit_mode: "revisable"\`), while \`round < ${maxRounds}\`, you are STRICTLY FORBIDDEN from handing back \`verdict: "FIX_BEFORE_FREEZE"\` to the user — fix and continue inside the loop until convergence or a real circuit breaker (\`max_rounds_reached\` at \`round === ${maxRounds}\` with unclosed defects, \`basis_stale\`, \`oscillation\` across 2 consecutive rounds, or an unauthorized user-intent deviation conflict via \`user_intent_deviation\` with >= 1 \`OPEN\` \`P0\`/\`P1\` finding; NEVER halt with \`stop_reason: "human_architecture_decision"\` or \`open_blockers\` to ask the user).`,
     '7. Hard boundary & two-layer lessons whitelist: (a) Layer 2 role-autonomous lessons — Audit Team Lead has full autonomous authority over `.memory/ve/roles/audit-lead/lessons.md` and `.memory/ve/roles/audit-lead/ARCHIVE.md` (back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_audit-lead_<file>` before editing: absorb, revise, merge, prune/delete, and archive without waiting for other roles), and MUST NEVER overreach to edit, delete, or archive other roles\' existing lessons under `.memory/ve/roles/foreman/` or `.memory/ve/roles/impl-lead/`; (b) Layer 1 backprop lessons — ONLY `.memory/ve/03-lessons.md` (with pre-write backup to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md`) is whitelisted under Layer 1 `.memory/ve/` for appending detailed cross-role repo-local lessons to Foreman. Strictly FORBIDDEN to modify repository source code, Layer 1 `.memory/ve/pending_global_backprop.jsonl`, `.memory/ve/03-lessons.stats.json`, Layer 1 `.memory/ve/ARCHIVE.md`, global `~/.veh/ve/`, `CONSTITUTION.md`, or auto-freeze into `.memory/prompt/`.',
     `8. Mandatory gate self-check (\`ve_check_draft\`): invoke the strictly read-only, lock-free, zero-write tool \`ve_check_draft\` with \`draft_id: "${draftId}"\` (sharing the exact same 7 freeze gates + Draft Execution Guard evaluator as \`/ve freeze\`) at two checkpoints:`,
     '   - **Intermediate rounds** (after writing a new immutable `versions/v(NNN+1).md` and updating `state.json`/`reviews/`, before original-2-reviewer fix re-review and rotating to the next Fresh-Pair): Draft Execution Guard, Gate 1, Gate 2, Gate 3 JSON syntax & `ExternalReviewRecord` schema + batch validity, Gate 4, Gate 5, and Gate 6 MUST all pass. Fix any such failure on the spot by incrementing to a new immutable `versions/v(NNN+1).md` (or fixing `state.json` / only the current round\'s newly written `reviews/rev-<ts>-r<k>.json` if it has a JSON syntax or `ExternalReviewRecord` schema error — NEVER overwrite any historical completed round\'s `reviews/*.json`) and re-running `ve_check_draft`. For Gate 1 placeholder compliance, fill or remove every real template placeholder, and when illustrating literal angle-bracket syntax or variable names in prose, wrap them in backtick inline code, fenced code blocks, or escape as `\\<...>`. Historical reviews on older versions never block a newer draft version.',
@@ -1683,7 +1819,7 @@ function buildRevisableAuditPrompt(
     '- `round`: positive integer (`1 <= round <= max_rounds`)',
     `- \`max_rounds\`: positive integer matching \`--max-rounds\` (\`${maxRounds}\`)`,
     '- `review_kind`: `"initial_dual"` | `"rework_recheck"` | `"fresh_pair"` | `"read_only_dual"` (`"fresh_pair"` forbidden on `round === 1` or `max_rounds === 1`)',
-    '- `stop_reason` (optional; mandatory on final escalation handoff and terminal-round recheck closure): `"converged_zero_defects"` | `"terminal_round_recheck_closed"` | `"max_rounds_reached"` | `"human_architecture_decision"` | `"basis_stale"` | `"oscillation"` | `"read_only_report"` (`"terminal_round_recheck_closed"` is strictly for `audit_mode: "revisable"` + `round === max_rounds` + `verdict: "READY"` with zero `OPEN`/`ACCEPTED`/`NEEDS_RECONFIRM` findings; `"human_architecture_decision"` is retained solely for backward-compatible schema parsing and is STRICTLY FORBIDDEN for Audit Lead to emit)',
+    '- `stop_reason` (optional; mandatory on final escalation handoff and terminal-round recheck closure): `"converged_zero_defects"` | `"terminal_round_recheck_closed"` | `"max_rounds_reached"` | `"human_architecture_decision"` | `"basis_stale"` | `"oscillation"` | `"read_only_report"` | `"user_intent_deviation"` (`"terminal_round_recheck_closed"` is strictly for `audit_mode: "revisable"` + `round === max_rounds` + `verdict: "READY"` with zero `OPEN`/`ACCEPTED`/`NEEDS_RECONFIRM` findings; `"user_intent_deviation"` is strictly for unauthorized user-intent deviation conflicts and requires `verdict: "FIX_BEFORE_FREEZE"` + >= 1 `OPEN` `P0`/`P1` finding in both `revisable` and `read_only` modes; `"human_architecture_decision"` is retained solely for backward-compatible schema parsing and is STRICTLY FORBIDDEN for Audit Lead to emit)',
     '- `is_final_handoff` (optional boolean): set `false` on intermediate rounds and `true` on the final handoff to the user',
     '',
     '### Required Finding Fields (all 9 mandatory per item in `findings`)',
@@ -1799,6 +1935,7 @@ export async function generateAuditPrompt(
     const auditLessons = await readRoleLessons(repoRoot, 'audit-lead')
     const auditHealth = await inspectRepoLessonsHealth(repoRoot, 'audit-lead')
     const auditLayer2Health = auditHealth.layer2
+    const intentAnnotations = await readIntentAnnotations(draftDir)
     const state = synced.state
     const versionTag = `v${String(state.revision).padStart(3, '0')}`
     const promptRel = `.memory/foreman/drafts/${draftId}/reviews/audit_prompt_${versionTag}.md`
@@ -1810,6 +1947,7 @@ export async function generateAuditPrompt(
         versionTag,
         maxRounds,
         auditLessons,
+        intentAnnotations,
         auditLayer2Health,
       )
       await writeFileAtomic(join(repoRoot, promptRel), rendered, { mode: 0o600 })
@@ -1828,6 +1966,12 @@ export async function generateAuditPrompt(
     const effectiveHash = state.current_version_sha256
     const template = loadBundledSeed('templates/prompt-audit-team.template.md', options?.startUrl)
     const auditBudgetWarning = formatLayer2BudgetWarning(auditLayer2Health)
+    const intentBlockLines = formatAuthoritativeUserIntentBlock(
+      draftId,
+      state,
+      intentAnnotations,
+      '## [Authoritative User Intent & Prior Intent Annotations]',
+    )
     const rendered = [
       `# External Read-Only Audit Team Lead Prompt (${draftId} / ${versionTag})`,
       '',
@@ -1839,15 +1983,18 @@ export async function generateAuditPrompt(
       `- prompt_sha256: \`${effectiveHash}\``,
       `- review_output_dir: \`.memory/foreman/drafts/${draftId}/reviews/\``,
       '',
+      ...intentBlockLines,
+      '',
       '## Review Protocol Guardrails (Strictly Read-Only Draft Audit)',
-      '- Startup mandatory Layer 2 lessons self-check & curation gate (STRICT): BEFORE dispatching reviewers or starting external audit work, Audit Team Lead MUST inspect and curate its own Layer 2 `.memory/ve/roles/audit-lead/lessons.md` first (read the full file if truncated; if near or over the 10 KiB budget or containing stale backlog, back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_audit-lead_lessons.md` and compact/archive older items to `.memory/ve/roles/audit-lead/ARCHIVE.md` right away so it stays <= 10 KiB). NEVER touch other roles\' Layer 2 lessons or Layer 1 `.memory/ve/{ARCHIVE.md,03-lessons.stats.json,pending_global_backprop.jsonl}`.',
+      '- Startup mandatory Layer 2 lessons self-check & curation gate (STRICT): BEFORE dispatching reviewers or starting external audit work, Audit Team Lead MUST inspect and curate its own Layer 2 `.memory/ve/roles/audit-lead/lessons.md` first (cross-session write/review separation; authority precedence: `CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md`; read the full file if truncated; back up to `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_audit-lead_lessons.md` before deleting/archiving any unreviewed, rejected, redline-conflicting, or obsolete entries and keep it <= 10 KiB via `.memory/ve/roles/audit-lead/ARCHIVE.md`; personally adjudicate any `[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]` entries from prior sessions in STARTUP GATE; for any NEW/EDITED entries written in THIS session, mark ONLY `[待同行判定]` and NEVER self-sign `[同行判定通过]` or spawn a same-session peer-review subagent; report every approved/deleted Layer 2 lesson with rationale to the user at session end). NEVER touch other roles\' Layer 2 lessons or Layer 1 `.memory/ve/{ARCHIVE.md,03-lessons.stats.json,pending_global_backprop.jsonl}`.',
+      `- Architectural user-intent deviation verification (STRICT — MUST run BEFORE audit conclusions): verify the draft against \`original_user_requirement\` (\`state.json.requirement\` / \`requirement_sha256\`) and all Foreman authorized intent-change annotations. If the draft deviates from the original user intent WITHOUT explicit user authorization, you MUST halt and ask the user for their true intent via \`verdict: "FIX_BEFORE_FREEZE"\`, \`stop_reason: "user_intent_deviation"\`, at least one \`OPEN\` \`P0\`/\`P1\` finding, and \`is_final_handoff: true\`. After receiving the user's clarification in \`--read-only\` mode, persist the clarification into the explicitly whitelisted \`.memory/foreman/drafts/${draftId}/reviews/<review_id>-intent-clarification.md\` (while keeping \`versions/vNNN.md\`, \`state.json\`, and \`decisions.jsonl\` strictly read-only) so subsequent audit rounds and downstream \`impl-lead\` sessions can verify it.`,
       '- Mandatory `wait_agent` bounded loop discipline (STRICT): after dispatching reviewers, as long as any spawned reviewer is still running, Audit Lead MUST call `wait_agent` with single-call `timeout_ms <= 45_000` ms (recommended `30_000` ms; STRICTLY FORBIDDEN to pass `>= 60_000` ms, especially `300_000` / `600_000` ms); when `wait_agent` returns `{ timedOut: true }`, keep looping `wait_agent` until all running reviewers finish and MUST NEVER exit the current turn or interrupt the conversation prematurely (派发外审员后，只要仍有运行中的子代理未完成，必须循环调用 `wait_agent` 且单次 `timeout_ms <= 45_000` ms〔推荐 `30_000` ms，严禁 `>= 60_000` ms 尤其 `300_000`/`600_000` ms〕，返回 `{ timedOut: true }` 时继续循环等待直至全部完成，严禁主动退出当前轮次或中断对话).',
       '- No Lead self-investigation without subagents (STRICT): Audit Team Lead MUST NEVER self-investigate root causes without delegating to subagents in either regular audit or rework phases; always dispatch read-only review subagents for code/test inspection and root-cause verification.',
       '- Pre-existing / suspicious test & gate failure baseline pre-check, immediate disclosure, and read-only blocking closure (STRICT): in Round 1 blind review, delegate read-only review subagents to pre-run non-mutating read-only baseline checks locked in the draft DoD (e.g., target-package unit tests, typecheck, read-only linter, concrete-terms check, or read-only doc checks without `--write`; this read-only verification does NOT violate anti-recursion). STRICTLY FORBIDDEN to run `build`, `--write`/`--fix`, snapshot refresh, or side-effecting E2E commands (e.g., commands writing `.artifacts/*.png`); explicitly mark skipped commands as `NOT_RUN_SIDE_EFFECT` with rationale in the review report. Whenever dual review confirms any pre-existing or suspicious test/gate failure, immediately report the exact command, failing file:line, and whitelist ownership to the user (NEVER dismiss as legacy/unrelated). Because `--read-only` mode MUST NEVER modify `state.json` or draft versions, persist every unresolved whitelisted or out-of-whitelist/suspicious failure as a valid `P1 (status: "OPEN")` finding in `reviews/*.json` (automatically blocking `/ve freeze` via `ve_check_draft` Gate 3) with `verdict: "FIX_BEFORE_FREEZE"`, `stop_reason: "read_only_report"`, and `is_final_handoff: true` for user decision and `/ve resume`. NEVER approve `READY` until closed.',
-      `- Exact \`--max-rounds N\` & read-only handoff semantics: \`--max-rounds ${maxRounds}\` is the strict upper bound on total dual-review rounds. When persisting new-protocol \`reviews/rev-<ts>-r<k>.json\`, ALWAYS populate all 5 required batch-tracking fields atomically: \`audit_batch_id\` (non-empty batch identifier), \`audit_mode: "read_only"\`, \`round\` (\`1 <= round <= ${maxRounds}\`), \`max_rounds: ${maxRounds}\`, and \`review_kind: "read_only_dual"\`. Because \`--read-only\` never edits draft files, handing off \`verdict: "FIX_BEFORE_FREEZE"\` with \`stop_reason: "read_only_report"\` and \`is_final_handoff: true\` is expected whenever confirmed defects exist.`,
+      `- Exact \`--max-rounds N\` & read-only handoff semantics: \`--max-rounds ${maxRounds}\` is the strict upper bound on total dual-review rounds. When persisting new-protocol \`reviews/rev-<ts>-r<k>.json\`, ALWAYS populate all 5 required batch-tracking fields atomically: \`audit_batch_id\` (non-empty batch identifier), \`audit_mode: "read_only"\`, \`round\` (\`1 <= round <= ${maxRounds}\`), \`max_rounds: ${maxRounds}\`, and \`review_kind: "read_only_dual"\`. Because \`--read-only\` never edits draft files, handing off \`verdict: "FIX_BEFORE_FREEZE"\` with \`stop_reason: "read_only_report"\` (or \`stop_reason: "user_intent_deviation"\` for unauthorized user-intent deviation) and \`is_final_handoff: true\` is expected whenever confirmed defects exist.`,
       '- Step 1 — Independent blind review + mandatory swapped-focus blind review with tool-call-level Pass 1 / Pass 2 physical separation (with Fail-Closed small-document single-round rule): dispatch 2 read-only reviewers with distinct focuses for Pass 1 independent blind review (交叉盲审) without seeing each other\'s conclusions. Tool-call-level Pass 1 / Pass 2 physical separation (STRICT): unless the Fail-Closed small-document single-round exemption holds, the initial concurrent `subagent` dispatch for Pass 1 MUST contain ONLY each reviewer\'s single Pass 1 Focus — STRICTLY FORBIDDEN to merge, append, embed, or preview Pass 2 (swapped-focus) instructions inside the Pass 1 `subagent` prompt (never collapse Pass 1 + Pass 2 into two subsections of a single turn). Regardless of whether Pass 1 finds any defects (无论首轮是否审出问题), first collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms), THEN concurrently call `send_message` to the same 2 reviewers to dispatch Pass 2 (their single swapped Focus, 交叉互换 Focus) in a separate tool/message round (still without seeing each other\'s conclusions). Small-document Fail-Closed single-round exception: ONLY when the entire target draft document (`versions/vNNN.md`) is `≤ 120 lines` AND does not add/refactor multi-stage state machines, permission matrices, or complex A/B comparison contracts (NEVER exempt Focus swap based on a small local diff or partial rework excerpt!), the 2 reviewers may each independently blind-review the full document in 1 round without splitting Focus (recording quantitative evidence); otherwise Fail-Closed to dual-Focus + mandatory swapped-focus two-round blind review.',
       '- Step 2 — Pass 3 mandatory bidirectional concurrent cross-examination for confirmed findings (STRICT): after both original-focus and swapped-focus blind reviews complete, whenever EITHER reviewer reports any defect (any P0/P1/P2) or any disagreement/open question exists, Lead MUST concurrently call `send_message` to BOTH reviewer A and reviewer B exchanging each other\'s complete findings list for bidirectional cross-examination (交叉盘问 / 交叉确认) — STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking — so every adopted or persisted finding is independently detected by both reviewers or confirmed by both reviewers via cross-examination.',
-      `- Strict read-only boundary, two-layer lessons whitelist & downstream closure ownership: \`--read-only\` audit is STRICTLY READ-ONLY on repository source code, draft versions (\`versions/vNNN.md\`), \`state.json\`, \`decisions.jsonl\`, \`.memory/prompt/\`, \`CONSTITUTION.md\`, global \`~/.veh/ve/\`, Layer 1 \`.memory/ve/{pending_global_backprop.jsonl,03-lessons.stats.json,ARCHIVE.md}\`, and other roles' Layer 2 lessons (\`.memory/ve/roles/foreman/\`, \`.memory/ve/roles/impl-lead/\` — NEVER overreach to edit, delete, or archive other roles' existing lessons). Under \`.memory/ve/\`, Audit Team Lead has full autonomous authority over Layer 2 \`.memory/ve/roles/audit-lead/{lessons.md,ARCHIVE.md}\` (back up to \`.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_audit-lead_<file>\` before editing: absorb, revise, merge, prune/delete, and archive without waiting for other roles), and ONLY Layer 1 \`.memory/ve/03-lessons.md\` (with pre-write backup to \`.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md\`) is whitelisted for appending detailed cross-role repo-local lessons to Foreman. Whenever this read-only audit confirms any draft defect, before closing out Audit Lead MUST summarize complete, detailed repo-local lessons (no \`≤ 15\` / \`≤ 400B\` / 宁缺毋滥 cap; include full context, root cause, actionable improvement, and document links to \`draft_id\`, \`reviews/<review_id>.md\`, and \`versions/vNNN.md\`), back up to \`.memory/ve/history/\`, and serially append cross-role feedback to Layer 1 \`.memory/ve/03-lessons.md\` for Foreman while updating Layer 2 \`.memory/ve/roles/audit-lead/lessons.md\`. All subsequent draft fixes, original-2-reviewer fix re-review (原 2 位审员复审), and zero-prior-findings Fresh-Pair swapped-focus blind audit (\`0 P0/P1/P2\` closure, 严禁注入任何此前审查出的问题上下文, 严禁向 Fresh-Pair 提及团队 Lead 修正过的内容或历史修改脉络, 除 Focus 划分本身外严禁额外限制审查重点) belong downstream to \`/ve resume ${draftId}\` or default revisable \`/ve run audit ${draftId} --max-rounds ${DEFAULT_AUDIT_MAX_ROUNDS}\`.`,
+      `- Strict read-only boundary, two-layer lessons whitelist & downstream closure ownership: \`--read-only\` audit is STRICTLY READ-ONLY on repository source code, draft versions (\`versions/vNNN.md\`), \`state.json\`, \`decisions.jsonl\`, \`.memory/prompt/\`, \`CONSTITUTION.md\`, global \`~/.veh/ve/\`, Layer 1 \`.memory/ve/{pending_global_backprop.jsonl,03-lessons.stats.json,ARCHIVE.md}\`, and other roles' Layer 2 lessons (\`.memory/ve/roles/foreman/\`, \`.memory/ve/roles/impl-lead/\` — NEVER overreach to edit, delete, or archive other roles' existing lessons). Under \`.memory/foreman/drafts/${draftId}/reviews/\`, \`--read-only\` audit MAY write review reports (\`reviews/rev-*.{md,json}\`) and user-intent clarification notes (\`reviews/<review_id>-intent-clarification.md\`). Under \`.memory/ve/\`, Audit Team Lead has full autonomous authority over Layer 2 \`.memory/ve/roles/audit-lead/{lessons.md,ARCHIVE.md}\` (back up to \`.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_roles_audit-lead_<file>\` before editing: absorb, revise, merge, prune/delete, and archive without waiting for other roles), and ONLY Layer 1 \`.memory/ve/03-lessons.md\` (with pre-write backup to \`.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_03-lessons.md\`) is whitelisted for appending detailed cross-role repo-local lessons to Foreman. Whenever this read-only audit confirms any draft defect, before closing out Audit Lead MUST summarize complete, detailed repo-local lessons (no \`≤ 15\` / \`≤ 400B\` / 宁缺毋滥 cap; include full context, root cause, actionable improvement, and document links to \`draft_id\`, \`reviews/<review_id>.md\`, and \`versions/vNNN.md\`), back up to \`.memory/ve/history/\`, and serially append cross-role feedback to Layer 1 \`.memory/ve/03-lessons.md\` for Foreman while updating Layer 2 \`.memory/ve/roles/audit-lead/lessons.md\`. All subsequent draft fixes, original-2-reviewer fix re-review (原 2 位审员复审), and zero-prior-findings Fresh-Pair swapped-focus blind audit (\`0 P0/P1/P2\` closure, 严禁注入任何此前审查出的问题上下文, 严禁向 Fresh-Pair 提及团队 Lead 修正过的内容或历史修改脉络, 除 Focus 划分本身外严禁额外限制审查重点) belong downstream to \`/ve resume ${draftId}\` or default revisable \`/ve run audit ${draftId} --max-rounds ${DEFAULT_AUDIT_MAX_ROUNDS}\`.`,
       `- Final closure & \`/tmp/\` report handoff: when the audit concludes with \`verdict: "READY"\` (and \`ve_check_draft\` passes), \`verdict: "FIX_BEFORE_FREEZE"\`, or post-completion rework, in addition to chat text and \`.memory/\` review artifacts, you MUST write the complete final response work report to a local \`/tmp/\` \`.md\` file (e.g., \`/tmp/ve-audit-report-${draftId}.md\`) and include a clickable local file path link (NEVER use \`file://\`), plus the exact copy-pasteable next-step commands block below — on \`READY\` closure, ALWAYS output standalone fenced \`/ve freeze ${draftId}\` (\`[Current session]\`) AND post-freeze \`/ve run impl ${draftId}\` (\`[Separate new session]\`) with zero optional bracket placeholders (NEVER launch Implementation Team Lead from this audit session).`,
       `- Post-completion rework protocol (完结后外部反馈返工流程): if the user brings external findings after read-only audit completion, (a) independently verify each claim against the draft and real repo code/docs, separating \`Confirmed\` vs \`False Positive\`; (b) if the draft is \`FROZEN\`, hard-block in-place edits or new \`reviews/\` files and direct the user with the standalone fenced \`/ve resume ${draftId}\` and \`/ve run impl ${draftId}\` commands below (\`FROZEN -> SUPERSEDED\`), and on \`Confirmed\` defects still interrogate the original 2 reviewers first (先质问此前通过审查的原双审子代理排查漏检根因；禁止此步新开审查子代理替代质问) and record the rework lesson; (c) on mutable drafts (keeping \`versions/vNNN.md\`, \`state.json\`, \`decisions.jsonl\` strictly read-only and never overwriting historical \`reviews/\`), if all findings are \`False Positive\`, persist ONLY a Markdown report \`reviews/<review_id>-rework-<n>.md\` and NEVER create a new \`reviews/*.json\`; if \`Confirmed\` defects exist, FIRST interrogate the original 2 reviewers who previously approved the draft to diagnose why they missed the defect (先质问此前通过审查的原双审子代理排查漏检根因；禁止此步新开审查子代理替代质问；仅原审员会话不可恢复/已销毁等不可抗力时允许 Fail-Closed 兜底并记录无法复用理由与附完整蓝图上下文) and collect their miss-cause report, then persist non-overwriting \`reviews/<review_id>-rework-<n>.md\` + \`.json\` (\`verdict: "FIX_BEFORE_FREEZE"\`) and run \`ve_check_draft\`; (d) back up to \`.memory/ve/history/\`, autonomously distill Audit miss-cause lessons into Layer 2 \`.memory/ve/roles/audit-lead/lessons.md\`, and append detailed cross-role post-rework lessons (with context and links to \`draft_id\`, \`reviews/<review_id>.md\`, \`versions/vNNN.md\`) to Layer 1 \`.memory/ve/03-lessons.md\` for Foreman; (e) write the complete final rework response work report to a local \`/tmp/\` \`.md\` file (e.g., \`/tmp/ve-audit-report-${draftId}-rework.md\`) and provide a clickable local file path link (NEVER use \`file://\`), plus the exact standalone fenced next-step commands block below.`,
       '',
@@ -2094,11 +2241,76 @@ async function supersedeFrozenDraftUnlocked(
     ...(opts.env === undefined ? {} : { env: opts.env }),
   })
 
+  const derivedDir = getDraftDir(repoRoot, derived.draft_id)
   if (opts.review !== undefined) {
-    const derivedDir = getDraftDir(repoRoot, derived.draft_id)
     await writeFileAtomic(
       join(derivedDir, 'reviews', `${opts.review.review_id}.json`),
       `${JSON.stringify(opts.review, null, 2)}\n`,
+      { mode: 0o600 },
+    )
+  }
+
+  // Carry over decisions.jsonl and deterministically migrate read-only intent clarifications
+  // from reviews/*-intent-clarification.md so the intent clarification chain never breaks on supersede.
+  const inheritedDecisionLines: string[] = []
+  const existingDecisionIds = new Set<string>()
+  const sourceDecisionsPath = join(draftDir, 'decisions.jsonl')
+  if (existsSync(sourceDecisionsPath)) {
+    try {
+      const stat = await lstat(sourceDecisionsPath)
+      if (stat.isFile()) {
+        const raw = await readFile(sourceDecisionsPath, 'utf8')
+        for (const line of raw.replaceAll('\r\n', '\n').split('\n')) {
+          const trimmed = line.trim()
+          if (trimmed.length === 0) continue
+          inheritedDecisionLines.push(trimmed)
+          const parsed = parseJsonSafe(trimmed, sourceDecisionsPath)
+          if (parsed.ok && isPlainRecord(parsed.value) && typeof parsed.value.id === 'string' && parsed.value.id.trim().length > 0) {
+            existingDecisionIds.add(parsed.value.id.trim())
+          }
+        }
+      }
+    } catch {
+      // Fail-Soft: unreadable source decisions.jsonl does not block supersede.
+    }
+  }
+  const sourceReviewsDir = join(draftDir, 'reviews')
+  if (existsSync(sourceReviewsDir)) {
+    try {
+      const dirStat = await lstat(sourceReviewsDir)
+      if (dirStat.isDirectory()) {
+        const clarificationFiles = (await readdir(sourceReviewsDir))
+          .filter(name => name.endsWith('-intent-clarification.md'))
+          .sort((a, b) => a.localeCompare(b))
+        for (const name of clarificationFiles) {
+          const migratedId = `migrated-${name}`
+          if (existingDecisionIds.has(migratedId)) continue
+          const filePath = join(sourceReviewsDir, name)
+          try {
+            const fileStat = await lstat(filePath)
+            if (!fileStat.isFile()) continue
+            const content = (await readFile(filePath, 'utf8')).trim()
+            if (content.length === 0) continue
+            existingDecisionIds.add(migratedId)
+            inheritedDecisionLines.push(JSON.stringify({
+              id: migratedId,
+              category: 'intent_clarification',
+              summary: content,
+              timestamp: opts.now.toISOString(),
+            }))
+          } catch {
+            // Fail-Soft on individual clarification files.
+          }
+        }
+      }
+    } catch {
+      // Fail-Soft on reviews directory read errors.
+    }
+  }
+  if (inheritedDecisionLines.length > 0) {
+    await writeFileAtomic(
+      join(derivedDir, 'decisions.jsonl'),
+      `${inheritedDecisionLines.join('\n')}\n`,
       { mode: 0o600 },
     )
   }
@@ -2394,6 +2606,11 @@ function evaluateGate3(
     ) {
       failures.push(
         `Gate 3 failed: review ${sourceLabel} for current version failed hash verification (verdict=${record.verdict}, start=${String(record.start_sha256_verified)}, end=${String(record.end_sha256_verified)}).`,
+      )
+    }
+    if (record.stop_reason === 'user_intent_deviation') {
+      failures.push(
+        `Gate 3 failed: review ${sourceLabel} reported blocking user_intent_deviation (unauthorized deviation from original user intent; resolve with user clarification, persist intent_clarification annotation, increment to versions/v(NNN+1).md, and re-audit to READY).`,
       )
     }
     for (const finding of record.findings) {

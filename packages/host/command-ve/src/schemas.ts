@@ -175,6 +175,7 @@ const DUAL_REVIEW_REQUIRED_BOOLEANS = [
   'cross_exam_completed',
 ] as const
 const DUAL_REVIEW_REQUIRED_COUNTS = ['p0_count', 'p1_count', 'p2_count'] as const
+const DUAL_REVIEW_OPTIONAL_COUNTS = ['initial_p0_count', 'initial_p1_count', 'initial_p2_count'] as const
 const SMALL_SCOPE_EXEMPTION_ALLOWED_KEYS: ReadonlySet<string> = new Set(SMALL_SCOPE_EXEMPTION_ALLOWED_KEY_LIST)
 const STAGE_GATE_ALLOWED_KEYS: ReadonlySet<string> = new Set(STAGE_GATE_ALLOWED_KEY_LIST)
 const VALID_SUBAGENT_FAILURE_TOOL_NAMES: ReadonlySet<unknown> = new Set(SUBAGENT_FAILURE_TOOL_NAMES)
@@ -476,6 +477,14 @@ function validateDualReviewEntry(
       errors.push(`${prefix}: field "${field}" must be a non-negative integer.`)
     }
   }
+  if (item.triggered_code_change !== undefined && typeof item.triggered_code_change !== 'boolean') {
+    errors.push(`${prefix}: field "triggered_code_change" must be a boolean when present.`)
+  }
+  for (const field of DUAL_REVIEW_OPTIONAL_COUNTS) {
+    if (item[field] !== undefined && !isNonNegativeInt(item[field])) {
+      errors.push(`${prefix}: field "${field}" must be a non-negative integer when present.`)
+    }
+  }
   const exemption = validateSmallScopeExemption(
     item.small_scope_exemption,
     `${prefix}.small_scope_exemption`,
@@ -501,6 +510,10 @@ function validateDualReviewEntry(
     p2_count: item.p2_count as number,
     cross_exam_completed: item.cross_exam_completed as boolean,
     report_ref: item.report_ref as string,
+    ...(typeof item.triggered_code_change === 'boolean' ? { triggered_code_change: item.triggered_code_change } : {}),
+    ...(typeof item.initial_p0_count === 'number' ? { initial_p0_count: item.initial_p0_count } : {}),
+    ...(typeof item.initial_p1_count === 'number' ? { initial_p1_count: item.initial_p1_count } : {}),
+    ...(typeof item.initial_p2_count === 'number' ? { initial_p2_count: item.initial_p2_count } : {}),
   }
 }
 
@@ -1262,6 +1275,7 @@ const VALID_AUDIT_MODES: ReadonlySet<unknown> = new Set(AUDIT_MODES)
 const VALID_REVIEW_KINDS: ReadonlySet<unknown> = new Set(REVIEW_KINDS)
 const VALID_STOP_REASONS: ReadonlySet<unknown> = new Set(STOP_REASONS)
 const VALID_REVISABLE_ESCALATION_STOP_REASONS: ReadonlySet<unknown> = new Set(REVISABLE_ESCALATION_STOP_REASONS)
+const VALID_EARLY_ESCALATION_STOP_REASONS: ReadonlySet<unknown> = new Set(EARLY_ESCALATION_STOP_REASONS)
 const EXTERNAL_REVIEW_PROTOCOL_TRIGGER_KEYS = [
   'audit_batch_id',
   'audit_mode',
@@ -1396,6 +1410,24 @@ export function validateExternalReviewRecord(
       }
       if (raw.stop_reason === 'max_rounds_reached' && raw.round !== raw.max_rounds) {
         errors.push(`${sourceLabel}: stop_reason "max_rounds_reached" requires round (${raw.round}) === max_rounds (${raw.max_rounds}). Use an early escalation stop_reason or continue until round === max_rounds.`)
+      }
+    }
+
+    if (raw.stop_reason === 'user_intent_deviation') {
+      if (raw.verdict !== 'FIX_BEFORE_FREEZE') {
+        errors.push(
+          `${sourceLabel}: stop_reason "user_intent_deviation" requires verdict "FIX_BEFORE_FREEZE" in both revisable and read_only modes (got "${String(raw.verdict)}").`,
+        )
+      }
+      const hasOpenBlockingFinding = Array.isArray(raw.findings) && raw.findings.some(
+        item => isPlainRecord(item)
+          && item.status === 'OPEN'
+          && (item.severity === 'P0' || item.severity === 'P1'),
+      )
+      if (!hasOpenBlockingFinding) {
+        errors.push(
+          `${sourceLabel}: stop_reason "user_intent_deviation" requires at least one OPEN P0 or P1 finding documenting the unauthorized user intent deviation.`,
+        )
       }
     }
 
@@ -1631,9 +1663,7 @@ export function validateExternalReviewBatches(
         }
 
         const reason = item.record.stop_reason
-        const hasValidEarlyEscalation = reason === 'human_architecture_decision'
-          || reason === 'basis_stale'
-          || reason === 'oscillation'
+        const hasValidEarlyEscalation = VALID_EARLY_ESCALATION_STOP_REASONS.has(reason)
         if (!hasValidEarlyEscalation) {
           violations.push({
             sourceLabel: item.sourceLabel,

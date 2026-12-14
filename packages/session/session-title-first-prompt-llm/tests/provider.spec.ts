@@ -46,7 +46,6 @@ const TITLE_CONFIG = { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes:
 const LLM_CONFIG = {
   targetWords: 5,
   targetCjkCharacters: 10,
-  maxInputBytes: 1_000,
   maxOutputTokens: 32,
   timeoutMs: 1_000,
   provider: 'title-route',
@@ -241,6 +240,27 @@ describe('first-prompt LLM title provider', () => {
       .toThrow(/targetCjkCharacters.*positive integer/)
     expect(() => { providerPlugin.apply(ctx, { ...LLM_CONFIG, extra: true } as never) })
       .toThrow(/unknown config key "extra"/)
+    expect(() => { providerPlugin.apply(ctx, { ...LLM_CONFIG, maxInputBytes: 4_096 } as never) })
+      .toThrow(/unknown config key "maxInputBytes"/)
+  })
+
+  it('always dispatches oversized multibyte UTF-8 first prompt (> 64 KiB) without byte truncation', async () => {
+    const { ctx, adapter } = await harness()
+    const session = ctx.sessions.create(SessionId('first-oversized-utf8'))
+    const oversizedPrompt = '超大首消息中文输入🚀'.repeat(3_000)
+    expect(Buffer.byteLength(oversizedPrompt, 'utf8')).toBeGreaterThan(64 * 1024)
+    const first = appendHumanPrompt(session, oversizedPrompt)
+
+    await ctx.sessionTitle.refresh(session)
+
+    expect(adapter.requests).toHaveLength(1)
+    expect(textOf(adapter.requests[0])).toBe(
+      `Generate the session title from this JSON array of human messages:\n${JSON.stringify([
+        { seq: first.seq, text: oversizedPrompt },
+      ])}`,
+    )
+    expect(session.snapshotEvents().some(event => event.type === 'session/title-llm-request')).toBe(true)
+    expect(ctx.sessionTitle.get(session)?.title).toBe('First-message model title')
   })
 
   it('rejects an impossible empty provider request at its own boundary', async () => {

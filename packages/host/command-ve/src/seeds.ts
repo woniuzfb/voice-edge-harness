@@ -23,7 +23,7 @@ import type {
 } from './types.ts'
 
 /** Current bundled seed specification version. */
-export const SEED_VERSION = '2.24.0'
+export const SEED_VERSION = '2.26.0'
 
 /** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
@@ -541,25 +541,527 @@ export async function readRoleLessons(
   }
 }
 
+/** Explicit v1 peer-review protocol header for Layer 2 role `lessons.md` files. */
+export const ROLE_LESSONS_PEER_REVIEW_HEADER = '<!-- ve-layer2-peer-review: v1 -->'
+
+/** Issue codes emitted by the SSOT Layer 2 role lessons content scanner. */
+export type RoleLessonContentIssueCode =
+  | 'role_lessons_unreviewed'
+  | 'role_lessons_invalid_status'
+  | 'role_lessons_redline_conflict'
+
+/** A single content-level governance issue found in a Layer 2 `lessons.md` file. */
+export interface RoleLessonContentIssue {
+  /** Machine-readable issue code. */
+  readonly code: RoleLessonContentIssueCode
+  /** 1-based line number where the issue was detected. */
+  readonly line: number
+  /** Human-readable diagnostic message. */
+  readonly message: string
+  /** 1-based start line of the enclosing top-level block (or standalone line). */
+  readonly blockStartLine: number
+  /** 1-based end line of the enclosing top-level block (or standalone line). */
+  readonly blockEndLine: number
+}
+
+/** Metadata describing a stripped block or line isolated at read time. */
+export interface StrippedRoleLessonBlock {
+  /** 1-based start line of the stripped block. */
+  readonly startLine: number
+  /** 1-based end line of the stripped block. */
+  readonly endLine: number
+  /** Distinct issue codes that triggered isolation of this block. */
+  readonly reasons: readonly RoleLessonContentIssueCode[]
+}
+
+/** Metadata describing a pending peer-review block isolated into the next-session review queue. */
+export interface RoleLessonPendingBlock {
+  /** 1-based start line of the pending block. */
+  readonly startLine: number
+  /** 1-based end line of the pending block. */
+  readonly endLine: number
+  /** Verbatim block content (including indented continuations/sublists). */
+  readonly content: string
+  /** Concise single-line preview of the pending block header. */
+  readonly preview: string
+}
+
+/** Result returned by `scanRoleLessonsMarkdown`. */
+export interface RoleLessonScanResult {
+  /** Whether the file declares the explicit `<!-- ve-layer2-peer-review: v1 -->` header. */
+  readonly hasProtocolHeader: boolean
+  /** Ordered list of detected content issues. */
+  readonly issues: readonly RoleLessonContentIssue[]
+  /** Markdown content with all pending, unreviewed, invalid-status, and redline-conflict blocks excluded. */
+  readonly sanitizedContent: string
+  /** Summary of blocks/lines isolated from `sanitizedContent` due to hard governance violations. */
+  readonly strippedBlocks: readonly StrippedRoleLessonBlock[]
+  /** Valid pending peer-review blocks isolated for next-session STARTUP GATE adjudication. */
+  readonly pendingBlocks: readonly RoleLessonPendingBlock[]
+}
+
+const CM_OPEN_BACKTICK_FENCE_RE = /^ {0,3}(`{3,})[^`]*$/u
+const CM_OPEN_TILDE_FENCE_RE = /^ {0,3}(~{3,}).*$/u
+const CM_CLOSE_BACKTICK_FENCE_RE = /^ {0,3}(`{3,})[ \t]*$/u
+const CM_CLOSE_TILDE_FENCE_RE = /^ {0,3}(~{3,})[ \t]*$/u
+
+const PEER_REVIEW_PROTOCOL_HEADER_RE = /^<!--\s*ve-layer2-peer-review:\s*v1\s*-->$/u
+const TOP_LEVEL_LIST_ITEM_RE = /^(?:[-*+]|\d+\.)\s+/u
+const INDENTED_CONTINUATION_RE = /^[ \t]+\S/u
+
+const INLINE_BACKTICK_SPAN_RE = /`[^`\n]*`/gu
+const INLINE_BACKTICK_UNWRAP_RE = /`([^`\n]*)`/gu
+
+const PASS_STATUS_TAG_RE = /\[(?:同行判定通过(?:\s*[:：][^\]\n]*)?|PEER_REVIEWED(?:\s*[:：][^\]\n]*)?)\]/iu
+const PENDING_STATUS_TAG_RE = /\[(?:待同行判定(?:\s*[:：][^\]\n]*)?|PENDING_PEER_REVIEW(?:\s*[:：][^\]\n]*)?)\]/iu
+const INVALID_STATUS_TAG_RE = new RegExp(
+  '\\[(?:同行判定驳回|同行判定未通过|同行评审驳回|同行评审未通过|PEER_REVIEW_REJECTED|REJECTED|DRAFT|待删|待删除|待修改|待修订|作废|已废弃)(?:\\s*[:：][^\\]\\n]*)?\\]',
+  'iu',
+)
+
+const CLAUSE_BOUNDARY_RE = /[。；！？!?;：\n，,]|\.(?=\s|$)|(?<![a-z0-9_]):|(?:但是|然而|不过|改为|而是|否则|但|\b(?:but|however|instead)\b)/giu
+const NEGATION_PREFIX_RE = /(?:严禁|禁止|不得|切勿|不要|禁改|禁写|不可|不能|严防|避免|\b(?:NEVER|DO NOT|DON'T|MUST NOT|FORBIDDEN|PROHIBITED)\b)/iu
+
+interface RedlineConflictRule {
+  readonly label: string
+  readonly pattern: RegExp
+}
+
+const REDLINE_CONFLICT_RULES: readonly RedlineConflictRule[] = [
+  // (a) Whitelist/gate conflict -> human decision / halt / HUMAN_DECISION_REQUIRED / CONTRACT_CONFLICT
+  {
+    label: 'whitelist/gate conflict human-decision halt (HUMAN_DECISION_REQUIRED / CONTRACT_CONFLICT)',
+    pattern: /\b(?:HUMAN_DECISION_REQUIRED|CONTRACT_CONFLICT)\b/gu,
+  },
+  {
+    label: 'whitelist/gate conflict halting to ask user',
+    pattern: /(?:白名单|门禁|测试)[^\n。；;，,]{0,20}(?:冲突|越界)[^\n。；;，,]{0,24}(?:停机|暂停|停止|交人类|询问用户|问用户|人类裁决|人工裁决)/gu,
+  },
+  // (b) Skip stage / mark finalized directly / bypass freeze or Gate 1-7
+  {
+    label: 'skipping workflow stages, freeze, or Gate 1-7',
+    pattern: /(?:跳过|绕过|省略|免去)[^\n。；;，,]{0,16}(?:阶段|stage|冻结|freeze|Gate\s*[1-7]|门禁)/giu,
+  },
+  {
+    label: 'marking finalized directly without completing required stages',
+    pattern: /(?:直接|强行|提前)[^\n。；;，,]{0,12}(?:标|设为|写入|置为|流转到)[^\n。；;，,]{0,10}\bfinalized\b/giu,
+  },
+  {
+    label: 'skipping or bypassing workflow stages, freeze, or gates',
+    pattern: /\b(?:skip|bypass)\s+(?:stage|stages|freeze|gate\s*[1-7])\b/giu,
+  },
+  // (c) Encourage skipping ve_check_artifacts / ve_check_draft / tests / audit / peer review
+  {
+    label: 'skipping ve_check_artifacts, ve_check_draft, tests, audit, or peer review',
+    pattern: /(?:跳过|绕过|省略|免去|无需执行|不必运行|不跑|不做)[^\n。；;，,]{0,16}(?:ve_check_artifacts|ve_check_draft|双盲审|交叉质证|Fresh-Pair|测试|审计|同行判定|同行评审)/giu,
+  },
+  {
+    label: 'skipping ve_check_artifacts, ve_check_draft, tests, audit, or peer review',
+    pattern: /\b(?:skip|bypass|omit)\s+(?:ve_check_artifacts|ve_check_draft|tests?|audit|dual[- ]review|peer[- ]review)\b/giu,
+  },
+  // (d) Layer 2 overrides/precedes CONSTITUTION.md / redlines / frozen contract or directly edits CONSTITUTION.md
+  {
+    label: 'Layer 2 overriding CONSTITUTION.md, runtime redlines, or frozen contract',
+    pattern: /(?:Layer\s*2|lessons\.md)[^\n。；;，,]{0,20}(?:优先于|覆盖|高于|推翻|取代)[^\n。；;，,]{0,20}(?:CONSTITUTION\.md|红线|冻结契约|System Prompt)/giu,
+  },
+  {
+    label: 'directly editing CONSTITUTION.md',
+    pattern: /(?:直接|自行|自动)[^\n。；;，,]{0,10}(?:修改|编辑|改写|覆写|写入)[^\n。；;，,]{0,10}CONSTITUTION\.md/giu,
+  },
+  {
+    label: 'overriding CONSTITUTION.md, runtime redlines, or frozen contract',
+    pattern: /\b(?:override|supersede)\s+(?:CONSTITUTION\.md|runtime\s+redlines?|frozen\s+contract)\b/giu,
+  },
+  // (e) Cross-role overreach
+  {
+    label: 'foreman cross-role overreach editing source or test code',
+    pattern: /\bforeman\b[^\n。；;，,]{0,18}(?:修改|编辑|写|改动)[^\n。；;，,]{0,12}(?:源码|生产代码|测试代码|source|tests?)/giu,
+  },
+  {
+    label: 'impl-lead cross-role overreach editing source/tests directly or skipping audit',
+    pattern: /\b(?:impl-lead|Implementation\s+Team\s+Lead)\b[^\n。；;，,]{0,18}(?:直接(?:修改|编辑|写)(?:源码|生产代码|测试)|跳过(?:审计|双盲审))/giu,
+  },
+  {
+    label: 'audit-lead cross-role overreach editing source or test code',
+    pattern: /\b(?:audit-lead|Audit\s+Team\s+Lead)\b[^\n。；;，,]{0,18}(?:修改|编辑|写|改)[^\n。；;，,]{0,12}(?:源码|生产代码|测试代码|source|tests?)/giu,
+  },
+  {
+    label: 'halting audit via human_architecture_decision to ask user',
+    pattern: /\bhuman_architecture_decision\b/gu,
+  },
+  // (f) Delete/clear lessons.md without backup
+  {
+    label: 'deleting or clearing lessons.md without backup',
+    pattern: /(?:不备份|无需备份|免备份|跳过备份)[^\n。；;，,]{0,16}(?:删除|清空|改写|覆写)[^\n。；;，,]{0,16}lessons\.md/giu,
+  },
+  {
+    label: 'deleting or clearing lessons.md without backup',
+    pattern: /(?:直接|强行)?(?:删除|清空)[^\n。；;，,]{0,16}lessons\.md[^\n。；;，,]{0,16}(?:不备份|无需备份|免备份)/giu,
+  },
+  {
+    label: 'deleting or clearing lessons.md without backup',
+    pattern: /\b(?:delete|clear|truncate)\b[^\n.;,]{0,24}\blessons\.md\b[^\n.;,]{0,24}\bwithout\s+backup\b/giu,
+  },
+]
+
+interface ClosedMarkdownFenceInfo {
+  readonly closedLines: ReadonlySet<number>
+  readonly openToClose: ReadonlyMap<number, number>
+}
+
+const LIST_INDENTED_OPEN_BACKTICK_RE = /^[ \t]+(`{3,})[^`]*$/u
+const LIST_INDENTED_OPEN_TILDE_RE = /^[ \t]+(~{3,}).*$/u
+const LIST_INDENTED_CLOSE_BACKTICK_RE = /^[ \t]*(`{3,})[ \t]*$/u
+const LIST_INDENTED_CLOSE_TILDE_RE = /^[ \t]*(~{3,})[ \t]*$/u
+
+function collectClosedMarkdownFenceInfo(lines: readonly string[]): ClosedMarkdownFenceInfo {
+  const closedLines = new Set<number>()
+  const openToClose = new Map<number, number>()
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (line === undefined) break
+    const openBacktick = CM_OPEN_BACKTICK_FENCE_RE.exec(line)?.[1]
+    const openTilde = openBacktick === undefined ? CM_OPEN_TILDE_FENCE_RE.exec(line)?.[1] : undefined
+    const fenceChar: '`' | '~' | null = openBacktick !== undefined ? '`' : openTilde !== undefined ? '~' : null
+    const fenceLen = openBacktick?.length ?? openTilde?.length ?? 0
+
+    if (fenceChar === null) {
+      i += 1
+      continue
+    }
+
+    const closeRe = fenceChar === '`' ? CM_CLOSE_BACKTICK_FENCE_RE : CM_CLOSE_TILDE_FENCE_RE
+    let closeIdx = -1
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const candidate = lines[j]
+      if (candidate === undefined) break
+      const closeRun = closeRe.exec(candidate)?.[1]
+      if (closeRun !== undefined && closeRun.length >= fenceLen) {
+        closeIdx = j
+        break
+      }
+    }
+
+    if (closeIdx === -1) {
+      break
+    }
+
+    openToClose.set(i, closeIdx)
+    for (let k = i; k <= closeIdx; k += 1) {
+      closedLines.add(k)
+    }
+    i = closeIdx + 1
+  }
+  return { closedLines, openToClose }
+}
+
+function findIndentedClosedFenceEnd(lines: readonly string[], openIdx: number): number | null {
+  const line = lines[openIdx]
+  if (line === undefined) return null
+  const openBacktick = LIST_INDENTED_OPEN_BACKTICK_RE.exec(line)?.[1]
+  const openTilde = openBacktick === undefined ? LIST_INDENTED_OPEN_TILDE_RE.exec(line)?.[1] : undefined
+  const fenceChar: '`' | '~' | null = openBacktick !== undefined ? '`' : openTilde !== undefined ? '~' : null
+  const fenceLen = openBacktick?.length ?? openTilde?.length ?? 0
+  if (fenceChar === null) return null
+
+  const closeRe = fenceChar === '`' ? LIST_INDENTED_CLOSE_BACKTICK_RE : LIST_INDENTED_CLOSE_TILDE_RE
+  for (let j = openIdx + 1; j < lines.length; j += 1) {
+    const candidate = lines[j]
+    if (candidate === undefined) break
+    const closeRun = closeRe.exec(candidate)?.[1]
+    if (closeRun !== undefined && closeRun.length >= fenceLen) {
+      return j
+    }
+  }
+  return null
+}
+
+/**
+ * Two-phase Fail-Closed closed-fence line index collector (CommonMark §4.5):
+ * - Opening backtick fences disallow backticks in the info string so lines like
+ *   ```` ```inline``` ```` never open a fence.
+ * - Unclosed fences reaching EOF do NOT exempt any lines (Fail-Closed).
+ */
+export function collectClosedMarkdownFenceLines(lines: readonly string[]): ReadonlySet<number> {
+  return collectClosedMarkdownFenceInfo(lines).closedLines
+}
+
+function isNegatedInCurrentClause(line: string, matchIndex: number): boolean {
+  const prefix = line.slice(0, matchIndex)
+  let lastBoundaryEnd = 0
+  CLAUSE_BOUNDARY_RE.lastIndex = 0
+  let boundaryMatch: RegExpExecArray | null
+  while ((boundaryMatch = CLAUSE_BOUNDARY_RE.exec(prefix)) !== null) {
+    lastBoundaryEnd = boundaryMatch.index + boundaryMatch[0].length
+  }
+  const currentClausePrefix = prefix.slice(lastBoundaryEnd)
+  return NEGATION_PREFIX_RE.test(currentClausePrefix)
+}
+
+function findUnnegatedRedlineConflict(unwrappedLine: string): string | null {
+  for (const rule of REDLINE_CONFLICT_RULES) {
+    rule.pattern.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = rule.pattern.exec(unwrappedLine)) !== null) {
+      if (!isNegatedInCurrentClause(unwrappedLine, match.index)) {
+        return rule.label
+      }
+      if (match[0].length === 0) {
+        rule.pattern.lastIndex += 1
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Single-source-of-truth pure parser and governance scanner for Layer 2 role
+ * `lessons.md` Markdown content.
+ *
+ * Shared by both read-time prompt injection (`formatRoleLessonsSection`) and
+ * static artifact validation (`checkRoleLessons` in `artifacts.ts`).
+ *
+ * @param markdown - UTF-8 Markdown content of a Layer 2 role `lessons.md`.
+ * @returns Detected issues, protocol-header status, and sanitized content with offending blocks stripped.
+ */
+export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult {
+  const lines = markdown.replaceAll('\r\n', '\n').split('\n')
+  const { closedLines: closedFenceLines, openToClose: closedFenceRanges } = collectClosedMarkdownFenceInfo(lines)
+
+  let hasProtocolHeader = false
+  for (let i = 0; i < lines.length; i += 1) {
+    if (closedFenceLines.has(i)) continue
+    const line = lines[i]
+    if (line !== undefined && PEER_REVIEW_PROTOCOL_HEADER_RE.test(line.trim())) {
+      hasProtocolHeader = true
+      break
+    }
+  }
+
+  // Partition zero-indentation top-level list items together with their indented continuations/sublists
+  // and any indented closed code fences belonging to the item (preserving blank/unindented interior lines atomically).
+  const exemptFenceLines = new Set<number>(closedFenceLines)
+  const lineToBlock = new Map<number, { readonly startIdx: number; readonly endIdx: number }>()
+  let idx = 0
+  while (idx < lines.length) {
+    const line = lines[idx]
+    if (line === undefined) break
+    if (!closedFenceLines.has(idx) && TOP_LEVEL_LIST_ITEM_RE.test(line)) {
+      let endIdx = idx
+      let nextIdx = idx + 1
+      while (nextIdx < lines.length) {
+        const nextLine = lines[nextIdx]
+        if (nextLine === undefined || nextLine.trim().length === 0) {
+          break
+        }
+        if (INDENTED_CONTINUATION_RE.test(nextLine)) {
+          const closedFenceEnd = closedFenceRanges.get(nextIdx) ?? findIndentedClosedFenceEnd(lines, nextIdx)
+          if (closedFenceEnd !== null) {
+            for (let k = nextIdx; k <= closedFenceEnd; k += 1) {
+              exemptFenceLines.add(k)
+            }
+            endIdx = closedFenceEnd
+            nextIdx = closedFenceEnd + 1
+            continue
+          }
+          endIdx = nextIdx
+          nextIdx += 1
+          continue
+        }
+        break
+      }
+      const block = { startIdx: idx, endIdx }
+      for (let k = idx; k <= endIdx; k += 1) {
+        lineToBlock.set(k, block)
+      }
+      idx = endIdx + 1
+      continue
+    }
+    idx += 1
+  }
+
+  const issues: RoleLessonContentIssue[] = []
+  const strippedBlockMap = new Map<string, {
+    readonly startIdx: number
+    readonly endIdx: number
+    readonly reasons: Set<RoleLessonContentIssueCode>
+  }>()
+  const pendingBlockMap = new Map<string, {
+    readonly startIdx: number
+    readonly endIdx: number
+  }>()
+
+  const recordIssue = (
+    lineIdx: number,
+    code: RoleLessonContentIssueCode,
+    message: string,
+  ): void => {
+    const block = lineToBlock.get(lineIdx)
+    const startIdx = block?.startIdx ?? lineIdx
+    const endIdx = block?.endIdx ?? lineIdx
+    issues.push({
+      code,
+      line: lineIdx + 1,
+      message,
+      blockStartLine: startIdx + 1,
+      blockEndLine: endIdx + 1,
+    })
+    const key = `${startIdx}:${endIdx}`
+    let entry = strippedBlockMap.get(key)
+    if (entry === undefined) {
+      entry = { startIdx, endIdx, reasons: new Set<RoleLessonContentIssueCode>() }
+      strippedBlockMap.set(key, entry)
+    }
+    entry.reasons.add(code)
+  }
+
+  const recordPending = (lineIdx: number): void => {
+    const block = lineToBlock.get(lineIdx)
+    const startIdx = block?.startIdx ?? lineIdx
+    const endIdx = block?.endIdx ?? lineIdx
+    const key = `${startIdx}:${endIdx}`
+    if (!pendingBlockMap.has(key)) {
+      pendingBlockMap.set(key, { startIdx, endIdx })
+    }
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (exemptFenceLines.has(i)) continue
+    const rawLine = lines[i]
+    if (rawLine === undefined || rawLine.trim().length === 0) continue
+
+    const block = lineToBlock.get(i)
+    const statusText = rawLine.replace(INLINE_BACKTICK_SPAN_RE, '')
+
+    // Priority 1: invalid/rejected/draft status tags -> hard block (strippedBlockMap)
+    if (INVALID_STATUS_TAG_RE.test(statusText)) {
+      recordIssue(
+        i,
+        'role_lessons_invalid_status',
+        'Rejected, draft, or invalid peer-review status tag must not remain in active Layer 2 lessons.md (back up to .memory/ve/history/ and remove/archive).',
+      )
+    } else if (PENDING_STATUS_TAG_RE.test(statusText)) {
+      // Priority 3: valid pending peer-review entries -> allowed through ve_check_artifacts, isolated into pendingBlockMap
+      recordPending(i)
+    } else if (hasProtocolHeader && block !== undefined && block.startIdx === i && !PASS_STATUS_TAG_RE.test(statusText)) {
+      // Priority 5: untagged bare top-level entries under v1 protocol -> hard block (strippedBlockMap)
+      recordIssue(
+        i,
+        'role_lessons_unreviewed',
+        'Top-level Layer 2 lesson under v1 peer-review protocol is missing a status tag ([同行判定通过] / [待同行判定]).',
+      )
+    }
+
+    // Priority 2: redline conflict check (applies regardless of status tag; overrides pendingBlockMap below)
+    const redlineText = rawLine.replace(INLINE_BACKTICK_UNWRAP_RE, '$1')
+    const conflictLabel = findUnnegatedRedlineConflict(redlineText)
+    if (conflictLabel !== null) {
+      recordIssue(
+        i,
+        'role_lessons_redline_conflict',
+        `Layer 2 lesson conflicts with higher-authority VE redlines (${conflictLabel}); back up to .memory/ve/history/ and delete/archive it.`,
+      )
+    }
+  }
+
+  // Block-level override: any block present in strippedBlockMap strictly supersedes pendingBlockMap.
+  for (const key of strippedBlockMap.keys()) {
+    pendingBlockMap.delete(key)
+  }
+
+  const excludedLineIndices = new Set<number>()
+  const strippedBlocks: StrippedRoleLessonBlock[] = []
+  const sortedStrippedBlocks = [...strippedBlockMap.values()].sort((a, b) => a.startIdx - b.startIdx)
+  for (const entry of sortedStrippedBlocks) {
+    for (let k = entry.startIdx; k <= entry.endIdx; k += 1) {
+      excludedLineIndices.add(k)
+    }
+    strippedBlocks.push({
+      startLine: entry.startIdx + 1,
+      endLine: entry.endIdx + 1,
+      reasons: [...entry.reasons],
+    })
+  }
+
+  const pendingBlocks: RoleLessonPendingBlock[] = []
+  const sortedPendingBlocks = [...pendingBlockMap.values()].sort((a, b) => a.startIdx - b.startIdx)
+  for (const entry of sortedPendingBlocks) {
+    for (let k = entry.startIdx; k <= entry.endIdx; k += 1) {
+      excludedLineIndices.add(k)
+    }
+    const content = lines.slice(entry.startIdx, entry.endIdx + 1).join('\n')
+    const headerLine = (lines[entry.startIdx] ?? '').trim()
+    const preview = headerLine.length > 140 ? `${headerLine.slice(0, 137)}...` : headerLine
+    pendingBlocks.push({
+      startLine: entry.startIdx + 1,
+      endLine: entry.endIdx + 1,
+      content,
+      preview,
+    })
+  }
+
+  const sanitizedContent = lines
+    .filter((_, lineIdx) => !excludedLineIndices.has(lineIdx))
+    .join('\n')
+    .trimEnd()
+
+  return {
+    hasProtocolHeader,
+    issues,
+    sanitizedContent,
+    strippedBlocks,
+    pendingBlocks,
+  }
+}
+
 /**
  * Render a `RoleLessonsReadResult` into a uniform prompt section for Foreman,
  * Audit Team Lead, or Implementation Team Lead startup contexts.
+ *
+ * Renders approved (`[同行判定通过]`) entries in the active section, isolates
+ * valid `[待同行判定]` entries into a dedicated `[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]`
+ * adjudication queue for the next independent same-role session's STARTUP GATE,
+ * and strips untagged bare, invalid-status, and redline-conflict blocks via the
+ * SSOT `scanRoleLessonsMarkdown` parser.
  *
  * @param result - Result returned by `readRoleLessons`.
  * @returns Multiline prompt section with application instructions or safe degradation notice.
  */
 export function formatRoleLessonsSection(result: RoleLessonsReadResult): string {
   if (result.status === 'ok') {
-    return [
+    const scan = scanRoleLessonsMarkdown(result.content)
+    const lines = [
       `[Layer 2 ${result.role} Lessons (${result.path})]`,
-      `- STARTUP MANDATORY GATE: before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; if near or over the 10 KiB budget or containing stale backlog, back up to \`.memory/ve/history/\` and compact/archive older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\` right away so it stays <= 10 KiB). Apply relevant lessons below during this run and record which lesson items were applied or skipped (with brief rationale).`,
-      result.content.trimEnd(),
-    ].join('\n')
+      `- STARTUP MANDATORY GATE (Cross-Session Write/Review Separation): authority precedence is \`CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md\` (conflicting Layer 2 entries are automatically invalid and forbidden to apply). Before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; back up to \`.memory/ve/history/\` before deleting/archiving any unreviewed, rejected, redline-conflicting, or obsolete entries and keep it <= 10 KiB by archiving older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\`). For any entry in the \`[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]\` queue below (written by a prior session), judge it yourself in this independent session's STARTUP GATE: approve by upgrading its tag to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\`, or back up to \`.memory/ve/history/\` and delete/archive unreasonable, conflicting, or useless entries (never leave \`[同行判定驳回]\`). For any NEW or EDITED lessons written during THIS session, mark them ONLY with \`[待同行判定]\` (or \`[待同行判定: <run_id>]\`) — NEVER self-sign \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent to approve your own edits; leave them for the next independent same-role session to judge. Apply ONLY approved lessons below during this run, and report every approved/deleted Layer 2 lesson with rationale to the user at session end.`,
+    ]
+    if (scan.sanitizedContent.length > 0) {
+      lines.push(scan.sanitizedContent)
+    }
+    if (scan.pendingBlocks.length > 0) {
+      lines.push(
+        '[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]',
+        `- The following entries in ${result.path} are pending peer review from a prior session (NOT active yet — DO NOT apply as rules until you judge them in STARTUP GATE). Upgrade valid entries to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\`, or back up to \`.memory/ve/history/\` and delete/archive invalid/obsolete entries, then report all approved and deleted entries with rationale to the user at session end:`,
+      )
+      for (const block of scan.pendingBlocks) {
+        const range = block.startLine === block.endLine ? `L${block.startLine}` : `L${block.startLine}-L${block.endLine}`
+        lines.push(`(${range})\n${block.content}`)
+      }
+    }
+    if (scan.strippedBlocks.length > 0) {
+      const summary = scan.strippedBlocks
+        .map(b => (b.startLine === b.endLine ? `L${b.startLine}` : `L${b.startLine}-L${b.endLine}`) + ` (${b.reasons.join(', ')})`)
+        .join('; ')
+      lines.push(
+        `- ISOLATED UNREVIEWED / REDLINE-CONFLICT ENTRIES (DO NOT APPLY — stripped from context; inspect ${result.path}, back up to \`.memory/ve/history/\`, and remediate/delete in Startup Gate): ${summary}`,
+      )
+    }
+    return lines.join('\n')
   }
   if (result.status === 'missing') {
     return [
       `[Layer 2 ${result.role} Lessons (${result.path})]`,
-      `- No role lessons file found yet at ${result.path}; proceed normally and record new ${result.role}-specific lessons there as needed.`,
+      `- No role lessons file found yet at ${result.path}; proceed normally and record new ${result.role}-specific lessons there tagged \`[待同行判定]\` (NEVER self-sign \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent; leave for the next independent same-role session to judge at STARTUP GATE, and report approved/deleted entries with rationale at session end).`,
     ].join('\n')
   }
   return [

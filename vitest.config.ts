@@ -1,7 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import tsconfigPaths from 'vite-tsconfig-paths'
 import { resolvePwshPath } from './packages/shell/pwsh-local/src/resolve.ts'
 import { defineConfig } from 'vitest/config'
 import { standardDecoratorPlugin, vitestExecArgv } from './vitest.shared.ts'
@@ -14,12 +13,6 @@ import { LOCAL_TEST_PARALLELISM_CAP, defaultParallelism } from './scripts/parall
 // threshold ERRORs name only the file. Absolute path because istanbul-reports
 // require()s custom reporters (which is also why the reporter is CJS).
 const uncoveredLocationsReporter = fileURLToPath(new URL('./scripts/coverage-uncovered-locations.cjs', import.meta.url))
-
-// Resolution facade shared by every plugin instance below: tsconfig.base.json
-// has no include, which vite-tsconfig-paths treats as match-all, so its paths
-// map applies to every test file. paths must win over package exports so built
-// lib/ never loads a second module-singleton copy.
-const pathsPlugin = (): ReturnType<typeof tsconfigPaths> => tsconfigPaths({ projects: ['./tsconfig.base.json'] })
 
 const windowsUnsupportedPackages = process.platform === 'win32'
   ? [
@@ -201,10 +194,16 @@ const generatedRemoteAliases = {
   },
 }
 const testingAliases = { ...claudeCodeTestingAliases, ...generatedRemoteAliases }
+// Native Vite tsconfig paths resolution walks upward from each importer to its
+// nearest tsconfig.json and inherits tsconfig.base.json's source-plane paths,
+// so workspace imports resolve to src/ instead of built lib/ while preserving
+// testingAliases precedence. Shared across the root config and both inline
+// projects because inline projects without extends: true do not inherit resolve.
+const testingResolve = { alias: testingAliases, tsconfigPaths: true }
 
 export default defineConfig({
-  plugins: [pathsPlugin(), standardDecoratorPlugin()],
-  resolve: { alias: testingAliases },
+  plugins: [standardDecoratorPlugin()],
+  resolve: testingResolve,
   test: {
     ...localWorkerBudget,
     setupFiles: [
@@ -217,8 +216,8 @@ export default defineConfig({
     // Node stability; process-bound suites stay separate for inventory control.
     projects: [
       {
-        plugins: [pathsPlugin(), standardDecoratorPlugin()],
-        resolve: { alias: testingAliases },
+        plugins: [standardDecoratorPlugin()],
+        resolve: testingResolve,
         test: {
           name: 'thread-safe',
           execArgv: vitestExecArgv,
@@ -239,8 +238,8 @@ export default defineConfig({
         },
       },
       {
-        plugins: [pathsPlugin(), standardDecoratorPlugin()],
-        resolve: { alias: testingAliases },
+        plugins: [standardDecoratorPlugin()],
+        resolve: testingResolve,
         test: {
           name: 'process-bound',
           // Runner import tests require VM modules; the missing-flag test stays in thread-safe.

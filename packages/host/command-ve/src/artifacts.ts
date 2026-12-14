@@ -23,7 +23,11 @@ import {
   validateRunManifest,
   WORKFLOW_STAGE_IDS,
 } from './schemas.ts'
-import { CONSTITUTION_FILE } from './seeds.ts'
+import {
+  CONSTITUTION_FILE,
+  MAX_ROLE_LESSONS_INJECT_BYTES,
+  scanRoleLessonsMarkdown,
+} from './seeds.ts'
 import { validateManifestTransition } from './state-machine.ts'
 import type {
   ArtifactIssuesPartition,
@@ -250,6 +254,7 @@ const MAX_REPORT_READ_BYTES = 1_048_576
 const MAX_EXEMPTION_DOC_BYTES = 1_048_576
 const MAX_EXEMPTION_DOC_LINES = 120
 const MAX_MILESTONE_A_ROUNDS = 3
+const MAX_STAGE_3_ROUNDS = 3
 
 /**
  * Two-phase Fail-Closed closed-fence line index collector (CommonMark §4.5):
@@ -1004,6 +1009,42 @@ async function validateManifestDualReviewsAndStageGates(
       })
     }
 
+    if ((dr.phase === 'stage_3_initial' || dr.phase === 'stage_3_fresh_pair') && dr.round > MAX_STAGE_3_ROUNDS) {
+      drValid = false
+      issues.push({
+        kind: 'run_manifest',
+        owner: 'impl-lead',
+        file: relManifestPath,
+        code: 'dual_review_invalid',
+        message: `${label}: phase "${dr.phase}" round ${dr.round} exceeds maximum allowed rounds (${MAX_STAGE_3_ROUNDS}).`,
+        hint: `Stage 3 dual review is strictly capped at <= ${MAX_STAGE_3_ROUNDS} rounds; if round ${MAX_STAGE_3_ROUNDS} still triggers fixes, halt and escalate to HUMAN_DECISION_REQUIRED.`,
+      })
+    }
+
+    if (dr.triggered_code_change === false) {
+      const mismatches: string[] = []
+      if (dr.initial_p0_count !== undefined && dr.initial_p0_count !== dr.p0_count) {
+        mismatches.push(`initial_p0_count=${dr.initial_p0_count} !== p0_count=${dr.p0_count}`)
+      }
+      if (dr.initial_p1_count !== undefined && dr.initial_p1_count !== dr.p1_count) {
+        mismatches.push(`initial_p1_count=${dr.initial_p1_count} !== p1_count=${dr.p1_count}`)
+      }
+      if (dr.initial_p2_count !== undefined && dr.initial_p2_count !== dr.p2_count) {
+        mismatches.push(`initial_p2_count=${dr.initial_p2_count} !== p2_count=${dr.p2_count}`)
+      }
+      if (mismatches.length > 0) {
+        drValid = false
+        issues.push({
+          kind: 'run_manifest',
+          owner: 'impl-lead',
+          file: relManifestPath,
+          code: 'dual_review_invalid',
+          message: `${label}: triggered_code_change is false but initial defect counts differ from final counts (${mismatches.join(', ')}).`,
+          hint: 'When triggered_code_change is false, any explicit initial_p{0,1,2}_count must equal p{0,1,2}_count; if fixes occurred, set triggered_code_change: true.',
+        })
+      }
+    }
+
     if (dr.mode === 'swapped_focus' && !dr.swapped_focus_completed) {
       drValid = false
       issues.push({
@@ -1016,14 +1057,16 @@ async function validateManifestDualReviewsAndStageGates(
       })
     }
 
-    if (dr.p0_count + dr.p1_count + dr.p2_count > 0 && !dr.cross_exam_completed) {
+    const initialDefectTotal = (dr.initial_p0_count ?? 0) + (dr.initial_p1_count ?? 0) + (dr.initial_p2_count ?? 0)
+    const finalDefectTotal = dr.p0_count + dr.p1_count + dr.p2_count
+    if ((finalDefectTotal > 0 || dr.triggered_code_change === true || initialDefectTotal > 0) && !dr.cross_exam_completed) {
       drValid = false
       issues.push({
         kind: 'run_manifest',
         owner: 'impl-lead',
         file: relManifestPath,
         code: 'dual_review_cross_exam_missing',
-        message: `${label}: defects found (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}) require cross_exam_completed === true.`,
+        message: `${label}: defects found or fixes triggered (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}, initial=${initialDefectTotal}, triggered_code_change=${String(dr.triggered_code_change ?? false)}) require cross_exam_completed === true.`,
         hint: ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing,
       })
     }
@@ -1412,38 +1455,85 @@ async function validateManifestDualReviewsAndStageGates(
           })
         }
 
-        const freshRounds = requireFinalRoundDualReview('stage_3_pre_pass', 'stage_3_fresh_pair', true)
+        const finalRounds = requireFinalRoundDualReview('stage_3_pre_pass', 'stage_3_fresh_pair', true)
+        const finalRoundIds = new Set(finalRounds.map(dr => dr.review_round_id))
+        const allFreshRounds = dualReviews.filter(dr => dr.phase === 'stage_3_fresh_pair')
+
+        const seenFreshRoundNumbers = new Set<number>()
+        for (const dr of allFreshRounds) {
+          if (!finalRoundIds.has(dr.review_round_id) && !validDualReviewIds.has(dr.review_round_id)) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'impl-lead',
+              file: relManifestPath,
+              code: 'stage_gate_dual_review_invalid',
+              message: `${relManifestPath}: stage_3_fresh_pair round "${dr.review_round_id}" (round ${dr.round}) failed dual-review validation.`,
+              hint: `Ensure earlier stage_3_fresh_pair round "${dr.review_round_id}" satisfies swapped-focus, cross-examination, and <= ${MAX_STAGE_3_ROUNDS} round constraints.`,
+            })
+          }
+          if (seenFreshRoundNumbers.has(dr.round)) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'impl-lead',
+              file: relManifestPath,
+              code: 'dual_review_invalid',
+              message: `${relManifestPath}: phase "stage_3_fresh_pair" has duplicate round ${dr.round} ("${dr.review_round_id}").`,
+              hint: `Assign a strictly unique round number (1..${MAX_STAGE_3_ROUNDS}) to each stage_3_fresh_pair record.`,
+            })
+          } else {
+            seenFreshRoundNumbers.add(dr.round)
+          }
+        }
+
+        for (const dr of finalRounds) {
+          const initialTotal = (dr.initial_p0_count ?? 0) + (dr.initial_p1_count ?? 0) + (dr.initial_p2_count ?? 0)
+          const triggeredFix = dr.triggered_code_change === true || initialTotal > 0
+          if (triggeredFix) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'impl-lead',
+              file: relManifestPath,
+              code: 'stage_gate_dual_review_invalid',
+              message: `${relManifestPath}: stage_3_pre_pass final Fresh-Pair "${dr.review_round_id}" (round ${dr.round}) triggered code changes or detected initial defects (triggered_code_change=${String(dr.triggered_code_change ?? false)}, initial_defects=${initialTotal}) and cannot serve as a clean convergence round.`,
+              hint: dr.round < MAX_STAGE_3_ROUNDS
+                ? `After fixing defects and passing original-2-reviewer re-review, dispatch a new zero-prior-findings Fresh-Pair round (round ${dr.round + 1}, <= ${MAX_STAGE_3_ROUNDS}) until a Fresh-Pair passes cleanly with 0/0/0 and triggered_code_change: false.`
+                : `Stage 3 Fresh-Pair reached the maximum ${MAX_STAGE_3_ROUNDS} rounds while still triggering fixes; halt and escalate to HUMAN_DECISION_REQUIRED.`,
+            })
+          }
+        }
+
         const initialRounds = dualReviews.filter(dr => dr.phase === 'stage_3_initial')
-        if (initialRounds.length > 0) {
-          const initialReviewers = new Set<string>()
-          for (const initDr of initialRounds) {
-            if (!validDualReviewIds.has(initDr.review_round_id)) {
-              issues.push({
-                kind: 'run_manifest',
-                owner: 'impl-lead',
-                file: relManifestPath,
-                code: 'stage_gate_dual_review_invalid',
-                message: `${relManifestPath}: stage_3_initial round "${initDr.review_round_id}" failed dual-review validation.`,
-                hint: 'Ensure stage_3_initial also satisfies swapped-focus or valid small-scope exemption.',
-              })
-            }
-            initialReviewers.add(initDr.reviewer_a.trim().toLowerCase())
-            initialReviewers.add(initDr.reviewer_b.trim().toLowerCase())
+        const priorStage3Reviewers = new Set<string>()
+        for (const initDr of initialRounds) {
+          if (!validDualReviewIds.has(initDr.review_round_id)) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'impl-lead',
+              file: relManifestPath,
+              code: 'stage_gate_dual_review_invalid',
+              message: `${relManifestPath}: stage_3_initial round "${initDr.review_round_id}" failed dual-review validation.`,
+              hint: 'Ensure stage_3_initial also satisfies swapped-focus or valid small-scope exemption.',
+            })
           }
-          for (const freshDr of freshRounds) {
-            const freshA = freshDr.reviewer_a.trim().toLowerCase()
-            const freshB = freshDr.reviewer_b.trim().toLowerCase()
-            if (initialReviewers.has(freshA) || initialReviewers.has(freshB)) {
-              issues.push({
-                kind: 'run_manifest',
-                owner: 'impl-lead',
-                file: relManifestPath,
-                code: 'dual_review_fresh_pair_overlap',
-                message: `${relManifestPath}: stage_3_fresh_pair "${freshDr.review_round_id}" reuses a reviewer from stage_3_initial.`,
-                hint: 'Dispatch two completely fresh reviewers for stage_3_fresh_pair disjoint from stage_3_initial.',
-              })
-            }
+          priorStage3Reviewers.add(initDr.reviewer_a.trim().toLowerCase())
+          priorStage3Reviewers.add(initDr.reviewer_b.trim().toLowerCase())
+        }
+        const sortedFreshRounds = [...allFreshRounds].sort((a, b) => a.round - b.round)
+        for (const freshDr of sortedFreshRounds) {
+          const freshA = freshDr.reviewer_a.trim().toLowerCase()
+          const freshB = freshDr.reviewer_b.trim().toLowerCase()
+          if (priorStage3Reviewers.has(freshA) || priorStage3Reviewers.has(freshB)) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'impl-lead',
+              file: relManifestPath,
+              code: 'dual_review_fresh_pair_overlap',
+              message: `${relManifestPath}: stage_3_fresh_pair "${freshDr.review_round_id}" (round ${freshDr.round}) reuses a reviewer from stage_3_initial or an earlier stage_3_fresh_pair round.`,
+              hint: 'Dispatch two completely fresh reviewers for every stage_3_fresh_pair round, mutually disjoint from stage_3_initial and all prior stage_3_fresh_pair rounds.',
+            })
           }
+          priorStage3Reviewers.add(freshA)
+          priorStage3Reviewers.add(freshB)
         }
 
         requireStagePassedRecord('stage_3_pre_pass')
@@ -1986,11 +2076,66 @@ async function checkRoleLessons(
           message: `Unexpected file under role lessons directory: ${fileRelPath}. ${formatAllowedValues(ROLE_LESSON_ALLOWED_FILE_LIST)}`,
           hint: ARTIFACT_SHARED_HINTS.roleLessonsUnexpectedFile,
         })
+        continue
+      }
+      if (fileName === 'lessons.md') {
+        const readResult = await readBoundedMemoryFileUtf8(
+          fileInspected.absPath,
+          MAX_ROLE_LESSONS_INJECT_BYTES * 4,
+        )
+        if (!readResult.ok) {
+          if (readResult.reason === 'exceeds_limit') {
+            issues.push({
+              kind: 'role_lessons',
+              owner,
+              file: fileRelPath,
+              code: 'schema_invalid',
+              message: `${fileRelPath}: ${readResult.detail} (active Layer 2 lessons.md must stay compact and <= 10 KiB).`,
+              hint: ARTIFACT_SHARED_HINTS.roleLessonsOversized,
+            })
+          } else {
+            issues.push({
+              kind: 'role_lessons',
+              owner,
+              file: fileRelPath,
+              code: 'path_safety_violation',
+              message: `${fileRelPath}: failed Fail-Closed read while scanning Layer 2 lessons (${readResult.detail}).`,
+              hint: ARTIFACT_SHARED_HINTS.roleLessonsUnsafeFile,
+            })
+          }
+          continue
+        }
+        scanRoleLessonsContent(fileRelPath, owner, readResult.content, issues)
       }
     }
   }
 
   return checked
+}
+
+function scanRoleLessonsContent(
+  fileRelPath: string,
+  owner: ArtifactOwnerRole,
+  content: string,
+  issues: ArtifactValidationIssue[],
+): void {
+  const scan = scanRoleLessonsMarkdown(content)
+  for (const item of scan.issues) {
+    const hint = item.code === 'role_lessons_unreviewed'
+      ? ARTIFACT_SHARED_HINTS.roleLessonsUnreviewed
+      : item.code === 'role_lessons_invalid_status'
+        ? ARTIFACT_SHARED_HINTS.roleLessonsInvalidStatus
+        : ARTIFACT_SHARED_HINTS.roleLessonsRedlineConflict
+    issues.push({
+      kind: 'role_lessons',
+      owner,
+      file: fileRelPath,
+      line: item.line,
+      code: item.code,
+      message: item.message,
+      hint,
+    })
+  }
 }
 
 async function checkForemanDrafts(

@@ -266,6 +266,7 @@ export const STOP_REASONS: readonly ExternalReviewStopReason[] = [
   'basis_stale',
   'oscillation',
   'read_only_report',
+  'user_intent_deviation',
 ] as const
 
 /** Allowed `stop_reason` values when `audit_mode === 'revisable'` (derived from `STOP_REASONS`). */
@@ -284,6 +285,7 @@ export const REVISABLE_ESCALATION_STOP_REASONS: readonly ExternalReviewStopReaso
   'human_architecture_decision',
   'basis_stale',
   'oscillation',
+  'user_intent_deviation',
 ] as const
 
 /** Allowed early-escalation `stop_reason` values when stopping before `max_rounds`. */
@@ -291,6 +293,7 @@ export const EARLY_ESCALATION_STOP_REASONS: readonly ExternalReviewStopReason[] 
   'human_architecture_decision',
   'basis_stale',
   'oscillation',
+  'user_intent_deviation',
 ] as const
 
 /** Allowed Layer 2 role-autonomous lesson directory names under `.memory/ve/roles/`. */
@@ -340,6 +343,10 @@ export const DUAL_REVIEW_ALLOWED_KEY_LIST: readonly string[] = [
   'p2_count',
   'cross_exam_completed',
   'report_ref',
+  'triggered_code_change',
+  'initial_p0_count',
+  'initial_p1_count',
+  'initial_p2_count',
 ] as const
 
 /** Allowed keys for `small_scope_exemption`. */
@@ -605,8 +612,9 @@ export const MINIMAL_ARTIFACT_EXAMPLES: Readonly<Record<MinimalExampleArtifactTy
     }),
   },
   role_lessons: {
-    label: '.memory/ve/roles/ (allowed directory & file layout)',
-    example: '.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md}',
+    label: '.memory/ve/roles/ (allowed layout & v1 cross-session Layer 2 lesson entry)',
+    example:
+      '.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md} (header: <!-- ve-layer2-peer-review: v1 -->; new/edited in current session: - [待同行判定: <run_id>] <lesson>; approved by next independent same-role session: - [同行判定通过: <reviewer> @ YYYY-MM-DD] <lesson>)',
   },
 } as const
 
@@ -681,6 +689,14 @@ export const ARTIFACT_SHARED_HINTS = {
     'Replace symlinks or subdirectories inside .memory/ve/roles/<role>/ with regular UTF-8 Markdown files (lessons.md or ARCHIVE.md).',
   roleLessonsUnexpectedFile:
     'Remove or move unexpected files out of .memory/ve/roles/<role>/; keep only lessons.md and ARCHIVE.md.',
+  roleLessonsOversized:
+    'Back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/, archive older entries into .memory/ve/roles/<role>/ARCHIVE.md, and keep active lessons.md <= 10 KiB.',
+  roleLessonsUnreviewed:
+    'Do not leave untagged bare lesson entries in active lessons.md: mark new/edited entries in the current session with [待同行判定] (or [待同行判定: <run_id>], NEVER self-sign [同行判定通过] and NEVER spawn a same-session peer-review subagent) for the next independent same-role session to judge at STARTUP GATE, or back up to .memory/ve/history/ and remove them.',
+  roleLessonsInvalidStatus:
+    'Back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/ and remove/archive rejected, draft, or invalid-status entries from active lessons.md.',
+  roleLessonsRedlineConflict:
+    'CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md: back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/ and delete/archive the conflicting entry immediately.',
   draftStateMissing:
     'Restore or create state.json conforming to DraftState Schema v2 inside the draft directory and re-run ve_check_artifacts.',
   draftStatePathSafety:

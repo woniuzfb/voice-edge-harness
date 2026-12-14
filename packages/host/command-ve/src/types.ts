@@ -278,6 +278,14 @@ export interface ManifestDualReviewRecord {
   readonly cross_exam_completed: boolean
   /** Relative path to the non-empty review report under `.memory/report/<run_id>/` or `.memory/DEGRADED_REVIEW/<run_id>/`. */
   readonly report_ref: string
+  /** Whether this dual-review round triggered any code/test/doc modification (`false` = clean first-pass convergence). */
+  readonly triggered_code_change?: boolean
+  /** Optional count of confirmed P0 findings detected on initial blind pass before fixes. */
+  readonly initial_p0_count?: number
+  /** Optional count of confirmed P1 findings detected on initial blind pass before fixes. */
+  readonly initial_p1_count?: number
+  /** Optional count of confirmed P2 findings detected on initial blind pass before fixes. */
+  readonly initial_p2_count?: number
 }
 
 /** One stage gate record in `manifest.json -> stage_gates[]`. */
@@ -734,6 +742,7 @@ export type ExternalReviewStopReason =
   | 'basis_stale'
   | 'oscillation'
   | 'read_only_report'
+  | 'user_intent_deviation'
 
 /** Structured external review report (`reviews/<review_id>.json`). */
 export interface ExternalReviewRecord {

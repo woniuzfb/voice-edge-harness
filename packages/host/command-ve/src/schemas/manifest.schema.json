@@ -349,6 +349,21 @@
           "report_ref": {
             "type": "string",
             "minLength": 1
+          },
+          "triggered_code_change": {
+            "type": "boolean"
+          },
+          "initial_p0_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "initial_p1_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "initial_p2_count": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       }

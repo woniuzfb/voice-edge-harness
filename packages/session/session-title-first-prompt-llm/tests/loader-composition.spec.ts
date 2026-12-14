@@ -132,7 +132,6 @@ async function promptThenRequest(
 describe('session-title Loader composition', () => {
   it('loads the service and one model provider with required deployment policy', async () => {
     const ctx = await loadComposition([
-      'maxInputBytes: 1000',
       'maxOutputTokens: 32',
       'timeoutMs: 1000',
       "provider: 'title-route'",
@@ -166,7 +165,6 @@ describe('session-title Loader composition', () => {
     vi.stubEnv('PI_TITLE_KEY', 'test-key')
     const server = await mockServer([{ events: anthropicTextEvents }])
     const ctx = await loadComposition([
-      'maxInputBytes: 4096',
       'maxOutputTokens: 64',
       'timeoutMs: 60000',
     ], [

@@ -36,7 +36,6 @@ export interface Config extends SessionTitleLlmConfig {
 export const Config: z<Config> = z.object({
   targetWords: z.number().step(1).min(1).required(),
   targetCjkCharacters: z.number().step(1).min(1).required(),
-  maxInputBytes: SessionTitleLlmConfigFields.maxInputBytes,
   maxOutputTokens: SessionTitleLlmConfigFields.maxOutputTokens,
   timeoutMs: SessionTitleLlmConfigFields.timeoutMs,
   provider: SessionTitleLlmConfigFields.provider,
@@ -140,7 +139,7 @@ function titleFromResponse(response: SessionTitleLlmResponse): string {
 /**
  * Register the first-prompt model provider.
  * @param ctx - context exposing session-title, LLM, and session services.
- * @param config - required route, target, byte, token, and timeout policy.
+ * @param config - required route, target, token, and timeout policy.
  */
 export function apply(ctx: Context, config: Config): void {
   const resolved = resolveConfig(config)

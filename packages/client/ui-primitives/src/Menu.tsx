@@ -12,6 +12,43 @@ import { focusWithoutRing } from './focus.ts'
 import { MenuSurface } from './MenuSurface.tsx'
 import css from './Menu.module.css'
 
+const VIEWPORT_MARGIN = 12
+const ANCHOR_GAP = 4
+
+function lacksCssAnchorSupport(): boolean {
+  return typeof CSS !== 'undefined'
+    && typeof CSS.supports === 'function'
+    && (!CSS.supports('position-anchor', '--a') || !CSS.supports('top', 'anchor(bottom)'))
+}
+
+function hasScrollableAncestor(anchorEl: HTMLElement | null): boolean {
+  let current = anchorEl?.parentElement ?? null
+  while (current !== null && current !== document.body && current !== document.documentElement) {
+    const style = window.getComputedStyle(current)
+    const scrollable = style.overflowY === 'auto' || style.overflowY === 'scroll'
+      || style.overflowX === 'auto' || style.overflowX === 'scroll'
+    if (scrollable && (current.clientHeight > 0 || current.clientWidth > 0)) return true
+    current = current.parentElement
+  }
+  return false
+}
+
+function readTopClearance(listEl: HTMLElement): number {
+  const raw = window.getComputedStyle(listEl).getPropertyValue('--dsh-frame-overlay-top').trim()
+    || window.getComputedStyle(document.documentElement).getPropertyValue('--dsh-frame-overlay-top').trim()
+  const parsed = Number.parseFloat(raw)
+  return Number.isFinite(parsed) ? Math.max(VIEWPORT_MARGIN, parsed) : VIEWPORT_MARGIN
+}
+
+function findOwnBacking(listEl: HTMLElement): HTMLElement | null {
+  const menuAnchor = listEl.style.getPropertyValue('--dsh-menu-anchor')
+  if (menuAnchor === '') return null
+  for (const candidate of document.body.querySelectorAll<HTMLElement>('[data-menu-backing]')) {
+    if (candidate.style.getPropertyValue('--dsh-menu-anchor') === menuAnchor) return candidate
+  }
+  return null
+}
+
 /** Selectable row (optionally with a nested submenu). */
 export interface MenuItem {
   id: string
@@ -266,6 +303,7 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
   close.current = onClose
   const anchorName = `--dsh-menu-trigger-${menuId.replaceAll(':', '')}`
   const [externalAnchor, setExternalAnchor] = useState<HTMLElement | null>(null)
+  const [anchorFallback, setAnchorFallback] = useState(false)
   const positioned = !portal || anchorRef === undefined || externalAnchor !== null
   // External refs can attach after this component or replace their element
   // without changing ref identity. Publish the anchor after all refs commit.
@@ -282,6 +320,102 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
     element.style.setProperty('anchor-name', anchorName)
     return () => { element.style.setProperty('anchor-name', previous, priority) }
   })
+  useLayoutEffect(() => {
+    if (!open || !portal || !positioned) return
+    const listEl = listRef.current
+    const anchorEl = anchorRef === undefined ? rootRef.current : anchorRef.current
+    if (listEl === null || anchorEl === null || !anchorEl.isConnected || listEl.parentNode !== document.body) return
+    if ((anchorEl.compareDocumentPosition(listEl) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) return
+    document.body.appendChild(listEl)
+    const ownBacking = findOwnBacking(listEl)
+    if (ownBacking !== null) listEl.after(ownBacking)
+  }, [open, portal, positioned, anchorRef, externalAnchor])
+  const hasAnchorPoint = anchorPoint !== undefined
+  useLayoutEffect(() => {
+    if (!open || !portal || !positioned || contextual || hasAnchorPoint) {
+      setAnchorFallback(false)
+      return
+    }
+    const anchorEl = anchorRef === undefined ? rootRef.current : anchorRef.current
+    setAnchorFallback(anchorEl !== null && (lacksCssAnchorSupport() || hasScrollableAncestor(anchorEl)))
+  }, [open, portal, positioned, contextual, hasAnchorPoint, anchorRef, externalAnchor])
+  useLayoutEffect(() => {
+    if (!open || !portal || !positioned || !anchorFallback || contextual || anchorPoint !== undefined) return
+    const listEl = listRef.current
+    if (listEl === null) return
+
+    const position = (): void => {
+      const anchorEl = anchorRef === undefined ? rootRef.current : anchorRef.current
+      if (anchorEl === null || !anchorEl.isConnected) return
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const topMargin = readTopClearance(listEl)
+      const anchorRect = anchorEl.getBoundingClientRect()
+
+      if (minWidthFromAnchor) {
+        const minWidth = Math.max(0, Math.min(anchorRect.width, vw - VIEWPORT_MARGIN * 2))
+        listEl.style.minWidth = `${minWidth}px`
+      } else {
+        listEl.style.removeProperty('min-width')
+      }
+
+      const availWindow = Math.max(0, vh - topMargin - VIEWPORT_MARGIN)
+      listEl.style.maxHeight = `${availWindow}px`
+      let rect = listEl.getBoundingClientRect()
+
+      let left: number
+      let top: number
+      if (side === 'right') {
+        const availRight = vw - (anchorRect.right + ANCHOR_GAP) - VIEWPORT_MARGIN
+        const availLeft = (anchorRect.left - ANCHOR_GAP) - VIEWPORT_MARGIN
+        const placeRight = rect.width <= availRight || availRight >= availLeft
+        left = placeRight
+          ? anchorRect.right + ANCHOR_GAP
+          : anchorRect.left - ANCHOR_GAP - rect.width
+        top = anchorRect.top
+      } else {
+        const availBelow = Math.max(0, Math.min(availWindow, vh - (anchorRect.bottom + ANCHOR_GAP) - VIEWPORT_MARGIN))
+        const availAbove = Math.max(0, Math.min(availWindow, (anchorRect.top - ANCHOR_GAP) - topMargin))
+        const placeBelow = side === 'bottom'
+          ? (rect.height <= availBelow || availBelow >= availAbove)
+          : !(rect.height <= availAbove || availAbove >= availBelow)
+        const chosenAvail = placeBelow ? availBelow : availAbove
+        listEl.style.maxHeight = `${chosenAvail > 0 ? chosenAvail : availWindow}px`
+        rect = listEl.getBoundingClientRect()
+        top = placeBelow
+          ? anchorRect.bottom + ANCHOR_GAP
+          : anchorRect.top - ANCHOR_GAP - rect.height
+        left = align === 'end'
+          ? anchorRect.right - rect.width
+          : anchorRect.left
+      }
+
+      const clampedLeft = Math.max(VIEWPORT_MARGIN, Math.min(left, vw - VIEWPORT_MARGIN - rect.width))
+      const clampedTop = Math.max(topMargin, Math.min(top, vh - VIEWPORT_MARGIN - rect.height))
+      listEl.style.left = `${clampedLeft}px`
+      listEl.style.top = `${clampedTop}px`
+    }
+
+    const onScroll = (event: Event): void => {
+      if (event.target instanceof Node && listRef.current?.contains(event.target) === true) return
+      position()
+    }
+
+    position()
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', position)
+    return () => {
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', position)
+      listEl.style.removeProperty('left')
+      listEl.style.removeProperty('top')
+      listEl.style.removeProperty('min-width')
+      listEl.style.removeProperty('max-height')
+    }
+  }, [
+    open, portal, positioned, anchorFallback, contextual, anchorPoint,
+    anchorRef, externalAnchor, side, align, minWidthFromAnchor, items, footer, children,
+  ])
   useEffect(() => {
     if (!open || !portal || exiting !== undefined) return
     const currentAnchor = (): HTMLElement | null => returnFocus?.() ?? (anchorRef === undefined ? rootRef.current : anchorRef.current)
@@ -490,7 +624,8 @@ export function Menu({ open, anchor, items = [], children, submenuBackLabel, sel
     <MenuSurface compact={compact} id={contextual ? menuId : undefined}
       ref={listRef}
       className={clsx(css.list, listClassName, dense && css.denseList, compact && css.compactList, css.scrollable, submenu.page && css.parentPage, portal && css.portal, side === 'top' && !portal && css.sideTop, align === 'end' && !portal && css.alignEnd)}
-      style={portal ? { positionAnchor: anchorName } : undefined}
+      style={portal && !anchorFallback ? { positionAnchor: anchorName } : undefined}
+      data-anchor-fallback={anchorFallback ? '' : undefined}
       data-anchor-side={portal ? side : undefined}
       data-anchor-align={portal ? align : undefined}
       data-match-anchor-width={portal && minWidthFromAnchor ? '' : undefined}

@@ -366,6 +366,15 @@ describe('web e2e: settings modal and General preferences', () => {
 
   it('stores Permission as the default for future sessions without changing an existing session', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-settings-permission'))
+    onTestFinished(async () => {
+      for (const name of ['确认启用完全权限？', '设置'] as const) {
+        const openDialog = page.getByRole('dialog', { name })
+        if (await openDialog.isVisible()) {
+          await page.keyboard.press('Escape')
+          await openDialog.waitFor({ state: 'hidden' })
+        }
+      }
+    })
     const createSession = async (id: string) => {
       const handle = await scaffold.ctx.agents.create({ sessionId: SessionId(id) })
       onTestFinished(() => handle.dispose())
@@ -396,6 +405,7 @@ describe('web e2e: settings modal and General preferences', () => {
       ['permission/preset', { preset: 'read-only' }],
       ['sandbox/mode', { mode: 'read-only' }],
       ['approval/policy', { policy: 'ask' }],
+      ['team/mode', { enabled: true }],
     ])
 
     await dialog.getByRole('button', { name: '仅可查看' }).click()
@@ -413,6 +423,7 @@ describe('web e2e: settings modal and General preferences', () => {
       ['permission/preset', { preset: 'danger-full-access' }],
       ['sandbox/mode', { mode: 'danger-full-access' }],
       ['approval/policy', { policy: 'never' }],
+      ['team/mode', { enabled: true }],
     ])
     await page.keyboard.press('Escape')
     expect(tripwire.pageErrors).toEqual([])
@@ -1032,6 +1043,93 @@ describe('web e2e: settings modal and General preferences', () => {
     expect(browserConsole.pageErrors).toEqual([])
     expect(browserConsole.warnings).toEqual([])
   })
+
+  it.each([
+    { width: 1280, height: 800 },
+    { width: 1000, height: 600 },
+  ] as const)('anchors scrolled General dropdown menus beside their triggers at $width×$height', async (viewport) => {
+    const menuPage = await browser.newPage({ viewport, locale: ZH_BROWSER_LOCALE })
+    onTestFinished(() => menuPage.close())
+    onTestFailed(() => saveSettingsFailureShot(menuPage, `settings-menu-anchor-${viewport.width}x${viewport.height}`))
+    const menuConsole = watchConsole(menuPage)
+    await menuPage.goto(scaffold.authenticatedUrl, { waitUntil: 'load' })
+    await menuPage.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+    await openSettings(menuPage, 'zh')
+
+    const dialog = menuPage.getByRole('dialog', { name: '设置', exact: true })
+    await dialog.waitFor({ timeout: 10_000 })
+    const options = dialog.locator('[class*="_options"]')
+    await options.waitFor({ timeout: 10_000 })
+    const openConfigButton = dialog.getByRole('button', { name: '打开配置文件', exact: true })
+    const openConfigBox = await openConfigButton.boundingBox()
+    expect(openConfigBox).not.toBeNull()
+
+    await options.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await expect.poll(() => options.evaluate(element => element.scrollTop), { timeout: 5_000 }).toBeGreaterThan(0)
+
+    const rectsIntersect = (
+      a: { x: number; y: number; width: number; height: number },
+      b: { x: number; y: number; width: number; height: number },
+    ): boolean => a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+
+    const rows = [
+      { title: '繁忙时的发送行为', initial: '排队发送', alternate: '插话发送' },
+      { title: '性能与用量', initial: '详细', alternate: '简洁' },
+      { title: '工作步骤收起时机', initial: '回答结束后', alternate: '下次有新消息时' },
+    ] as const
+
+    for (const { title, initial, alternate } of rows) {
+      const row = dialog.getByText(title, { exact: true }).locator('../..')
+      const trigger = row.getByRole('button', { name: initial, exact: true })
+      await trigger.scrollIntoViewIfNeeded()
+      await trigger.click()
+      const menu = menuPage.getByRole('menu')
+      await menu.waitFor({ timeout: 5_000 })
+
+      const btnBox = await trigger.boundingBox()
+      const menuBox = await menu.boundingBox()
+      expect(btnBox).not.toBeNull()
+      expect(menuBox).not.toBeNull()
+
+      const rightDelta = Math.abs((menuBox!.x + menuBox!.width) - (btnBox!.x + btnBox!.width))
+      const belowGap = Math.abs(menuBox!.y - (btnBox!.y + btnBox!.height) - 4)
+      const aboveGap = Math.abs(btnBox!.y - (menuBox!.y + menuBox!.height) - 4)
+      expect(rightDelta, `${title} right edge delta`).toBeLessThanOrEqual(2)
+      expect(Math.min(belowGap, aboveGap), `${title} vertical gap from trigger`).toBeLessThanOrEqual(2)
+      expect(rectsIntersect(menuBox!, openConfigBox!), `${title} intersects open-config button`).toBe(false)
+      expect(menuBox!.x).toBeGreaterThanOrEqual(0)
+      expect(menuBox!.y).toBeGreaterThanOrEqual(0)
+      expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(viewport.width)
+      expect(menuBox!.y + menuBox!.height).toBeLessThanOrEqual(viewport.height)
+
+      // Switching option updates the row and closes the menu.
+      await menuPage.getByRole('menuitem', { name: alternate, exact: true }).click()
+      await menu.waitFor({ state: 'hidden', timeout: 5_000 })
+      const updatedTrigger = row.getByRole('button', { name: alternate, exact: true })
+      await updatedTrigger.waitFor({ timeout: 5_000 })
+
+      // Restore the initial option so shared scaffold persistence stays clean.
+      await updatedTrigger.click()
+      await menu.waitFor({ timeout: 5_000 })
+      await menuPage.getByRole('menuitem', { name: initial, exact: true }).click()
+      await menu.waitFor({ state: 'hidden', timeout: 5_000 })
+      await trigger.waitFor({ timeout: 5_000 })
+    }
+
+    // Verify Escape closes an open menu cleanly without closing the settings dialog.
+    const busyTrigger = dialog.getByText('繁忙时的发送行为', { exact: true }).locator('../..')
+      .getByRole('button', { name: '排队发送', exact: true })
+    await busyTrigger.scrollIntoViewIfNeeded()
+    await busyTrigger.click()
+    const menu = menuPage.getByRole('menu')
+    await menu.waitFor({ timeout: 5_000 })
+    await menuPage.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden', timeout: 5_000 })
+    expect(await dialog.isVisible()).toBe(true)
+
+    expect(menuConsole.pageErrors).toEqual([])
+    expect(menuConsole.warnings).toEqual([])
+  }, 60_000)
 
   it.skipIf(MODE === 'record')('keeps the fixture inventory closed', async () => {
     expect(tripwire.warnings).toEqual([])

@@ -1082,7 +1082,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     expect(readOnlyTerminal.ok).toBe(false)
     if (!readOnlyTerminal.ok) {
       expect(readOnlyTerminal.errors[0]).toContain(
-        'Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | read_only_report.',
+        'Allowed: converged_zero_defects | max_rounds_reached | human_architecture_decision | basis_stale | read_only_report | user_intent_deviation.',
       )
     }
 
@@ -1164,5 +1164,108 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       is_final_handoff: true,
       findings: [],
     }, 'max1-fp.json').ok).toBe(false)
+  })
+
+  it('VE 2.26.0 Problem C: enforces user_intent_deviation requires FIX_BEFORE_FREEZE + >=1 OPEN P0/P1 across both modes and allows early escalation at round < max_rounds', () => {
+    const sha = 'c'.repeat(64)
+    const openP1Finding = {
+      finding_id: 'F-INTENT-1',
+      severity: 'P1' as const,
+      location: 'v001.md:12',
+      summary: 'Draft narrows scope without user authorization',
+      evidence: 'state.json.requirement vs v001.md:12',
+      suggestion: 'Ask user to clarify true intent',
+      status: 'OPEN' as const,
+      fixed_in_version: null,
+      rationale: '',
+    }
+
+    for (const mode of ['revisable', 'read_only'] as const) {
+      const reviewKind = mode === 'revisable' ? 'initial_dual' : 'read_only_dual'
+      // Valid: FIX_BEFORE_FREEZE + OPEN P1
+      const valid = validateExternalReviewRecord({
+        review_id: `rev-intent-ok-${mode}`,
+        draft_id: '2026-12-14_1400_intent',
+        target_state: 'DRAFT',
+        prompt_sha256: sha,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: `batch-intent-${mode}`,
+        audit_mode: mode,
+        round: 1,
+        max_rounds: 3,
+        review_kind: reviewKind,
+        stop_reason: 'user_intent_deviation',
+        is_final_handoff: true,
+        findings: [openP1Finding],
+      }, `intent-ok-${mode}.json`)
+      expect(valid.ok).toBe(true)
+
+      // Invalid: READY with user_intent_deviation
+      const badVerdict = validateExternalReviewRecord({
+        review_id: `rev-intent-ready-${mode}`,
+        draft_id: '2026-12-14_1400_intent',
+        target_state: 'DRAFT',
+        prompt_sha256: sha,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'READY',
+        audit_batch_id: `batch-intent-ready-${mode}`,
+        audit_mode: mode,
+        round: 1,
+        max_rounds: 3,
+        review_kind: reviewKind,
+        stop_reason: 'user_intent_deviation',
+        is_final_handoff: true,
+        findings: [openP1Finding],
+      }, `intent-ready-${mode}.json`)
+      expect(badVerdict.ok).toBe(false)
+
+      // Invalid: 0 OPEN P0/P1 findings
+      const noOpenFinding = validateExternalReviewRecord({
+        review_id: `rev-intent-empty-${mode}`,
+        draft_id: '2026-12-14_1400_intent',
+        target_state: 'DRAFT',
+        prompt_sha256: sha,
+        start_sha256_verified: true,
+        end_sha256_verified: true,
+        verdict: 'FIX_BEFORE_FREEZE',
+        audit_batch_id: `batch-intent-empty-${mode}`,
+        audit_mode: mode,
+        round: 1,
+        max_rounds: 3,
+        review_kind: reviewKind,
+        stop_reason: 'user_intent_deviation',
+        is_final_handoff: true,
+        findings: [],
+      }, `intent-empty-${mode}.json`)
+      expect(noOpenFinding.ok).toBe(false)
+    }
+
+    // Batch Rule 5: round 1 < max_rounds 3 with user_intent_deviation does NOT trigger audit_premature_fix_before_freeze
+    const batchViolations = validateExternalReviewBatches([
+      {
+        sourceLabel: 'rev-intent-early.json',
+        record: {
+          review_id: 'rev-intent-early',
+          draft_id: '2026-12-14_1400_intent',
+          target_state: 'DRAFT',
+          prompt_sha256: sha,
+          start_sha256_verified: true,
+          end_sha256_verified: true,
+          verdict: 'FIX_BEFORE_FREEZE',
+          audit_batch_id: 'batch-early-intent',
+          audit_mode: 'revisable',
+          round: 1,
+          max_rounds: 3,
+          review_kind: 'initial_dual',
+          stop_reason: 'user_intent_deviation',
+          is_final_handoff: true,
+          findings: [openP1Finding],
+        },
+      },
+    ])
+    expect(batchViolations).toEqual([])
   })
 })

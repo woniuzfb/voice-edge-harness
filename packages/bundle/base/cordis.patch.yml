@@ -71,7 +71,6 @@
       config:
         targetWords: 5
         targetCjkCharacters: 10
-        maxInputBytes: 4096
         # A ceiling against runaway output, not a length target: the prompt
         # keeps titles short, while reasoning a model cannot switch off also
         # counts as output. Stays within common model output limits.

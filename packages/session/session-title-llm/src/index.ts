@@ -1,6 +1,6 @@
 /**
  * Shared execution policy for model-backed session-title providers: route
- * preparation, input/token/time bounds, cancellation, exact auxiliary request
+ * preparation, token/time bounds, cancellation, exact auxiliary request
  * logging, and stream assembly. Title wording, length targets, reasoning
  * selection, and output interpretation belong to each provider.
  * @module @deepseek-ai/dsh-session-title-llm
@@ -69,8 +69,6 @@ export const SESSION_TITLE_TIMEOUT_CODE = 'SESSION_TITLE_TIMEOUT'
 
 /** Required execution controls for one model-backed title request. */
 export interface SessionTitleLlmConfig {
-  /** Maximum UTF-8 bytes in the provider-prepared user input. */
-  readonly maxInputBytes: number
   /** Output-token cap for the title request, independent of conversation requests. */
   readonly maxOutputTokens: number
   /** End-to-end auxiliary request deadline in milliseconds. */
@@ -86,7 +84,6 @@ export interface ResolvedSessionTitleLlmConfig extends SessionTitleLlmConfig {}
 
 /** Shared Loader field schemas with no library defaults. */
 export const SessionTitleLlmConfigFields = {
-  maxInputBytes: z.number().step(1).min(1).required(),
   maxOutputTokens: z.number().step(1).min(1).required(),
   timeoutMs: z.number().step(1).min(1).max(MAX_TIMER_DELAY_MS).required(),
   provider: z.string(),
@@ -98,7 +95,6 @@ export const SessionTitleLlmConfigSchema: z<SessionTitleLlmConfig> = z.object(Se
 
 /** Complete execution-control key set for direct construction validation. */
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
-  'maxInputBytes',
   'maxOutputTokens',
   'timeoutMs',
   'provider',
@@ -128,7 +124,6 @@ export function resolveSessionTitleLlmConfig(
   for (const key of Object.keys(value)) {
     if (!CONFIG_KEYS.has(key)) throw new Error(`session-title-llm: unknown config key "${key}"`)
   }
-  assertPositiveInteger('maxInputBytes', value.maxInputBytes)
   assertPositiveInteger('maxOutputTokens', value.maxOutputTokens)
   assertPositiveInteger('timeoutMs', value.timeoutMs)
   if (value.timeoutMs > MAX_TIMER_DELAY_MS) {
@@ -222,16 +217,16 @@ function terminalFinish(finish: FinishReason): SessionTitleLlmFinish {
  * Execute one prepared auxiliary title request.
  *
  * The provider owns the system prompt, user input, reasoning selection, and
- * output interpretation. This function owns route preparation, the final input
- * byte limit, the output-token cap, the end-to-end deadline, cancellation, the
- * exact `session/title-llm-request` record, and stream assembly.
+ * output interpretation. This function owns route preparation, the output-token
+ * cap, the end-to-end deadline, cancellation, the exact
+ * `session/title-llm-request` record, and stream assembly.
  * @param ctx - context exposing the registered LLM service.
  * @param config - validated execution controls.
  * @param request - service-owned session, route, message snapshot, current title, and cancellation.
  * @param titleProvider - registered title-provider identity recorded with the request.
  * @param prepared - provider system prompt, input, source-message seqs, and reasoning selector.
  * @returns assembled response blocks, terminal finish, and the exact route used.
- * @throws {Error} when input bounds, route preparation, the deadline, cancellation, or an operational finish failure occurs.
+ * @throws {Error} when source attribution is empty, route preparation, the deadline, cancellation, or an operational finish failure occurs.
  */
 export async function executeSessionTitleLlm(
   ctx: Context,
@@ -243,10 +238,6 @@ export async function executeSessionTitleLlm(
   request.signal.throwIfAborted()
   if (prepared.messageSeqs.length === 0) {
     throw new Error('session-title-llm: at least one source message is required')
-  }
-  const inputBytes = Buffer.byteLength(prepared.input, 'utf8')
-  if (inputBytes > config.maxInputBytes) {
-    throw new Error(`session-title-llm: input is ${inputBytes} bytes, exceeding maxInputBytes ${config.maxInputBytes}`)
   }
   const route = resolveRoute(config, request)
   const messages: Message[] = [createUserMessage({

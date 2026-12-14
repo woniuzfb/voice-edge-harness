@@ -1,6 +1,5 @@
-import tsconfigPaths from 'vite-tsconfig-paths'
 import { defineConfig } from 'vitest/config'
-import { standardDecoratorPlugin, vitestExecArgv } from './vitest.shared.ts'
+import { loadTsconfigBaseAliases, standardDecoratorPlugin, vitestExecArgv } from './vitest.shared.ts'
 
 // Web browser lane: real host entry points, built-client interaction snapshots,
 // and replayed keyless e2e scenarios outside the unit/e2e includes. Linux PR CI
@@ -14,13 +13,14 @@ try {
 }
 
 export default defineConfig({
-  // Same resolution note as vitest.config.ts: the tsconfig.base.json paths
-  // facade has no include (match-all), so apps/web/tests resolves bare
-  // workspace imports to source like every other lane.
-  plugins: [
-    tsconfigPaths({ projects: ['./tsconfig.base.json'] }),
-    standardDecoratorPlugin(),
-  ],
+  // Same resolution note as vitest.config.ts: Vite's native tsconfigPaths
+  // handles importers covered by a project tsconfig, and loadTsconfigBaseAliases()
+  // covers Web E2E files excluded from apps/web/tsconfig.json and tsconfig.host.json.
+  plugins: [standardDecoratorPlugin()],
+  resolve: {
+    tsconfigPaths: true,
+    alias: loadTsconfigBaseAliases(),
+  },
   test: {
     execArgv: vitestExecArgv,
     include: [
