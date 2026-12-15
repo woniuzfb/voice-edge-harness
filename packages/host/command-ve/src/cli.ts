@@ -14,6 +14,7 @@ export const VE_USAGE = [
   '  /ve resume <draft_id> [instruction]',
   '  /ve audit <draft_id> [--max-rounds N] [--read-only]',
   '  /ve check <draft_id>',
+  '  /ve close <draft_id>',
   '  /ve freeze <draft_id>',
   '  /ve run impl <draft_id>',
   '  /ve run audit <draft_id> [--max-rounds N] [--read-only]',
@@ -36,6 +37,7 @@ const VE_SUBCOMMANDS: readonly VeSubcommandName[] = [
   'resume',
   'audit',
   'check',
+  'close',
   'freeze',
   'review',
   'decide',
@@ -388,7 +390,7 @@ function parseDecideArgs(rest: string): VeCliParseResult {
  * Parse a `/ve` slash command input string and enforce attachment gating.
  *
  * Only `task` and `resume` permit attachments. Bare `/ve`, `audit`, `check`,
- * `freeze`, `run`, `review`, `decide`, and `status` immediately reject attachments.
+ * `close`, `freeze`, `run`, `review`, `decide`, and `status` immediately reject attachments.
  * Reserved subcommand words inside `/ve task ...` (such as `/ve task review auth middleware`)
  * always route to `task`.
  *
@@ -476,6 +478,21 @@ export function parseVeCommand(rawInput: string, hasAttachments = false): VeCliP
         }
       }
       return { ok: true, command: { kind: 'check', draftId: rest } }
+    }
+    case 'close': {
+      if (rest.length === 0 || /\s/u.test(rest)) {
+        return {
+          ok: false,
+          error: 'Expected exactly one <draft_id> for /ve close. Usage: /ve close <draft_id>',
+        }
+      }
+      if (!isSafeDraftId(rest)) {
+        return {
+          ok: false,
+          error: `Invalid draft_id: ${rest}. Expected a single safe identifier (alphanumeric start; letters, digits, ".", "_", "-"; no ".." or path separators).`,
+        }
+      }
+      return { ok: true, command: { kind: 'close', draftId: rest } }
     }
     case 'freeze': {
       if (rest.length === 0 || /\s/u.test(rest)) {

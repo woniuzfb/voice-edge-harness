@@ -2,7 +2,9 @@ import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandInvocation } from '@deepseek-ai/dsh-commands'
+import { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   checkRepoArtifacts,
@@ -125,18 +127,21 @@ function makeValidExternalReview(overrides: Partial<ExternalReviewRecord> = {}):
 function makeFakeContext(cwd: string): Context {
   return {
     get: (name: string) => (name === 'workingDirectory' ? { get: () => cwd } : undefined),
-  } as unknown as Context
+  } as never
 }
 
 function makeFakeInvocation(rawInput: string, cwd: string): CommandInvocation {
+  const agent: Agent = {
+    session: { header: { cwd } },
+    followup: vi.fn(),
+  } as never
   return {
+    commandId: CommandId('cmd-ve-validation-test'),
+    agent,
     rawInput,
     attachments: [],
-    agent: {
-      session: { header: { cwd } },
-      followup: vi.fn(),
-    },
-  } as unknown as CommandInvocation
+    signal: new AbortController().signal,
+  }
 }
 
 afterEach(async () => {

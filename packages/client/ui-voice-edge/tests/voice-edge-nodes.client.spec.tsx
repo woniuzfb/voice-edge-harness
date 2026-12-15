@@ -9,7 +9,7 @@
 import { cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 import type {
-  ChatConversationViewNode, ChatSnapshot,
+  ChatConversationViewNode, ChatNode, ChatNodeOwnerProps, ChatSnapshot,
 } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {
   SessionLiveEventEntry,
@@ -23,6 +23,7 @@ import { makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {} from '@deepseek-ai/dsh-voice-edge/types'
 import { chatViewDefinition } from '@deepseek-ai/dsh-client-ui-chat/src/client/conversation-nodes/chat-snapshot-builder.ts'
+import type {} from '../src/client/index.ts'
 import {
   voiceEdgeAssistantDefinition, voiceEdgeToolDefinition, voiceEdgeUserDefinition,
 } from '../src/client/definitions.ts'
@@ -72,6 +73,40 @@ function snapshot(entries: readonly SessionLiveEventEntry[], hasMore = false): C
 
 function nodesOf(value: ChatSnapshot, kind: string): ChatConversationViewNode[] {
   return [...value.nodes.values()].filter(candidate => candidate.kind === kind)
+}
+
+type VoiceEdgeUserViewProps = Parameters<typeof VoiceEdgeUserView>[0]
+type VoiceEdgeAssistantViewProps = Parameters<typeof VoiceEdgeAssistantView>[0]
+type VoiceEdgeToolViewProps = Parameters<typeof VoiceEdgeToolView>[0]
+type ChatNodeBaseProps = Omit<VoiceEdgeUserViewProps, 'node' | 't'>
+type UnusedFrameworkProps = Omit<
+  ChatNodeBaseProps,
+  keyof ChatNodeOwnerProps | 'useTurnData' | 'useDisclosure' | 'useGroupAction'
+>
+
+const UNUSED_FRAMEWORK_PROPS: UnusedFrameworkProps = {} as never
+
+const UNUSED_CHAT_NODE_BASE: ChatNodeBaseProps = {
+  ...UNUSED_FRAMEWORK_PROPS,
+  openFile: () => {},
+  inspectCall: undefined,
+  forkAt: () => {},
+  loadImage: () => Promise.resolve(''),
+  useTurnData: () => undefined,
+  useDisclosure: () => ({ expanded: false, setExpanded: () => {}, toggle: () => {} }),
+  useGroupAction: () => ({ current: null }),
+}
+
+function makeNodeProps(node: VoiceEdgeUserViewProps['node'], t: VoiceEdgeUserViewProps['t']): VoiceEdgeUserViewProps
+function makeNodeProps(node: VoiceEdgeAssistantViewProps['node'], t: VoiceEdgeAssistantViewProps['t']): VoiceEdgeAssistantViewProps
+function makeNodeProps(node: VoiceEdgeToolViewProps['node'], t: VoiceEdgeToolViewProps['t']): VoiceEdgeToolViewProps
+function makeNodeProps(
+  node: VoiceEdgeUserViewProps['node'] | VoiceEdgeAssistantViewProps['node'] | VoiceEdgeToolViewProps['node'],
+  t: VoiceEdgeUserViewProps['t'],
+): VoiceEdgeUserViewProps | VoiceEdgeAssistantViewProps | VoiceEdgeToolViewProps {
+  if (node.kind === 'voice-edge-user') return { ...UNUSED_CHAT_NODE_BASE, node, t }
+  if (node.kind === 'voice-edge-assistant') return { ...UNUSED_CHAT_NODE_BASE, node, t }
+  return { ...UNUSED_CHAT_NODE_BASE, node, t }
 }
 
 /** One full mirrored turn: sync, tool-calling step, tool pair, final step, finish. */
@@ -173,18 +208,21 @@ describe('voice-edge mirror conversation nodes', () => {
   it('renders the mirrored user bubble as literal text with its re-embedded inline image', () => {
     const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA'
     const t = makeTranslate(zh, commonZh)
-    const props = {
-      node: {
-        key: 'voice-edge-user:sync-3',
-        data: {
-          seq: 3,
-          time: 1,
-          model: 'LLM:m365-x',
-          text: `# 不是标题\n**加粗**也保留\n\n看这张图\n\n![image-1.png](${image})`,
-        },
+    const props = makeNodeProps({
+      key: 'voice-edge-user:sync-3',
+      id: 'sync-3',
+      kind: 'voice-edge-user',
+      target: 'chat',
+      anchorSeq: 3,
+      location: { kind: 'unresolved' },
+      visibility: 'visible',
+      data: {
+        seq: 3,
+        time: 1,
+        model: 'LLM:m365-x',
+        text: `# 不是标题\n**加粗**也保留\n\n看这张图\n\n![image-1.png](${image})`,
       },
-      t,
-    } as unknown as Parameters<typeof VoiceEdgeUserView>[0]
+    }, t)
     const { container } = render(<VoiceEdgeUserView {...props} />)
 
     // The user's markdown syntax renders as typed — no heading, no bold.
@@ -205,13 +243,16 @@ describe('voice-edge mirror conversation nodes', () => {
   it('renders a truncated mirror image as its alt text without leaking the payload', () => {
     const truncated = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgA'
     const t = makeTranslate(zh, commonZh)
-    const props = {
-      node: {
-        key: 'voice-edge-user:sync-3',
-        data: { seq: 3, time: 1, model: 'LLM:m365-x', text: `![被截断的图](${truncated})` },
-      },
-      t,
-    } as unknown as Parameters<typeof VoiceEdgeUserView>[0]
+    const props = makeNodeProps({
+      key: 'voice-edge-user:sync-3',
+      id: 'sync-3',
+      kind: 'voice-edge-user',
+      target: 'chat',
+      anchorSeq: 3,
+      location: { kind: 'unresolved' },
+      visibility: 'visible',
+      data: { seq: 3, time: 1, model: 'LLM:m365-x', text: `![被截断的图](${truncated})` },
+    }, t)
     const { container } = render(<VoiceEdgeUserView {...props} />)
 
     expect(container.querySelector('img')).toBeNull()
@@ -224,13 +265,16 @@ describe('voice-edge mirror conversation nodes', () => {
     const truncated = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgA'
     const text = `![生成的图片](${complete})\n\nand a cut one: ![被截断的图](${truncated})`
     const t = makeTranslate(zh, commonZh)
-    const props = {
-      node: {
-        key: 'voice-edge-assistant:model-event-4',
-        data: { seq: 4, time: 1, text, reasoning: '', finishReason: 'stop' },
-      },
-      t,
-    } as unknown as Parameters<typeof VoiceEdgeAssistantView>[0]
+    const props = makeNodeProps({
+      key: 'voice-edge-assistant:model-event-4',
+      id: 'model-event-4',
+      kind: 'voice-edge-assistant',
+      target: 'chat',
+      anchorSeq: 4,
+      location: { kind: 'unresolved' },
+      visibility: 'visible',
+      data: { seq: 4, time: 1, text, reasoning: '', finishReason: 'stop' },
+    }, t)
     const { container } = render(<VoiceEdgeAssistantView {...props} />)
 
     const images = [...container.querySelectorAll('img')]
@@ -253,11 +297,9 @@ describe('voice-edge mirror conversation nodes', () => {
     ])
     const row = nodesOf(value, 'voice-edge-tool')[0]
     expect(row).toBeDefined()
+    if (row === undefined) throw new Error('expected voice-edge-tool node')
     const t = makeTranslate(zh, commonZh)
-    const props = {
-      node: { key: 'voice-edge-tool:call-1', data: row?.data },
-      t,
-    } as unknown as Parameters<typeof VoiceEdgeToolView>[0]
+    const props = makeNodeProps(row as ChatNode<'voice-edge-tool'>, t)
     const { container } = render(<VoiceEdgeToolView {...props} />)
     expect(container.textContent).toContain('bash')
     expect(container.textContent).toContain(zh['tool.failed'])

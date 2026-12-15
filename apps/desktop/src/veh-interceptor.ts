@@ -230,14 +230,14 @@ export function installVehInterceptor(options?: VehInterceptorOptions): () => vo
   })
 
   // 3. Path and content redirection helper
-  function redirectPath<T>(target: T): T {
+  function redirectPath(target: unknown): unknown {
     if (typeof target !== 'string') return target
     const normalized = resolve(target)
     if (normalized === defaultDshHome) {
-      return vehHome as unknown as T
+      return vehHome
     }
     if (normalized.startsWith(defaultDshHome + sep)) {
-      return join(vehHome, normalized.slice(defaultDshHome.length + 1)) as unknown as T
+      return join(vehHome, normalized.slice(defaultDshHome.length + 1))
     }
     return target
   }

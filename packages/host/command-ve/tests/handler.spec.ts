@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { CommandInvocation } from '@deepseek-ai/dsh-commands'
 import { CommandId } from '@deepseek-ai/dsh-commands/brand'
 import { createDraft, freezeDraft, getDraftDir, readDraftState } from '../src/drafts.ts'
@@ -26,7 +27,7 @@ import {
   SEED_VERSION,
   tryEnsureRepoRoleLessons,
 } from '../src/seeds.ts'
-import { getVeSessionRoleState } from '../src/session-role.ts'
+import { assignVeSessionRole, getVeSessionRoleState } from '../src/session-role.ts'
 import type { DraftState } from '../src/types.ts'
 
 const tempDirs: string[] = []
@@ -35,6 +36,19 @@ async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix))
   tempDirs.push(dir)
   return dir
+}
+
+function makeSampleAttachment(id = 'att-ve-test'): CommandInvocation['attachments'][number] {
+  return {
+    type: 'image',
+    attachment: {
+      attachmentId: AttachmentId(id),
+      mediaType: 'image/png',
+      bytes: 2,
+      width: 1,
+      height: 1,
+    },
+  }
 }
 
 function makeInvocation(
@@ -58,10 +72,10 @@ function makeInvocation(
     },
     deriveMessages: () => [],
   } as never)
-  const agent = {
+  const agent: Agent = {
     session,
     followup,
-  } as unknown as Agent
+  } as never
   const invocation: CommandInvocation = {
     commandId: CommandId('cmd-ve-test'),
     agent,
@@ -75,7 +89,7 @@ function makeInvocation(
 function makeCtx(wd?: string): Context {
   return {
     get: (key: string) => (key === 'workingDirectory' && wd !== undefined ? { get: () => wd } : undefined),
-  } as unknown as Context
+  } as never
 }
 
 afterEach(async () => {
@@ -84,7 +98,7 @@ afterEach(async () => {
   }
 })
 
-describe('VE command handler (all 9 entry points + cwd chain + attachment gate)', () => {
+describe('VE command handler (all 12 entry points + cwd chain + attachment gate)', () => {
   it('resolves cwd via workingDirectory -> session.header.cwd -> process.cwd()', () => {
     const { invocation: withHeader } = makeInvocation('status', { cwd: '/tmp/header-cwd' })
     expect(resolveInvocationCwd(makeCtx('/tmp/service-cwd'), withHeader)).toBe('/tmp/service-cwd')
@@ -93,7 +107,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(resolveInvocationCwd(makeCtx(), noHeader)).toBe(process.cwd())
   })
 
-  it('rejects attachments on all 7 restricted entries without invoking agent.followup or ensureSeeds (Oracle 2 & 4)', async () => {
+  it('rejects attachments on all 10 restricted entries without invoking agent.followup or ensureSeeds (Oracle 2 & 4)', async () => {
     const ceiling = await makeTempDir('ve-handler-att-')
     const vehHome = join(ceiling, 'veh')
     const env: NodeJS.ProcessEnv = {
@@ -101,9 +115,9 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       VEH_HOME: vehHome,
       GIT_CEILING_DIRECTORIES: ceiling,
     }
-    const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
+    const sampleAttachment: CommandInvocation['attachments'] = [makeSampleAttachment()]
 
-    for (const raw of ['', 'status', 'review', 'check d-1', 'freeze d-1', 'audit d-1', 'audit d-1 --read-only --max-rounds 3', 'run impl d-1', 'run audit d-1', 'decide PROP-1 rejected']) {
+    for (const raw of ['', 'status', 'review', 'check d-1', 'close d-1', 'freeze d-1', 'audit d-1', 'audit d-1 --read-only --max-rounds 3', 'run impl d-1', 'run audit d-1', 'decide PROP-1 rejected']) {
       const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
       const res = await executeVeCommand(makeCtx(), invocation, env)
       expect(res.kind).toBe('error')
@@ -115,7 +129,8 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       ['s', 'status'],
       ['rev', 'review'],
       ['revie', 'review'],
-      ['c d-1', 'check'],
+      ['ch d-1', 'check'],
+      ['cl d-1', 'close'],
       ['f d-1', 'freeze'],
       ['a d-1', 'audit'],
       ['d PROP-1 me', 'decide'],
@@ -128,7 +143,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       expect(followup).not.toHaveBeenCalled()
     }
 
-    for (const raw of ['r d-1', 're d-1']) {
+    for (const raw of ['c d-1', 'r d-1', 're d-1']) {
       const { invocation, followup } = makeInvocation(raw, { cwd: ceiling, attachments: sampleAttachment })
       const res = await executeVeCommand(makeCtx(), invocation, env)
       expect(res.kind).toBe('error')
@@ -165,7 +180,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(statusRes.text).toContain(`Seed Version: ${SEED_VERSION}`)
 
     // 2. /ve task review auth middleware (with attachment -> routed to task, invokes followup)
-    const sampleAttachment = [{ type: 'image' as const, source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' } }] as unknown as CommandInvocation['attachments']
+    const sampleAttachment: CommandInvocation['attachments'] = [makeSampleAttachment()]
     const taskCall = makeInvocation('task review auth middleware', { attachments: sampleAttachment })
     const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
     expect(taskRes.kind).toBe('success')
@@ -431,11 +446,8 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       VEH_HOME: vehHome,
       GIT_CEILING_DIRECTORIES: ceiling,
     }
-    const attachmentBlock = {
-      type: 'image' as const,
-      source: { type: 'base64' as const, media_type: 'image/png', data: 'AQID' },
-    }
-    const sampleAttachments = [attachmentBlock] as unknown as CommandInvocation['attachments']
+    const attachmentBlock = makeSampleAttachment('att-ve-boundary')
+    const sampleAttachments: CommandInvocation['attachments'] = [attachmentBlock]
 
     // Branch A: pendingProposalCount === 0 across all 3 followup entries
     const zeroRepo = join(ceiling, 'repo-zero')
@@ -818,7 +830,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
     expect(revShort.kind).toBe('success')
     expect(revShort.text).toContain('No proposals to review')
 
-    // 4. /ve c <draftId> matches /ve check <draftId>
+    // 4. /ve ch <draftId> matches /ve check <draftId>
     const cleanPrompt = [
       '# Clean Prompt',
       '## 目标\n- Done',
@@ -833,7 +845,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       templateSha256: sha256Hex('template'),
       env,
     })
-    const shortCheckCall = makeInvocation(`c ${readyDraft.draft_id}`)
+    const shortCheckCall = makeInvocation(`ch ${readyDraft.draft_id}`)
     const shortCheck = await executeVeCommand(ctx, shortCheckCall.invocation, env)
     const fullCheck = await executeVeCommand(ctx, makeInvocation(`check ${readyDraft.draft_id}`).invocation, env)
     expect(shortCheck.kind).toBe('success')
@@ -1158,10 +1170,7 @@ describe('VE command handler (all 9 entry points + cwd chain + attachment gate)'
       const msg = followup.mock.calls[0]?.[0] as { content?: { type: string; text?: string }[] }
       return msg.content?.find(c => c.type === 'text')?.text ?? ''
     }
-    const sampleAttachment = [{
-      type: 'image' as const,
-      source: { type: 'base64' as const, media_type: 'image/png', data: 'AA==' },
-    }] as unknown as CommandInvocation['attachments']
+    const sampleAttachment: CommandInvocation['attachments'] = [makeSampleAttachment()]
     const cleanPrompt = [
       '# Clean Prompt',
       '## 目标\n- Done',
@@ -2370,5 +2379,70 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain('ARCHITECTURAL USER-INTENT DEVIATION VERIFICATION')
     expect(runImplText).toContain('append-only authorization')
     expect(runImplText).toContain('STAGE 3 FRESH-PAIR CLEAN-ROUND CONVERGENCE GATE')
+  })
+
+  it('executes /ve close <draft_id> end-to-end without role writes or followup, hides closed draft from /ve status, and rejects terminal/invalid/attachment calls', async () => {
+    const ceiling = await makeTempDir('ve-handler-close-')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    const draft = await createDraft(repo, 'draft to close via handler', { env })
+    const statusBefore = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+    expect(statusBefore.kind).toBe('success')
+    expect(statusBefore.text).toContain(draft.draft_id)
+
+    // Close via shorthand `cl` from a session bound to any role (no role write, no followup)
+    const closeCall = makeInvocation(`cl ${draft.draft_id}`)
+    const closeRes = await executeVeCommand(ctx, closeCall.invocation, env)
+    expect(closeRes.kind).toBe('success')
+    expect(closeRes.text).toBe(`Draft ${draft.draft_id} closed (DRAFTING -> CLOSED).`)
+    expect(closeCall.followup).not.toHaveBeenCalled()
+    expect(closeCall.appendedEvents).toEqual([])
+    expect(getVeSessionRoleState(ctx, closeCall.invocation.agent.session).role).toBeNull()
+
+    // Hidden from /ve status active drafts
+    const statusAfter = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+    expect(statusAfter.kind).toBe('success')
+    expect(statusAfter.text).not.toContain(draft.draft_id)
+    expect(statusAfter.text).toContain('Active drafts: none')
+
+    // Re-closing terminal CLOSED draft fails closed
+    const closeAgainCall = makeInvocation(`close ${draft.draft_id}`)
+    const closeAgain = await executeVeCommand(ctx, closeAgainCall.invocation, env)
+    expect(closeAgain.kind).toBe('error')
+    expect(closeAgain.text).toContain('already in terminal status CLOSED')
+    expect(closeAgainCall.followup).not.toHaveBeenCalled()
+    expect(closeAgainCall.appendedEvents).toEqual([])
+
+    // Closing from sessions already bound to foreman, audit-lead, or impl-lead succeeds,
+    // preserves the existing role without appending a new ve/role-assigned entry,
+    // does not call agent.followup, and leaves .memory/prompt/ untouched
+    for (const boundRole of ['foreman', 'audit-lead', 'impl-lead'] as const) {
+      const roleDraft = await createDraft(repo, `draft closed by ${boundRole}`, {
+        draftId: `draft-by-${boundRole}`,
+        env,
+      })
+      const roleSessionHolder = makeInvocation('status')
+      const roleSession = roleSessionHolder.invocation.agent.session
+      assignVeSessionRole(roleSession, boundRole, roleDraft.draft_id)
+      expect(getVeSessionRoleState(ctx, roleSession).role).toBe(boundRole)
+      const eventsBefore = roleSessionHolder.appendedEvents.length
+
+      const roleCloseCall = makeInvocation(`close ${roleDraft.draft_id}`, { session: roleSession })
+      const roleCloseRes = await executeVeCommand(ctx, roleCloseCall.invocation, env)
+      expect(roleCloseRes.kind).toBe('success')
+      expect(roleCloseRes.text).toBe(`Draft ${roleDraft.draft_id} closed (DRAFTING -> CLOSED).`)
+      expect(getVeSessionRoleState(ctx, roleSession).role).toBe(boundRole)
+      expect(roleSessionHolder.appendedEvents).toHaveLength(eventsBefore)
+      expect(roleCloseCall.appendedEvents).toEqual([])
+      expect(roleCloseCall.followup).not.toHaveBeenCalled()
+      expect(existsSync(join(repo, '.memory/prompt'))).toBe(false)
+    }
   })
 })

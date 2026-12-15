@@ -10,6 +10,7 @@ export type VeSubcommandName =
   | 'resume'
   | 'audit'
   | 'check'
+  | 'close'
   | 'freeze'
   | 'review'
   | 'decide'
@@ -22,7 +23,7 @@ export type VeDecisionKind = 'merged_global' | 'local_only' | 'rejected' | 'defe
 /** Allowed target modes for `/ve run <impl|audit>`. */
 export type VeRunMode = 'impl' | 'audit'
 
-/** Parsed representation of any `/ve` invocation (bare + 9 named subcommands). */
+/** Parsed representation of any `/ve` invocation (bare + 10 named subcommands). */
 export type ParsedVeCommand =
   | { readonly kind: 'bare' }
   | { readonly kind: 'task'; readonly requirement?: string }
@@ -34,6 +35,7 @@ export type ParsedVeCommand =
     readonly maxRounds: number
   }
   | { readonly kind: 'check'; readonly draftId: string }
+  | { readonly kind: 'close'; readonly draftId: string }
   | { readonly kind: 'freeze'; readonly draftId: string }
   | { readonly kind: 'run'; readonly mode: 'impl'; readonly draftId: string }
   | {
@@ -882,6 +884,19 @@ export type FrozenDraftForRunResult =
      * block, original separator newline(s), and byte-exact `canonicalBody`.
      */
     readonly executablePrompt: string
+  }
+  | {
+    readonly ok: false
+    readonly error: string
+  }
+
+/** Result of closing a mutable foreman draft (`/ve close`). */
+export type CloseDraftResult =
+  | {
+    readonly ok: true
+    readonly draftId: string
+    readonly previousStatus: DraftStatus
+    readonly state: DraftState
   }
   | {
     readonly ok: false

@@ -7,7 +7,7 @@ import { validateRunManifest } from '../src/schemas.ts'
 import { SEED_VERSION } from '../src/seeds.ts'
 import { buildVeRoleSystemPromptSection } from '../src/session-role.ts'
 import { validateManifestTransition } from '../src/state-machine.ts'
-import type { ArtifactValidationIssue, ManifestDualReviewRecord, ManifestTransitionInput } from '../src/types.ts'
+import type { ArtifactValidationIssue, ManifestDualReviewRecord, ManifestTransitionInput, SubagentFailureGuard, WorkflowStageId } from '../src/types.ts'
 
 const SHA = 'a'.repeat(64)
 const tempDirs: string[] = []
@@ -1505,7 +1505,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     return { degradedDir, reportDir }
   }
 
-  function makeTrippedGuard(haltedAtStage: string): Record<string, unknown> {
+  function makeTrippedGuard(haltedAtStage: WorkflowStageId): SubagentFailureGuard {
     return {
       consecutive_failures: 2,
       threshold: 2,
@@ -1520,30 +1520,67 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     }
   }
 
-  function makeFullStageManifest(runId: string, overrides?: Record<string, unknown>): Record<string, unknown> {
+  type FullStageManifestOverrides = Partial<
+    Omit<ManifestTransitionInput, 'attempts' | 'comparisons'> & {
+      readonly dual_reviews?: readonly ManifestDualReviewRecord[]
+      readonly attempts?: readonly (NonNullable<ManifestTransitionInput['attempts']>[number] & Record<string, unknown>)[]
+      readonly comparisons?: readonly (ManifestTransitionInput['comparisons'][number] & Record<string, unknown>)[]
+    }
+  >
+
+  function makeFullStageManifest(runId: string, overrides?: FullStageManifestOverrides) {
     return {
-      ...makeValidManifest({
-        run_id: runId,
-        lifecycle_state: 'finalized',
-        final_outcome: 'PASS',
-        selected_candidate: 'A',
-        selected_attempt_id: 'att-a1',
-        status: {
-          implementation_status: 'LOCAL_PASS',
-          runtime_verification: 'PASS',
-          ci_verification: 'NOT_REQUESTED',
-          comparison_status: 'VALID',
+      schema_version: 2 as const,
+      run_id: runId,
+      repo_root: '/tmp/demo',
+      draft_id: '2026-12-03_0001_draft',
+      task_prompt: '.memory/prompt/2026-12-03_0001_draft.md',
+      task_prompt_sha256: SHA,
+      lifecycle_state: 'finalized' as const,
+      status: {
+        implementation_status: 'LOCAL_PASS' as const,
+        runtime_verification: 'PASS' as const,
+        ci_verification: 'NOT_REQUESTED' as const,
+        comparison_status: 'VALID' as const,
+      },
+      final_outcome: 'PASS' as const,
+      selected_candidate: 'A' as const,
+      selected_attempt_id: 'att-a1' as string | null,
+      base_head: 'deadbeef',
+      stage0_tmp_dir: '/tmp/stage0',
+      base_tree_hash_algorithm: 'sha256-sorted-relpath-type-mode-hash' as const,
+      base_a_tree_manifest_sha256: SHA,
+      base_b_tree_manifest_sha256: SHA,
+      frozen_contracts: {
+        task_contract_sha256: SHA,
+        effective_lessons_sha256: SHA,
+        compare_template_source: '~/.veh/ve/templates/compare-team-vs-degraded.template.md',
+        compare_template_sha256: SHA,
+      },
+      runtime_meta: { agents: [] },
+      attempts: [{
+        attempt_id: 'att-a1',
+        candidate: 'A' as const,
+        parent_attempt_id: null,
+        tree_sha256: SHA,
+        pre_pass_report: null,
+        changes: [{ op: 'modify', path: 'src/a.ts', entry_type: 'file', mode: '0644', size_bytes: 10, sha256: SHA }],
+      }] as NonNullable<FullStageManifestOverrides['attempts']>,
+      comparisons: [{
+        comparison_id: 'cmp-1',
+        verdict: 'ADOPT_A' as const,
+        evidence_gap: false,
+      }] as NonNullable<FullStageManifestOverrides['comparisons']>,
+      verifications: [],
+      applied_lessons: [
+        {
+          namespaced_id: 'global:L-001',
+          ring: '02',
+          origin_sha256: SHA,
+          outcome: 'EFFECTIVE' as const,
         },
-        attempts: [{
-          attempt_id: 'att-a1',
-          candidate: 'A',
-          parent_attempt_id: null,
-          tree_sha256: SHA,
-          pre_pass_report: null,
-          changes: [{ op: 'modify', path: 'src/a.ts', entry_type: 'file', mode: '0644', size_bytes: 10, sha256: SHA }],
-        }],
-        comparisons: [{ comparison_id: 'cmp-1', verdict: 'ADOPT_A', evidence_gap: false }],
-      }),
+      ],
+      new_proposal_ids: [] as readonly string[],
       dual_reviews: [
         {
           review_round_id: 'dr-m1',
@@ -1599,7 +1636,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           cross_exam_completed: false,
           report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md`,
         },
-      ],
+      ] as readonly ManifestDualReviewRecord[],
       stage_gates: [
         { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
         { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
@@ -1607,7 +1644,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
         { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
         { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:05:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
-      ],
+      ] as NonNullable<ManifestTransitionInput['stage_gates']>,
       ...overrides,
     }
   }
@@ -1641,7 +1678,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '02_team_pre_pass.md': substantive,
     }, manifest)
 
-    const tr = validateManifestTransition(manifest as unknown as ManifestTransitionInput)
+    const tr = validateManifestTransition(manifest)
     expect(tr.valid).toBe(false)
     if (!tr.valid) {
       expect(tr.reason).toContain('SUBAGENT_FAILURE_HALT_STAGE_SKIP_FORBIDDEN')
@@ -1725,7 +1762,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         subagent_failure_guard: guard,
       })
       expect(validateRunManifest(manifest, 'manifest.json').ok).toBe(true)
-      const tr = validateManifestTransition(manifest as unknown as ManifestTransitionInput)
+      const tr = validateManifestTransition(manifest)
       expect(tr.valid).toBe(false)
       if (!tr.valid) {
         expect(tr.reason).toContain('SUBAGENT_FAILURE_HALT_FINALIZE_FORBIDDEN')
@@ -2279,7 +2316,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [], dual_review_ids: ['dr-s4'] },
       ],
     })
-    const tr = validateManifestTransition(gapManifest as unknown as ManifestTransitionInput)
+    const tr = validateManifestTransition(gapManifest)
     expect(tr.valid).toBe(false)
     if (!tr.valid) {
       expect(tr.reason).toContain('STAGE_GATE_SEQUENCE_GAP')
@@ -2316,7 +2353,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
       ],
     })
-    const tr = validateManifestTransition(manifest as unknown as ManifestTransitionInput)
+    const tr = validateManifestTransition(manifest)
     expect(tr.valid).toBe(false)
     if (!tr.valid) {
       expect(tr.reason).toContain('STAGE_GATE_PROGRESSED_AFTER_FAILURE')
@@ -2342,7 +2379,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
       ],
     })
-    const trPassRework = validateManifestTransition(passReworkFailed as unknown as ManifestTransitionInput)
+    const trPassRework = validateManifestTransition(passReworkFailed)
     expect(trPassRework.valid).toBe(false)
     if (!trPassRework.valid) {
       expect(trPassRework.reason).toContain('STAGE_GATE_PROGRESSED_AFTER_FAILURE')
@@ -2382,7 +2419,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
       ],
     })
-    const trLocalRework = validateManifestTransition(localReworkFailed as unknown as ManifestTransitionInput)
+    const trLocalRework = validateManifestTransition(localReworkFailed)
     expect(trLocalRework.valid).toBe(false)
     if (!trLocalRework.valid) {
       expect(trLocalRework.reason).toContain('STAGE_GATE_PROGRESSED_AFTER_FAILURE')
@@ -2644,7 +2681,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         { attempt_id: 'att-b1', candidate: 'B', parent_attempt_id: null, tree_sha256: SHA, pre_pass_report: null, changes: [] },
       ],
     })
-    const tr = validateManifestTransition(manifest as unknown as ManifestTransitionInput)
+    const tr = validateManifestTransition(manifest)
     expect(tr.valid).toBe(false)
     if (!tr.valid) {
       expect(tr.reason).toContain('MANIFEST_SELECTED_ATTEMPT_MISMATCH')
@@ -2668,8 +2705,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     expect(res.issues).toEqual([])
   })
 
-  it('ADV-11: SEED_VERSION is 2.28.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
-    expect(SEED_VERSION).toBe('2.28.0')
+  it('ADV-11: SEED_VERSION is 2.29.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
+    expect(SEED_VERSION).toBe('2.29.0')
     for (const role of ['foreman', 'impl-lead', 'audit-lead'] as const) {
       const content = await readFile(join(process.cwd(), 'packages/host/command-ve/src/seeds/roles', role, 'lessons.md'))
       expect(content.byteLength).toBeLessThan(9216)
@@ -2797,7 +2834,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     }, manifest)
 
     expect(validateRunManifest(manifest, 'manifest.json').ok).toBe(true)
-    expect(validateManifestTransition(manifest as unknown as ManifestTransitionInput).valid).toBe(true)
+    expect(validateManifestTransition(manifest).valid).toBe(true)
     const res = await checkRepoArtifacts(repo)
     expect(res.ok).toBe(true)
     expect(res.issues).toEqual([])

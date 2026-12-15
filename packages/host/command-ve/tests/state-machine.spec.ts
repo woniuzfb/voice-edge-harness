@@ -346,9 +346,9 @@ describe('Static schemas and state machine (Oracle 5)', () => {
     expect(appliedItems?.required).toEqual(['namespaced_id', 'ring', 'origin_sha256', 'outcome'])
     expect(appliedItems?.properties?.outcome?.enum).toEqual(['NOT_APPLICABLE', 'EFFECTIVE', 'INEFFECTIVE', 'HARMFUL'])
 
-    expect(validateManifestTransition(null as unknown as RunManifest)).toMatchObject({ valid: false })
-    expect(validateManifestTransition({ status: null, comparisons: [] } as unknown as RunManifest)).toMatchObject({ valid: false })
-    expect(validateManifestTransition({ status: {}, comparisons: 'bad' } as unknown as RunManifest)).toMatchObject({ valid: false })
+    expect(validateManifestTransition(null as never)).toMatchObject({ valid: false })
+    expect(validateManifestTransition({ status: null, comparisons: [] } as never)).toMatchObject({ valid: false })
+    expect(validateManifestTransition({ status: {}, comparisons: 'bad' } as never)).toMatchObject({ valid: false })
 
     expect(validateManifestTransition(makeManifest())).toEqual({
       valid: true,

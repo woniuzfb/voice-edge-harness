@@ -1709,12 +1709,12 @@ describe('voice-edge bridge over a real Loader composition', () => {
 })
 
 /** Build a minimal UserMessage carrying a custom source kind for inbox tests. */
-function makeInboxMessage(id: string, kind: string): UserMessage {
+function makeInboxMessage(id: string, kind: 'user' | 'subagent-settled'): UserMessage {
   return {
     id: MessageId(id),
     role: 'user',
     content: [{ type: 'text', text: `msg:${id}` }],
-    source: { kind } as unknown as UserMessage['source'],
+    source: kind === 'user' ? { kind: 'user' } : ({ kind: 'subagent-settled' } as never),
   }
 }
 

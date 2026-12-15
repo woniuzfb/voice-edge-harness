@@ -281,7 +281,9 @@ describe('unambiguous prefix shorthand resolution', () => {
       ok: true,
       command: { kind: 'audit', draftId: 'd-1', readOnly: true, maxRounds: 2 },
     })
-    expect(parseVeCommand('c d-1')).toEqual({ ok: true, command: { kind: 'check', draftId: 'd-1' } })
+    expect(parseVeCommand('ch d-1')).toEqual({ ok: true, command: { kind: 'check', draftId: 'd-1' } })
+    expect(parseVeCommand('cl d-1')).toEqual({ ok: true, command: { kind: 'close', draftId: 'd-1' } })
+    expect(parseVeCommand('close d-1')).toEqual({ ok: true, command: { kind: 'close', draftId: 'd-1' } })
     expect(parseVeCommand('f d-1')).toEqual({ ok: true, command: { kind: 'freeze', draftId: 'd-1' } })
     expect(parseVeCommand('s')).toEqual({ ok: true, command: { kind: 'status' } })
     expect(parseVeCommand('res d-1')).toEqual({ ok: true, command: { kind: 'resume', draftId: 'd-1' } })
@@ -307,8 +309,10 @@ describe('unambiguous prefix shorthand resolution', () => {
     })
   })
 
-  it('BUG_REPRO (Oracle 1): fails closed on ambiguous level-1 subcommand prefixes (r -> resume, review, run; re -> resume, review) and rejects removed revise', () => {
+  it('BUG_REPRO (Oracle 1): fails closed on ambiguous level-1 subcommand prefixes (c -> check, close; r -> resume, review, run; re -> resume, review) and rejects removed revise', () => {
     for (const [input, expected] of [
+      ['c d-1', 'Ambiguous /ve subcommand "c": matches check, close.'],
+      ['C d-1', 'Ambiguous /ve subcommand "C": matches check, close.'],
       ['r', 'Ambiguous /ve subcommand "r": matches resume, review, run.'],
       ['re', 'Ambiguous /ve subcommand "re": matches resume, review.'],
       ['RE', 'Ambiguous /ve subcommand "RE": matches resume, review.'],
@@ -400,7 +404,9 @@ describe('unambiguous prefix shorthand resolution', () => {
       ['d PROP-01 me', 'decide'],
       ['s', 'status'],
       ['f d-1', 'freeze'],
-      ['c d-1', 'check'],
+      ['ch d-1', 'check'],
+      ['cl d-1', 'close'],
+      ['close d-1', 'close'],
       ['a d-1', 'audit'],
       ['rev', 'review'],
       ['revie', 'review'],
@@ -415,6 +421,10 @@ describe('unambiguous prefix shorthand resolution', () => {
       }
     }
 
+    expect(parseVeCommand('c d-1', true)).toEqual({
+      ok: false,
+      error: 'Ambiguous /ve subcommand "c": matches check, close.',
+    })
     expect(parseVeCommand('r d-1', true)).toEqual({
       ok: false,
       error: 'Ambiguous /ve subcommand "r": matches resume, review, run.',
@@ -448,7 +458,9 @@ describe('unambiguous prefix shorthand resolution', () => {
       'res ../escape',
       'res ../escape note',
       'a ../escape',
-      'c ../escape',
+      'ch ../escape',
+      'cl ../escape',
+      'close ../escape',
       'f ../escape',
       'ru i ../escape',
       'ru a ../escape',
@@ -564,6 +576,24 @@ describe('/ve audit, /ve resume & /ve run impl|audit user CLI boundary (Oracle 1
     expect(parseVeCommand('run audit 2026-12-08_demo', true)).toEqual({
       ok: false,
       error: 'Attachments are not allowed for /ve run. Only /ve task and /ve resume accept attachments.',
+    })
+  })
+
+  it('parses /ve close <draft_id>, enforces exact arity and safe draft_id, and lists it in VE_USAGE', () => {
+    expect(VE_USAGE).toContain('  /ve close <draft_id>')
+    expect(parseVeCommand('close d-1')).toEqual({ ok: true, command: { kind: 'close', draftId: 'd-1' } })
+    expect(parseVeCommand('cl d-1')).toEqual({ ok: true, command: { kind: 'close', draftId: 'd-1' } })
+    expect(parseVeCommand('close')).toEqual({
+      ok: false,
+      error: 'Expected exactly one <draft_id> for /ve close. Usage: /ve close <draft_id>',
+    })
+    expect(parseVeCommand('close d-1 extra')).toEqual({
+      ok: false,
+      error: 'Expected exactly one <draft_id> for /ve close. Usage: /ve close <draft_id>',
+    })
+    expect(parseVeCommand('close ../escape')).toEqual({
+      ok: false,
+      error: 'Invalid draft_id: ../escape. Expected a single safe identifier (alphanumeric start; letters, digits, ".", "_", "-"; no ".." or path separators).',
     })
   })
 })

@@ -6,23 +6,35 @@
  */
 
 import type {
+  BasisOverrideAck,
+  BasisStatus,
   CandidateKind,
   ComparisonStatus,
   DecisionJournalEntry,
+  DecisionJournalStage,
   DeferredProposalEntry,
   DraftState,
+  DraftStatus,
   DualReviewMode,
   DualReviewPhase,
+  ExternalReviewAuditMode,
+  ExternalReviewKind,
   ExternalReviewRecord,
+  ExternalReviewStopReason,
   FinalOutcome,
   ImplementationStatus,
   LessonOutcome,
+  LessonStatEntry,
   LessonStatsFile,
   ManifestAppliedLesson,
   ManifestDualReviewRecord,
   ManifestStageGateRecord,
   ProposalRecord,
   ReviewedProposalEntry,
+  ReviewFinding,
+  ReviewFindingStatus,
+  ReviewSeverity,
+  ReviewVerdict,
   RunManifest,
   SeedMetaFile,
   SmallScopeExemptionEvidence,
@@ -30,8 +42,10 @@ import type {
   SubagentFailureGuard,
   SubagentFailureToolName,
   ValidatedRunManifest,
+  VeDecisionKind,
   VerificationStatus,
   WorkflowStageId,
+  WorkspaceRegistryEntry,
   WorkspaceRegistryFile,
 } from './types.ts'
 import {
@@ -281,7 +295,8 @@ function checkOptionalStrings(
  */
 export function parseJsonSafe(raw: string, sourceLabel: string): ValidationResult<unknown> {
   try {
-    return { ok: true, value: JSON.parse(raw) as unknown }
+    const value: unknown = JSON.parse(raw)
+    return { ok: true, value }
   } catch {
     return { ok: false, errors: [`${sourceLabel}: invalid JSON syntax.`] }
   }
@@ -358,7 +373,19 @@ export function validateProposalRecord(
   checkOptionalStrings(raw, PROPOSAL_OPTIONAL_STRINGS, sourceLabel, errors)
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as ProposalRecord }
+    : {
+      ok: true,
+      value: {
+        prop_id: raw.prop_id as string,
+        run_id: raw.run_id as string,
+        target_file: raw.target_file as string,
+        summary: raw.summary as string,
+        patch: raw.patch as string,
+        status: raw.status as ProposalRecord['status'],
+        ...(raw.decision_id !== undefined ? { decision_id: raw.decision_id as string } : {}),
+        ...(raw.source_repo !== undefined ? { source_repo: raw.source_repo as string } : {}),
+      },
+    }
 }
 
 function validateAppliedLessonEntry(
@@ -976,6 +1003,7 @@ export function validateWorkspaceRegistry(
   if (raw.schema_version !== 1) {
     errors.push(`${sourceLabel}: field "schema_version" must be 1.`)
   }
+  const workspaces: WorkspaceRegistryEntry[] = []
   if (!Array.isArray(raw.workspaces)) {
     errors.push(`${sourceLabel}: field "workspaces" must be an array.`)
   } else {
@@ -986,12 +1014,25 @@ export function validateWorkspaceRegistry(
         errors.push(`${prefix} must be an object with repo_root and last_seen_at.`)
         continue
       }
+      const startLen = errors.length
       checkNonEmptyStrings(item, ['repo_root', 'last_seen_at'], prefix, errors)
+      if (errors.length === startLen) {
+        workspaces.push({
+          repo_root: item.repo_root as string,
+          last_seen_at: item.last_seen_at as string,
+        })
+      }
     }
   }
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as WorkspaceRegistryFile }
+    : {
+      ok: true,
+      value: {
+        schema_version: 1,
+        workspaces,
+      },
+    }
 }
 
 /**
@@ -1018,6 +1059,7 @@ export function validateLessonStatsFile(
   if (!isStringArray(raw.aggregated_run_ids)) {
     errors.push(`${sourceLabel}: field "aggregated_run_ids" must be an array of strings.`)
   }
+  const lessons: Record<string, LessonStatEntry> = {}
   if (!isPlainRecord(raw.lessons)) {
     errors.push(`${sourceLabel}: field "lessons" must be an object.`)
   } else {
@@ -1027,6 +1069,7 @@ export function validateLessonStatsFile(
         errors.push(`${prefix} must be an object with hits, last_used, ineffective_streak, and retirement_candidate.`)
         continue
       }
+      const startLen = errors.length
       if (!isNonNegativeInt(entry.hits)) {
         errors.push(`${prefix}.hits must be a non-negative integer.`)
       }
@@ -1039,11 +1082,26 @@ export function validateLessonStatsFile(
       if (typeof entry.retirement_candidate !== 'boolean') {
         errors.push(`${prefix}.retirement_candidate must be a boolean.`)
       }
+      if (errors.length === startLen) {
+        lessons[lessonId] = {
+          hits: entry.hits as number,
+          last_used: entry.last_used as string | null,
+          ineffective_streak: entry.ineffective_streak as number,
+          retirement_candidate: entry.retirement_candidate as boolean,
+        }
+      }
     }
   }
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as LessonStatsFile }
+    : {
+      ok: true,
+      value: {
+        schema_version: 2,
+        aggregated_run_ids: raw.aggregated_run_ids as readonly string[],
+        lessons,
+      },
+    }
 }
 
 /**
@@ -1080,7 +1138,22 @@ export function validateDecisionJournalEntry(
   checkOptionalStrings(raw, JOURNAL_OPTIONAL_STRINGS, sourceLabel, errors)
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as DecisionJournalEntry }
+    : {
+      ok: true,
+      value: {
+        decision_id: raw.decision_id as string,
+        decision_revision: raw.decision_revision as number,
+        prop_id: raw.prop_id as string,
+        decision: raw.decision as VeDecisionKind,
+        stage: raw.stage as DecisionJournalStage,
+        expected_patch_sha256: raw.expected_patch_sha256 as string,
+        source_repo: raw.source_repo as string | null,
+        target_file: raw.target_file as string,
+        ...(raw.next_review_at !== undefined ? { next_review_at: raw.next_review_at as string } : {}),
+        ...(raw.note !== undefined ? { note: raw.note as string } : {}),
+        timestamp: raw.timestamp as string,
+      },
+    }
 }
 
 /**
@@ -1108,7 +1181,16 @@ export function validateReviewedProposalEntry(
   checkOptionalStrings(raw, ['note'], sourceLabel, errors)
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as ReviewedProposalEntry }
+    : {
+      ok: true,
+      value: {
+        decision_id: raw.decision_id as string,
+        prop_id: raw.prop_id as string,
+        decision: raw.decision as ReviewedProposalEntry['decision'],
+        ...(raw.note !== undefined ? { note: raw.note as string } : {}),
+        timestamp: raw.timestamp as string,
+      },
+    }
 }
 
 /**
@@ -1139,7 +1221,17 @@ export function validateDeferredProposalEntry(
   checkOptionalStrings(raw, ['note'], sourceLabel, errors)
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as DeferredProposalEntry }
+    : {
+      ok: true,
+      value: {
+        decision_id: raw.decision_id as string,
+        prop_id: raw.prop_id as string,
+        next_review_at: raw.next_review_at as string,
+        status: raw.status as DeferredProposalEntry['status'],
+        ...(raw.note !== undefined ? { note: raw.note as string } : {}),
+        timestamp: raw.timestamp as string,
+      },
+    }
 }
 
 /**
@@ -1195,12 +1287,14 @@ export function validateDraftState(
       errors.push(`${sourceLabel}: field "${field}" must be a string, null, or undefined.`)
     }
   }
+  let basisOverrideAck: BasisOverrideAck | null = null
   if (raw.basis_override_ack !== null) {
     const ack = raw.basis_override_ack
     const prefix = `${sourceLabel}: basis_override_ack`
     if (!isPlainRecord(ack)) {
       errors.push(`${prefix} must be an object or null.`)
     } else {
+      const startLen = errors.length
       if (ack.acknowledged !== true) {
         errors.push(`${prefix}.acknowledged must be true.`)
       }
@@ -1216,11 +1310,50 @@ export function validateDraftState(
       if (!isStringRecord(ack.current_basis_hashes)) {
         errors.push(`${prefix}.current_basis_hashes must be a string hash map.`)
       }
+      if (errors.length === startLen) {
+        basisOverrideAck = {
+          acknowledged: true,
+          acknowledged_by: 'user',
+          acknowledged_at: ack.acknowledged_at as string,
+          frozen_basis_hashes: ack.frozen_basis_hashes as Readonly<Record<string, string>>,
+          current_basis_hashes: ack.current_basis_hashes as Readonly<Record<string, string>>,
+        }
+      }
     }
   }
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as DraftState }
+    : {
+      ok: true,
+      value: {
+        schema_version: 2,
+        draft_id: raw.draft_id as string,
+        task_slug: raw.task_slug as string,
+        status: raw.status as DraftStatus,
+        basis_status: raw.basis_status as BasisStatus,
+        revision: raw.revision as number,
+        current_version_file: raw.current_version_file as string,
+        current_version_sha256: raw.current_version_sha256 as string,
+        requirement: raw.requirement as string,
+        requirement_sha256: raw.requirement_sha256 as string,
+        attachment_hashes: raw.attachment_hashes as readonly string[],
+        frozen_basis_hashes: raw.frozen_basis_hashes as Readonly<Record<string, string>>,
+        basis_override_ack: basisOverrideAck,
+        effective_lessons_sha256: raw.effective_lessons_sha256 as string | null,
+        template_sha256: raw.template_sha256 as string | null,
+        open_blockers: raw.open_blockers as readonly string[],
+        head_sha: raw.head_sha as string | null,
+        created_at: raw.created_at as string,
+        updated_at: raw.updated_at as string,
+        frozen_export_path: raw.frozen_export_path as string | null,
+        ...(raw.final_prompt_sha256 !== undefined ? { final_prompt_sha256: raw.final_prompt_sha256 as string | null } : {}),
+        ...(raw.frozen_export_sha256 !== undefined ? { frozen_export_sha256: raw.frozen_export_sha256 as string | null } : {}),
+        frozen_at: raw.frozen_at as string | null,
+        superseded_by: raw.superseded_by as string | null,
+        archived_export_path: raw.archived_export_path as string | null,
+        parent_draft_id: raw.parent_draft_id as string | null,
+      },
+    }
 }
 
 /**
@@ -1252,7 +1385,14 @@ export function validateSeedMetaFile(
   }
   return errors.length > 0
     ? { ok: false, errors }
-    : { ok: true, value: raw as unknown as SeedMetaFile }
+    : {
+      ok: true,
+      value: {
+        schema_version: raw.schema_version as number,
+        seed_version: raw.seed_version as string,
+        files: raw.files as Readonly<Record<string, string>>,
+      },
+    }
 }
 
 /** Structured batch-level violation emitted by `validateExternalReviewBatches`. */
@@ -1335,6 +1475,7 @@ export function validateExternalReviewRecord(
     errors.push(`${sourceLabel}: field "verdict" is invalid. ${formatAllowedValues(REVIEW_VERDICTS)}`)
   }
 
+  const findings: ReviewFinding[] = []
   if (!Array.isArray(raw.findings)) {
     errors.push(`${sourceLabel}: field "findings" must be an array.`)
   } else {
@@ -1345,6 +1486,7 @@ export function validateExternalReviewRecord(
         errors.push(`${prefix} must be an object with finding_id, severity, location, summary, evidence, suggestion, rationale, status, and fixed_in_version.`)
         continue
       }
+      const startLen = errors.length
       if (!isNonEmptyString(item.finding_id)) {
         errors.push(`${prefix}.finding_id must be a non-empty string.`)
       }
@@ -1361,6 +1503,19 @@ export function validateExternalReviewRecord(
       }
       if (item.fixed_in_version !== null && typeof item.fixed_in_version !== 'string') {
         errors.push(`${prefix}.fixed_in_version must be a string or null.`)
+      }
+      if (errors.length === startLen) {
+        findings.push({
+          finding_id: item.finding_id as string,
+          severity: item.severity as ReviewSeverity,
+          location: item.location as string,
+          summary: item.summary as string,
+          evidence: item.evidence as string,
+          suggestion: item.suggestion as string,
+          status: item.status as ReviewFindingStatus,
+          fixed_in_version: item.fixed_in_version as string | null,
+          rationale: item.rationale as string,
+        })
       }
     }
   }
@@ -1492,7 +1647,26 @@ export function validateExternalReviewRecord(
   if (errors.length > 0) {
     return { ok: false, errors }
   }
-  return { ok: true, record: raw as unknown as ExternalReviewRecord }
+  return {
+    ok: true,
+    record: {
+      review_id: raw.review_id as string,
+      draft_id: raw.draft_id as string,
+      target_state: raw.target_state as 'DRAFT' | 'FROZEN',
+      prompt_sha256: raw.prompt_sha256 as string,
+      start_sha256_verified: raw.start_sha256_verified as boolean,
+      end_sha256_verified: raw.end_sha256_verified as boolean,
+      verdict: raw.verdict as ReviewVerdict,
+      findings,
+      ...(raw.audit_batch_id !== undefined ? { audit_batch_id: raw.audit_batch_id as string } : {}),
+      ...(raw.audit_mode !== undefined ? { audit_mode: raw.audit_mode as ExternalReviewAuditMode } : {}),
+      ...(typeof raw.round === 'number' ? { round: raw.round } : {}),
+      ...(raw.max_rounds !== undefined ? { max_rounds: raw.max_rounds as number } : {}),
+      ...(raw.review_kind !== undefined ? { review_kind: raw.review_kind as ExternalReviewKind } : {}),
+      ...(raw.stop_reason !== undefined ? { stop_reason: raw.stop_reason as ExternalReviewStopReason } : {}),
+      ...(raw.is_final_handoff !== undefined ? { is_final_handoff: raw.is_final_handoff as boolean } : {}),
+    },
+  }
 }
 
 /**

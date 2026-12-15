@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`@deepseek-ai/dsh-command-ve` 在 Host 命令平面上注册 `/ve` 斜杠命令，用于管理持久化 Foreman 草稿、生成外部审计提示词、检查并冻结草稿到 `.memory/prompt/`，以及审阅和裁决跨仓库回传提案。当可选的 `tools` 服务挂载时，本包还会注册只读的 `ve_check_draft` 与 `ve_check_artifacts` 工具，使当前 Agent 在向用户汇报前能校验全部冻结检查项与本仓 VE 产物。请将其用于挂载了 `@deepseek-ai/dsh-commands` 的交互式部署。
+`@deepseek-ai/dsh-command-ve` 在 Host 命令平面上注册 `/ve` 斜杠命令，用于管理持久化 Foreman 草稿、生成外部审计提示词、检查、关闭并冻结草稿到 `.memory/prompt/`，以及审阅和裁决跨仓库回传提案。当可选的 `tools` 服务挂载时，本包还会注册只读的 `ve_check_draft` 与 `ve_check_artifacts` 工具，使当前 Agent 在向用户汇报前能校验全部冻结检查项与本仓 VE 产物。请将其用于挂载了 `@deepseek-ai/dsh-commands` 的交互式部署。
 
 ## 目录
 
@@ -36,7 +36,7 @@ kind: "package-reference"
 
 ### 命令参考
 
-全部 11 个入口均按会话工作目录（依次为 `workingDirectory` 服务、`session.header.cwd`、`process.cwd()`）解析目标仓库根目录，在 `getVehHome()` 下定位全局 VE 权重（`$VEH_HOME/ve` 或 `~/.veh/ve`），并在分发任意有效命令前先通过 `ensureSeeds` 同步未修改的全局种子文件（非法命令、角色冲突拦截与被附件门控拦截的调用会立即返回且零写盘）。
+全部 12 个入口均按会话工作目录（依次为 `workingDirectory` 服务、`session.header.cwd`、`process.cwd()`）解析目标仓库根目录，在 `getVehHome()` 下定位全局 VE 权重（`$VEH_HOME/ve` 或 `~/.veh/ve`），并在分发任意有效命令前先通过 `ensureSeeds` 同步未修改的全局种子文件（非法命令、角色冲突拦截与被附件门控拦截的调用会立即返回且零写盘）。
 
 | 输入 | 结果 |
 |---|---|
@@ -46,6 +46,7 @@ kind: "package-reference"
 | `/ve resume <draft_id> [instruction]` | 拒绝从 `impl-lead` 或 `audit-lead` 会话原地切换，恢复可变草稿（将人工编辑捕获为新的不可变版本，并基于可选补充说明、任意格式本地评审文件或附件推进草稿；对已 `FROZEN` 定稿则直接归档旧导出文件并派生新可变草稿，无需先运行 `/ve audit`；当检测到 `BASIS_STALE`（`frozen_basis_hashes` 漂移或 `basis_status === 'BASIS_STALE'` 且无有效人类 `basis_override_ack`）时，自动注入 §2–§4 重定基指令使包工头无需反问用户立即完成重定基；否则未提供 `instruction` 时唤醒包工头提问等待用户补充），幂等初始化第二层角色教训、只读巡检本仓 VE 产物与 lessons 体量健康度、写入持久化 `ve/role-assigned`（`foreman`）事件，并必然提交附带第二层 `foreman/lessons.md`、启动期强制前置消化与治理 lessons 门禁以及显式展开 `/ve run audit <draft_id> --max-rounds 3` 与 `/ve run audit <draft_id> --read-only` 的围栏代码块格式下一步可执行命令的 Foreman 唤醒追问消息 |
 | `/ve audit <draft_id> [--max-rounds N] [--read-only]` | 仅用于可变草稿（拒绝已 `FROZEN` 定稿并指引改用 `/ve resume <draft_id> [instruction]`）：幂等初始化第二层角色教训，并将附带第二层 `audit-lead/lessons.md`（含启动期强制前置消化、适用时的启动期 10 KiB 预算预警与 `/tmp/` 最终回复作业报告可点击本地路径链接要求，禁 `file://`）的外部审计提示词导出至 `reviews/audit_prompt_vNNN.md` 供手动复制，不绑定会话角色也不触发模型调用（默认可修订迭代外审且 `--max-rounds` 精确限定双审总轮次上限默认 `3`；`--read-only` 保持草稿版本、`state.json` 与 `decisions.jsonl` 严格只读且与 `--max-rounds N` 正交组合） |
 | `/ve check <draft_id>` | 入口先同步未修改的全局种子，再对全部 7 项冻结检查（其中 Gate 3 仅阻断当前版本问题并校验跨轮次 `--max-rounds` 批次协议）与草稿执行守卫运行无锁预检，不写 `.memory/`、不注册工作区、不触发模型调用（底层 `checkDraftGates` 函数与 `ve_check_draft` 工具仍保持严格无锁零写盘） |
+| `/ve close <draft_id>` | 将处于可变状态（`DRAFTING`、`WAITING_USER`、`EXTERNAL_REVIEW` 或 `READY_TO_FREEZE`）的草稿原子置为终态 `CLOSED` 并保留磁盘历史文件，不绑定会话角色也不触发模型调用；对终态（`FROZEN`、`SUPERSEDED`、`CLOSED`）、不存在、损坏、ID 错配或符号链接草稿以 Fail-Closed 方式拒绝，零写盘且不创建 `.draft.lock` |
 | `/ve freeze <draft_id>` | 校验全部 7 项冻结检查（旧版本历史 `OPEN` / `NEEDS_RECONFIRM` 绝不阻断新草稿版本）并将可复制的冻结提示词导出至 `.memory/prompt/`，同时返回围栏代码块格式下一步可执行命令，不绑定会话角色也不触发模型调用 |
 | `/ve run impl <draft_id>` | 拒绝从 `foreman` 或 `audit-lead` 会话原地切换，校验 `<draft_id>` 已 `FROZEN` 且冻结导出与 `FROZEN_PROOF` 哈希完整，幂等初始化第二层角色教训，写入持久化 `ve/role-assigned`（`impl-lead`）事件，并通过 `agent.followup` 投递完整冻结提示词并在其后追加启动期强制前置消化第二层教训、`wait_agent` 有界循环（单次 `timeout_ms <= 45_000` ms）、写入白名单与门禁/测试冲突禁反问当场闭环、无状态运行期子代理报错 `<system-reminder>` 红线提醒（仅 `subagent`/`subagent_fork`/`send_message`，零工具拦截）、阶段 4 `ADOPT_A` / `ADOPT_B` 经双审确认未修复 P2 必记录并向用户汇报、`/tmp/` 最终回复作业报告可点击本地路径链接要求（禁 `file://`）、第二层 `impl-lead/lessons.md` 及逼近或超 10 KiB 时的启动期精简归档提示（System Prompt 自动注入 `impl-lead` 红线） |
 | `/ve run audit <draft_id> [--max-rounds N] [--read-only]` | 仅用于可变草稿；拒绝从 `foreman` 或 `impl-lead` 会话原地切换，幂等初始化第二层角色教训，生成外部审计提示词（默认可修订迭代且 `--max-rounds` 精确限定双审总轮次上限默认 `3`——终轮 `round === max_rounds` 修完当轮全部有效缺陷并经原 2 位审员复审全部关闭且无阻断时直接以 `verdict: "READY"` + `stop_reason: "terminal_round_recheck_closed"` 收口，`--read-only` 与之正交，内嵌启动期强制前置消化第二层教训、`wait_agent` 有界循环 `timeout_ms <= 45_000` ms、无状态运行期子代理报错 `<system-reminder>` 红线提醒〔仅 `subagent`/`subagent_fork`/`send_message`，零工具拦截〕、`/tmp/` 最终回复作业报告可点击本地路径链接要求〔禁 `file://`〕、`READY` 独立围栏 `/ve freeze` + `/ve run impl` 下一步命令以及逼近或超 10 KiB 时的启动期精简归档提示），写入持久化 `ve/role-assigned`（`audit-lead`）事件，并通过 `agent.followup` 完整投递外审提示词（System Prompt 自动注入 `audit-lead` 红线） |
@@ -53,14 +54,14 @@ kind: "package-reference"
 | `/ve decide <prop_id> <merged_global\|local_only\|rejected\|deferred> [--next-review-at <ISO>] [note]` | 记录持久化提案裁决；`deferred` 必须提供 `--next-review-at <ISO>` |
 
 **无冲突前缀短表达规则：**
-- 一级子命令、`/ve run` 二级目标（`i` 解析为 `impl`，`a` 解析为 `audit`）与 `/ve decide` 决策枚举值均支持大小写不敏感的唯一无冲突前缀短表达（例如 `/ve d`、`/ve de` 解析为 `/ve decide`，`/ve rev` 唯一解析为 `/ve review`，`/ve res` 唯一解析为 `/ve resume`，`/ve ru i <draft_id>` 解析为 `/ve run impl <draft_id>`，`m`、`me`、`merge` 解析为 `merged_global`）。
-- 当输入前缀匹配多个候选时（例如匹配 `resume`、`review` 与 `run` 的 `r`，或匹配 `resume` 与 `review` 的 `re`），命令会立即拒绝执行并列出冲突候选项。
+- 一级子命令、`/ve run` 二级目标（`i` 解析为 `impl`，`a` 解析为 `audit`）与 `/ve decide` 决策枚举值均支持大小写不敏感的唯一无冲突前缀短表达（例如 `/ve d`、`/ve de` 解析为 `/ve decide`，`/ve ch` 解析为 `/ve check`，`/ve cl` 解析为 `/ve close`，`/ve rev` 唯一解析为 `/ve review`，`/ve res` 唯一解析为 `/ve resume`，`/ve ru i <draft_id>` 解析为 `/ve run impl <draft_id>`，`m`、`me`、`merge` 解析为 `merged_global`）。
+- 当输入前缀匹配多个候选时（例如匹配 `check` 与 `close` 的 `c`，匹配 `resume`、`review` 与 `run` 的 `r`，或匹配 `resume` 与 `review` 的 `re`），命令会立即拒绝执行并列出冲突候选项。
 - 所有 `--` 长选项标志（`--max-rounds`、`--read-only`、`--include-deferred`、`--next-review-at`）以及动态参数（`draft_id`、`prop_id` 等）保持精确匹配；旧参数 `--loop` 将按未知选项直接拒绝。
 - 附件门禁基于解析后的规范子命令生效，歧义短表达或受限子命令的短表达携带附件时一律拒绝。
 
 ### 附件校验
 
-`/ve` 声明了 `input.attachments = true`，`parseVeCommand` 仅允许 `/ve task` 与 `/ve resume` 携带附件。单独的 `/ve` 以及 `audit`、`check`、`freeze`、`run`、`review`、`decide`、`status` 会在同步种子或任何状态变更前立即拒绝附件。
+`/ve` 声明了 `input.attachments = true`，`parseVeCommand` 仅允许 `/ve task` 与 `/ve resume` 携带附件。单独的 `/ve` 以及 `audit`、`check`、`close`、`freeze`、`run`、`review`、`decide`、`status` 会在同步种子或任何状态变更前立即拒绝附件。
 
 ### 可选的 `ve_check_draft` 与 `ve_check_artifacts` 工具
 
@@ -84,7 +85,7 @@ kind: "package-reference"
 | [`src/subagent-failure-reminder.ts`](src/subagent-failure-reminder.ts) | 面向顶层 `impl-lead` 与 `audit-lead` 会话的无状态运行期子代理报错红线提醒模块（仅监控 `subagent` / `subagent_fork` / `send_message`，零工具拦截，在 `agent/pre-step` 注入一次性 `<system-reminder>`） |
 | [`src/session-role.ts`](src/session-role.ts) | 持久化 `ve/role-assigned` 会话事件声明（`foreman` / `audit-lead` / `impl-lead`）、角色投影归约器与扩充后的三角色 System Prompt 红线构造器 |
 | [`src/cli.ts`](src/cli.ts) | 确定性子命令解析器（含 `/ve run impl\|audit` 与正交 `--max-rounds` / `--read-only`）、`draft_id` 校验与附件检查 |
-| [`src/handler.ts`](src/handler.ts) | 覆盖全部 11 个 `/ve` 入口的命令分发器、三向零写盘角色冲突守门、零泄漏 `/ve review` 格式化器、附带 lessons 健康度预警、下一步命令块与内部产物巡检的 Foreman 及 `/ve run impl\|audit` 唤醒提示词构造器 |
+| [`src/handler.ts`](src/handler.ts) | 覆盖全部 12 个 `/ve` 入口的命令分发器、三向零写盘角色冲突守门、零泄漏 `/ve review` 格式化器、附带 lessons 健康度预警、下一步命令块与内部产物巡检的 Foreman 及 `/ve run impl\|audit` 唤醒提示词构造器 |
 | [`src/next-commands.ts`](src/next-commands.ts) | 三角色「下一步可执行命令」单一事实源格式化器，统一生成显式展开、标注会话归属的围栏代码块命令 |
 | [`src/artifacts.ts`](src/artifacts.ts) | 只读无锁的仓内 VE 产物校验器（`checkRepoArtifacts` 含阶段级门禁、`dual_reviews` 校验与 `.memory/ve/*.bak` 巡检）、按角色划分问题归属的 `partitionArtifactIssuesForRole` 与报告格式化器 |
 | [`src/drafts.ts`](src/drafts.ts) | 不可变草稿生命周期、附带 `--max-rounds` 规则的可修订/只读审计提示词生成、仅限当前版本阻断的 Gate 3 冻结检查以及 `/ve run impl` 的 Fail-Closed 冻结草稿加载器 |

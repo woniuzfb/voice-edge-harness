@@ -5,12 +5,38 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Include from '@deepseek-ai/cordis-plugin-include'
-import Loader from '@deepseek-ai/cordis-plugin-loader'
+import Loader, { type ModuleLoaderV2 } from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import * as CommandVePlugin from '../src/index.ts'
 import { ensureRepoRoleLessons, ROLE_LESSON_ROLES, ROLE_LESSON_SEED_FILES } from '../src/seeds.ts'
+
+function createStubLoader(modules: Map<string, unknown>): ModuleLoaderV2 {
+  const loadCache: ModuleLoaderV2['loadCache'] = Object.assign(new Map(), {
+    get: () => undefined,
+    set() { return loadCache },
+    has: () => false,
+  })
+  return {
+    version: 'v2',
+    loadCache,
+    import(specifier: string) {
+      if (!modules.has(specifier)) return Promise.reject(new Error(`unexpected Loader import: ${specifier}`))
+      return Promise.resolve(modules.get(specifier))
+    },
+    register() {},
+    getOrCreateModuleJob() {
+      return Promise.reject(new Error('stub loader: getOrCreateModuleJob not implemented'))
+    },
+    resolveSync() {
+      throw new Error('stub loader: resolveSync not implemented')
+    },
+    load() {
+      return Promise.reject(new Error('stub loader: load not implemented'))
+    },
+  }
+}
 
 let root: string | undefined
 let context: Context | undefined
@@ -66,13 +92,7 @@ describe('command-ve real Loader composition & HMR disposal', () => {
       ['@deepseek-ai/dsh-commands', CommandRuntime],
       ['@deepseek-ai/dsh-command-ve', CommandVePlugin],
     ])
-    context.loader.internal = {
-      version: 'v2',
-      async import(specifier: string) {
-        if (!modules.has(specifier)) throw new Error(`unexpected Loader import: ${specifier}`)
-        return modules.get(specifier)
-      },
-    } as unknown as NonNullable<typeof context.loader.internal>
+    context.loader.internal = createStubLoader(modules)
 
     await context.loader.create({
       name: 'cordis:include',
@@ -83,7 +103,7 @@ describe('command-ve real Loader composition & HMR disposal', () => {
     context.provide('workingDirectory', { get: () => workspace } as never)
     const session = (context.get('sessions') as SessionStore)
       .create(SessionId('loader-command-ve'), { meta: { createdAt: 1 } })
-    const agent = { session, status: 'idle', options: {} } as unknown as Agent
+    const agent: Agent = { session, status: 'idle', options: {} } as never
 
     // 1. Discovery check
     expect(context.commands.list(agent)).toContainEqual({

@@ -3,8 +3,10 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { checkRepoArtifacts } from '../src/artifacts.ts'
 import {
   checkDraftGates,
+  closeDraft,
   computeBasisHashes,
   createDraft,
   DRAFT_ONLY_HEADER,
@@ -570,7 +572,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       ...draft,
       basis_status: 'BASIS_STALE',
       basis_override_ack: {
-        acknowledged: false as unknown as true,
+        acknowledged: false as never,
         acknowledged_by: 'user',
         acknowledged_at: '2026-11-28T12:00:00Z',
         frozen_basis_hashes: initialHashes,
@@ -584,7 +586,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       basis_status: 'BASIS_STALE',
       basis_override_ack: {
         acknowledged: true,
-        acknowledged_by: 'agent' as unknown as 'user',
+        acknowledged_by: 'agent' as never,
         acknowledged_at: '2026-11-28T12:00:00Z',
         frozen_basis_hashes: initialHashes,
         current_basis_hashes: driftedHashes,
@@ -1513,8 +1515,8 @@ describe('Oracle-4, Oracle-5 & Oracle-6: revisable audit Schema lock, validateEx
     // Direct evaluateFreezeGates with malformed records uses review_id or reviews[i] fallback and NEVER prints "finding undefined"
     const normalizedV1 = await readFile(join(draftDir, 'versions/v001.md'), 'utf8')
     const directMalformed = evaluateFreezeGates(draft, normalizedV1, [
-      null as unknown as ExternalReviewRecord,
-      { review_id: 'rev-custom-key', draft_id: draft.draft_id, findings: [{ id: 'F-01', status: 'FIXED_IN_V002' }] } as unknown as ExternalReviewRecord,
+      null as never,
+      { review_id: 'rev-custom-key', draft_id: draft.draft_id, findings: [{ id: 'F-01', status: 'FIXED_IN_V002' }] } as never,
     ])
     expect(directMalformed.ok).toBe(false)
     expect(directMalformed.failures.some(f => f.includes('reviews[0]'))).toBe(true)
@@ -1729,7 +1731,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: revisable audit Schema lock, validateEx
         acknowledged_by: 'user',
         acknowledged_at: '2026-11-29T00:00:00Z',
         frozen_basis_hashes: {},
-        current_basis_hashes: null as unknown as Record<string, string>,
+        current_basis_hashes: null as never,
       },
     }
     const gateRes = evaluateFreezeGates(malformedAckState, cleanBody, [], { a: '1' })
@@ -4930,5 +4932,118 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
 
     // 6. Unexpected non-FS error (e.g. ERR_INVALID_ARG_VALUE from NUL byte in path) MUST rethrow rather than being swallowed
     await expect(readIntentAnnotations(`${draftDir}\0unexpected`)).rejects.toThrow()
+  })
+
+  it('closeDraft: closes all 4 mutable statuses atomically preserving disk history, rejects all 3 terminal statuses & invalid/corrupt/mismatch/symlink with zero writes/locks, blocks downstream ops, and passes checkRepoArtifacts', async () => {
+    const repo = await mkdtemp(join(tmpdir(), 've-close-draft-'))
+    const vehHome = await mkdtemp(join(tmpdir(), 've-close-veh-'))
+    tempDirs.push(repo, vehHome)
+    const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome }
+
+    // 1. All 4 mutable statuses transition cleanly to CLOSED preserving versions/reviews/decisions
+    for (const mutableStatus of ['DRAFTING', 'WAITING_USER', 'EXTERNAL_REVIEW', 'READY_TO_FREEZE'] as const) {
+      const draft = await createDraft(repo, `close ${mutableStatus}`, {
+        draftId: `draft-${mutableStatus.toLowerCase()}`,
+        basisHashes: { a: HASH_A },
+        env,
+      })
+      const draftDir = getDraftDir(repo, draft.draft_id)
+      const v1Before = await readFile(join(draftDir, 'versions/v001.md'), 'utf8')
+      const stateMut: DraftState = { ...draft, status: mutableStatus }
+      await writeFile(join(draftDir, 'state.json'), `${JSON.stringify(stateMut, null, 2)}\n`, 'utf8')
+      const reviewBefore = `# External review for ${mutableStatus}\n`
+      await writeFile(join(draftDir, 'reviews/r001-a.md'), reviewBefore, 'utf8')
+      await writeFile(join(draftDir, 'decisions.jsonl'), '{"id":"d1"}\n', 'utf8')
+
+      const closedAt = new Date('2026-12-14T12:00:00.000Z')
+      const res = await closeDraft(repo, draft.draft_id, { now: closedAt })
+      expect(res.ok).toBe(true)
+      if (res.ok) {
+        expect(res.draftId).toBe(draft.draft_id)
+        expect(res.previousStatus).toBe(mutableStatus)
+        expect(res.state.status).toBe('CLOSED')
+        expect(res.state.updated_at).toBe(closedAt.toISOString())
+      }
+      expect(await readFile(join(draftDir, 'versions/v001.md'), 'utf8')).toBe(v1Before)
+      expect(await readFile(join(draftDir, 'reviews/r001-a.md'), 'utf8')).toBe(reviewBefore)
+      expect(await readFile(join(draftDir, 'decisions.jsonl'), 'utf8')).toBe('{"id":"d1"}\n')
+      expect(existsSync(join(repo, '.memory/prompt'))).toBe(false)
+    }
+
+    // Downstream commands reject CLOSED draft
+    const closedId = 'draft-drafting'
+    expect((await checkDraftGates(repo, closedId, { env })).ok).toBe(false)
+    expect((await freezeDraft(repo, closedId, { env })).ok).toBe(false)
+    expect((await resumeDraft(repo, closedId, { env })).ok).toBe(false)
+    expect((await generateAuditPrompt(repo, closedId)).ok).toBe(false)
+    expect((await loadFrozenDraftForRun(repo, closedId)).ok).toBe(false)
+
+    // checkRepoArtifacts passes with 0 issues on closed drafts
+    const artCheck = await checkRepoArtifacts(repo)
+    expect(artCheck.ok).toBe(true)
+    expect(artCheck.issues).toEqual([])
+
+    // 2. All 3 terminal statuses reject with zero writes and zero .draft.lock creation
+    for (const terminalStatus of ['FROZEN', 'SUPERSEDED', 'CLOSED'] as const) {
+      const draft = await createDraft(repo, `terminal ${terminalStatus}`, {
+        draftId: `term-${terminalStatus.toLowerCase()}`,
+        basisHashes: { a: HASH_A },
+        env,
+      })
+      const draftDir = getDraftDir(repo, draft.draft_id)
+      const lockPath = join(draftDir, '.draft.lock')
+      await rm(lockPath, { force: true })
+      const termState: DraftState = { ...draft, status: terminalStatus }
+      const rawBefore = `${JSON.stringify(termState, null, 2)}\n`
+      await writeFile(join(draftDir, 'state.json'), rawBefore, 'utf8')
+
+      const res = await closeDraft(repo, draft.draft_id)
+      expect(res.ok).toBe(false)
+      if (!res.ok) expect(res.error).toContain(`already in terminal status ${terminalStatus}`)
+      expect(existsSync(lockPath)).toBe(false)
+      expect(await readFile(join(draftDir, 'state.json'), 'utf8')).toBe(rawBefore)
+    }
+
+    // 3. Invalid ID, missing draft, corrupt state.json, draft_id mismatch, symlink state.json -> zero writes / zero lock
+    expect((await closeDraft(repo, '../escape')).ok).toBe(false)
+    const missingDir = getDraftDir(repo, 'does-not-exist')
+    expect((await closeDraft(repo, 'does-not-exist')).ok).toBe(false)
+    expect(existsSync(missingDir)).toBe(false)
+
+    const corruptDir = getDraftDir(repo, 'corrupt-draft')
+    await mkdir(corruptDir, { recursive: true })
+    await writeFile(join(corruptDir, 'state.json'), '{not-json', 'utf8')
+    expect((await closeDraft(repo, 'corrupt-draft')).ok).toBe(false)
+    expect(existsSync(join(corruptDir, '.draft.lock'))).toBe(false)
+
+    const mismatchBase = await createDraft(repo, 'mismatch', { draftId: 'mismatch-draft', basisHashes: { a: HASH_A }, env })
+    const mismatchDir = getDraftDir(repo, 'mismatch-draft')
+    await rm(join(mismatchDir, '.draft.lock'), { force: true })
+    await writeFile(join(mismatchDir, 'state.json'), `${JSON.stringify({ ...mismatchBase, draft_id: 'other-id' }, null, 2)}\n`, 'utf8')
+    const mismatchRes = await closeDraft(repo, 'mismatch-draft')
+    expect(mismatchRes.ok).toBe(false)
+    if (!mismatchRes.ok) expect(mismatchRes.error).toContain('draft_id mismatch')
+    expect(existsSync(join(mismatchDir, '.draft.lock'))).toBe(false)
+
+    const symDir = getDraftDir(repo, 'symlink-draft')
+    await mkdir(symDir, { recursive: true })
+    await symlink(join(getDraftDir(repo, closedId), 'state.json'), join(symDir, 'state.json'))
+    const symRes = await closeDraft(repo, 'symlink-draft')
+    expect(symRes.ok).toBe(false)
+    if (!symRes.ok) expect(symRes.error).toContain('Symlink')
+    expect(existsSync(join(symDir, '.draft.lock'))).toBe(false)
+
+    // Draft directory itself is a symlink pointing outside the repo -> fail-closed, zero writes, no lock
+    const outsideDir = await mkdtemp(join(tmpdir(), 've-close-outside-'))
+    tempDirs.push(outsideDir)
+    const outsideStateRaw = `${JSON.stringify({ ...mismatchBase, draft_id: 'symlink-dir-draft', status: 'DRAFTING' }, null, 2)}\n`
+    await writeFile(join(outsideDir, 'state.json'), outsideStateRaw, 'utf8')
+    const symDraftDir = getDraftDir(repo, 'symlink-dir-draft')
+    await symlink(outsideDir, symDraftDir)
+    const symDirRes = await closeDraft(repo, 'symlink-dir-draft')
+    expect(symDirRes.ok).toBe(false)
+    if (!symDirRes.ok) expect(symDirRes.error).toContain('Symlink')
+    expect(await readFile(join(outsideDir, 'state.json'), 'utf8')).toBe(outsideStateRaw)
+    expect(existsSync(join(outsideDir, '.draft.lock'))).toBe(false)
   })
 })

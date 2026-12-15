@@ -35,6 +35,7 @@ import {
 } from './seeds.ts'
 import type {
   BasisStatus,
+  CloseDraftResult,
   DraftAuditResult,
   DraftFreezeResult,
   DraftGateCheckOptions,
@@ -50,6 +51,7 @@ import type {
 } from './types.ts'
 
 export { validateExternalReviewRecord } from './schemas.ts'
+export type { CloseDraftResult } from './types.ts'
 
 const MUTABLE_DRAFT_STATUSES: ReadonlySet<DraftStatus> = new Set([
   'DRAFTING',
@@ -2169,7 +2171,7 @@ async function loadAndValidateExternalReview(
   const rawReview = await readFile(reviewAbsPath, 'utf8')
   let parsedRaw: unknown
   try {
-    parsedRaw = JSON.parse(rawReview) as unknown
+    parsedRaw = JSON.parse(rawReview)
   } catch {
     return { ok: false, error: `Invalid review JSON syntax in ${targetLabel}.` }
   }
@@ -3158,4 +3160,93 @@ export async function loadFrozenDraftForRun(
     canonicalBody: parsed.canonicalBody,
     executablePrompt: parsed.executablePrompt,
   }
+}
+
+/**
+ * Close a mutable foreman draft (`DRAFTING`, `WAITING_USER`, `EXTERNAL_REVIEW`,
+ * or `READY_TO_FREEZE`) by atomically transitioning its `state.json` status to
+ * terminal `CLOSED` while preserving all historical draft files on disk.
+ *
+ * Performs a complete lock-free read-only pre-check before acquiring the per-draft
+ * lock so every rejected call (invalid ID, missing draft, symlink, corrupt state,
+ * ID mismatch, or already-terminal status) performs zero disk writes and never
+ * creates directories or `.draft.lock`, then repeats all checks inside the lock
+ * to guard against TOCTOU races.
+ *
+ * @param repoRoot - Absolute or relative repository root path.
+ * @param draftId - Target foreman draft identifier.
+ * @param options - Optional clock override for deterministic tests.
+ * @returns Closed draft metadata or a Fail-Closed error.
+ */
+export async function closeDraft(
+  repoRoot: string,
+  draftId: string,
+  options?: { readonly now?: Date },
+): Promise<CloseDraftResult> {
+  if (!isSafeDraftId(draftId)) {
+    return { ok: false, error: `Invalid draft_id: ${draftId}.` }
+  }
+
+  const resolvedRepoRoot = resolve(repoRoot)
+  const draftDir = getDraftDir(resolvedRepoRoot, draftId)
+  const stateSegments = ['.memory', 'foreman', 'drafts', draftId, 'state.json'] as const
+  const stateDisplayPath = `.memory/foreman/drafts/${draftId}/state.json`
+
+  const precheck = await inspectSafeRepoFile(resolvedRepoRoot, stateSegments, stateDisplayPath)
+  if (!precheck.ok) {
+    return { ok: false, error: precheck.reason }
+  }
+  const preLoaded = await readDraftStateUnlocked(draftDir)
+  if (!preLoaded.ok) {
+    return { ok: false, error: `Invalid draft state for ${draftId}: ${preLoaded.errors.join('; ')}` }
+  }
+  if (preLoaded.value.draft_id !== draftId) {
+    return {
+      ok: false,
+      error: `Draft state draft_id mismatch: expected "${draftId}", got "${preLoaded.value.draft_id}".`,
+    }
+  }
+  if (!MUTABLE_DRAFT_STATUSES.has(preLoaded.value.status)) {
+    return {
+      ok: false,
+      error: `Draft ${draftId} is already in terminal status ${preLoaded.value.status} and cannot be closed.`,
+    }
+  }
+
+  return withDraftLock(draftDir, async () => {
+    const lockCheck = await inspectSafeRepoFile(resolvedRepoRoot, stateSegments, stateDisplayPath)
+    if (!lockCheck.ok) {
+      return { ok: false, error: lockCheck.reason }
+    }
+    const loaded = await readDraftStateUnlocked(draftDir)
+    if (!loaded.ok) {
+      return { ok: false, error: `Invalid draft state for ${draftId}: ${loaded.errors.join('; ')}` }
+    }
+    const state = loaded.value
+    if (state.draft_id !== draftId) {
+      return {
+        ok: false,
+        error: `Draft state draft_id mismatch: expected "${draftId}", got "${state.draft_id}".`,
+      }
+    }
+    if (!MUTABLE_DRAFT_STATUSES.has(state.status)) {
+      return {
+        ok: false,
+        error: `Draft ${draftId} is already in terminal status ${state.status} and cannot be closed.`,
+      }
+    }
+
+    const updatedState: DraftState = {
+      ...state,
+      status: 'CLOSED',
+      updated_at: (options?.now ?? new Date()).toISOString(),
+    }
+    await writeDraftState(draftDir, updatedState)
+    return {
+      ok: true,
+      draftId,
+      previousStatus: state.status,
+      state: updatedState,
+    }
+  })
 }

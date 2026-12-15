@@ -1,5 +1,5 @@
 /**
- * Command execution handler wiring all 11 `/ve` entry points, `cwd` resolution,
+ * Command execution handler wiring all 12 `/ve` entry points, `cwd` resolution,
  * attachment gating, Broker/Draft/Seed operations, and `agent.followup` submission.
  *
  * @module @deepseek-ai/dsh-command-ve/handler
@@ -23,6 +23,7 @@ import {
 import { parseVeCommand, VE_USAGE } from './cli.ts'
 import {
   checkDraftGates,
+  closeDraft,
   createDraft,
   formatAuthoritativeUserIntentBlock,
   freezeDraft,
@@ -317,7 +318,7 @@ export function buildForemanFollowupPrompt(params: {
 }
 
 /**
- * Execute one `/ve` slash command invocation across all 11 entry points.
+ * Execute one `/ve` slash command invocation across all 12 entry points.
  *
  * @param ctx - Active Cordis context.
  * @param invocation - Command invocation payload from `@deepseek-ai/dsh-commands`.
@@ -622,6 +623,17 @@ export async function executeVeCommand(
       return {
         kind: result.ok ? 'success' : 'error',
         text: formatDraftGateCheckResult(result),
+      }
+    }
+    case 'close': {
+      const repoRoot = await resolveRepoRoot(cwd, env)
+      const closed = await closeDraft(repoRoot, command.draftId)
+      if (!closed.ok) {
+        return { kind: 'error', text: closed.error }
+      }
+      return {
+        kind: 'success',
+        text: `Draft ${closed.draftId} closed (${closed.previousStatus} -> CLOSED).`,
       }
     }
     case 'freeze': {
