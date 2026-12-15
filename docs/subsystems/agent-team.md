@@ -153,6 +153,15 @@ isEnabled(caller: Agent): boolean
 @Remote async setEnabled(agent: Agent, enabled: boolean, signal?: AbortSignal): Promise<void>
 
 /**
+ * Apply the configured default Team mode to a root Session that has not recorded a Team selection.
+ * Safe both before Agent publication (during resume setup, after Session announcement) and on live Agents.
+ * @param agent - root Agent whose Session may receive the configured default.
+ * @param signal - optional cancellation checked before appending `team/mode`.
+ * @returns fulfillment after the appended selection flushes, or immediately when no change applies.
+ */
+async applyDefaultEnabled(agent: Agent, signal?: AbortSignal): Promise<void>
+
+/**
  * Create one unowned pending task in the Team Lead log.
  * @param caller - exact live Team member creating the task.
  * @param request - task text, blockers, and advisory write scopes.

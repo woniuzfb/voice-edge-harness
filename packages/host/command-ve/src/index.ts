@@ -9,9 +9,13 @@ import { Context, type FiberState } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import SessionProjectionRegistry, {
+  type ProjectionDefinition,
+  type ProjectionHandle,
+} from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import Schema from '@deepseek-ai/schemastery'
+import { z } from 'zod'
 import { checkRepoArtifacts, formatRepoArtifactsReport } from './artifacts.ts'
 import { resolveRepoRoot } from './broker.ts'
 import { checkDraftGates } from './drafts.ts'
@@ -51,8 +55,56 @@ interface MinimalToolDefinition {
   execute(args: unknown, exec?: unknown): Promise<unknown>
 }
 
+interface MinimalToolsRegisterOptions {
+  readonly when?: (context: { readonly agent?: { readonly session?: Session } }) => boolean | Promise<boolean>
+}
+
 interface MinimalToolsService {
-  register(definition: MinimalToolDefinition): () => void
+  register(definition: MinimalToolDefinition, options?: MinimalToolsRegisterOptions): () => void
+}
+
+/** Minimal structural shape for optional `@deepseek-ai/dsh-agent-preset-registry`. */
+interface MinimalAgentPresetsService {
+  presetForSession?(session: Session): string | null
+}
+
+function isMinimalAgentPresetsService(value: unknown): value is MinimalAgentPresetsService {
+  return typeof value === 'object'
+    && value !== null
+    && (!('presetForSession' in value) || typeof value.presetForSession === 'function')
+}
+
+function readSelectedAgentPreset(data: unknown): string | undefined {
+  if (typeof data !== 'object' || data === null || !('agentPreset' in data)) return undefined
+  return typeof data.agentPreset === 'string' ? data.agentPreset : undefined
+}
+
+const agentPresetFallbackProjection: ProjectionDefinition<'commandVe:agentPresetFallback', string | null> = {
+  key: 'commandVe:agentPresetFallback',
+  stateVersion: 1,
+  stateSchema: z.union([z.string(), z.null()]),
+  init: header => header.agentPreset ?? null,
+  apply: (state: string | null, event: SessionEvent): string | null => {
+    const eventType: string = event.type
+    if (eventType !== 'agent-preset/selected') return state
+    return readSelectedAgentPreset(event.data) ?? state
+  },
+}
+
+/** Resolve the active preset id for a Session from authoritative agentPresets, fallback projection, or header. */
+function resolveCurrentPreset(
+  ctx: Context,
+  session: Session,
+  fallbackHandle: ProjectionHandle<string | null> | undefined,
+): string | undefined {
+  const raw: unknown = ctx.get('agentPresets')
+  if (isMinimalAgentPresetsService(raw) && typeof raw.presetForSession === 'function') {
+    return raw.presetForSession(session) ?? undefined
+  }
+  if (fallbackHandle !== undefined) {
+    return fallbackHandle.stateOf(session) ?? undefined
+  }
+  return session.header.agentPreset
 }
 
 interface MinimalWorkingDirectoryService {
@@ -163,6 +215,26 @@ export async function apply(ctx: Context): Promise<void> {
   // Stateless runtime subagent failure reminder for top-level impl-lead and audit-lead sessions.
   installSubagentFailureReminder(ctx)
 
+  // Isolated private fallback projections initialized before optional `tools` mount so
+  // minimal hosts without `sessionProjections` / `agentPresets` fold restored and
+  // seeded-fork sessions accurately with zero initialization race window.
+  let fallbackPresetHandle: ProjectionHandle<string | null> | undefined
+  const privateCtx = new Context()
+  ctx.effect(() => () => privateCtx.fiber.dispose())
+  const fallbackRegistry = new SessionProjectionRegistry(privateCtx)
+  try {
+    const [fallbackRoleHandle, presetHandle] = await Promise.all([
+      fallbackRegistry.register(veRoleProjectionDefinition),
+      fallbackRegistry.register(agentPresetFallbackProjection),
+    ])
+    fallbackPresetHandle = presetHandle
+    ctx.effect(() => registerFallbackVeRoleProjectionHandle(ctx, fallbackRoleHandle))
+  } catch (error) {
+    if (isFiberLoadingOrActive(ctx.fiber.state)) {
+      throw error
+    }
+  }
+
   // Optional Cordis service mount: keeps `inject = ['commands']` unchanged so
   // minimal hosts without `tools` compose cleanly without extra dependencies.
   ctx.inject(['tools'] as never, (inner: Context) => {
@@ -185,6 +257,9 @@ export async function apply(ctx: Context): Promise<void> {
         }
       }
     }
+
+    const whenNotMinimal = ({ agent }: { readonly agent?: { readonly session?: Session } }): boolean =>
+      agent?.session ? resolveCurrentPreset(inner, agent.session, fallbackPresetHandle) !== 'minimal' : true
 
     const disposeDraft = toolsService.register({
       name: 've_check_draft',
@@ -255,7 +330,7 @@ export async function apply(ctx: Context): Promise<void> {
           failures: [...result.failures],
         }
       },
-    })
+    }, { when: whenNotMinimal })
 
     const disposeArtifacts = toolsService.register({
       name: 've_check_artifacts',
@@ -394,7 +469,7 @@ export async function apply(ctx: Context): Promise<void> {
         }
         return result
       },
-    })
+    }, { when: whenNotMinimal })
 
     inner.effect(() => () => {
       pendingPromotionNotes.clear()
@@ -402,20 +477,6 @@ export async function apply(ctx: Context): Promise<void> {
       disposeArtifacts()
     })
   })
-
-  // Isolated private fallback projection so minimal hosts without `sessionProjections`
-  // still fold restored and seeded-fork sessions accurately without deprecated Session APIs.
-  const privateCtx = new Context()
-  ctx.effect(() => () => privateCtx.fiber.dispose())
-  const fallbackRegistry = new SessionProjectionRegistry(privateCtx)
-  try {
-    const fallbackHandle = await fallbackRegistry.register(veRoleProjectionDefinition)
-    ctx.effect(() => registerFallbackVeRoleProjectionHandle(ctx, fallbackHandle))
-  } catch (error) {
-    if (isFiberLoadingOrActive(ctx.fiber.state)) {
-      throw error
-    }
-  }
 }
 
 /** Persistent VE session role types re-exported for callers. */

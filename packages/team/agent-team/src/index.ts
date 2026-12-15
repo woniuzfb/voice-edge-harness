@@ -5,10 +5,16 @@ import z from '@deepseek-ai/schemastery'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-subagent'
 import { TeamError } from './error.ts'
 import { TeamJournal } from './journal.ts'
+import {
+  createFallbackPresetHandle,
+  registerTeamPresetHandle,
+  resolveSessionAgentPreset,
+} from './preset.ts'
 import { teamProjectionDefinition, type TeamProjectionState } from './projection.ts'
 import { TeamTaskBoard } from './task-board.ts'
 import { TeamTaskId } from './types.ts'
@@ -51,6 +57,17 @@ export class TeamService extends TypertRemoteService {
     defaultEnabled: z.boolean().default(false),
   })
 
+  /**
+   * Resolve the active preset id for a Session using authoritative `agentPresets` when mounted
+   * or this TeamService's isolated fallback projection otherwise.
+   * @param ctx - Active Cordis context.
+   * @param session - Target Session.
+   * @returns The active preset id, or `undefined` when none is set.
+   */
+  static resolveSessionAgentPreset(ctx: Context, session: Session): string | undefined {
+    return resolveSessionAgentPreset(ctx, session)
+  }
+
   private projection!: ProjectionHandle<TeamProjectionState>
   private readonly maxTasks: number
   private readonly defaultEnabled: boolean
@@ -73,6 +90,10 @@ export class TeamService extends TypertRemoteService {
 
   protected async [Service.init](): Promise<void> {
     const ctx = this.ctx
+    const presetHandle = await createFallbackPresetHandle(ctx)
+    if (presetHandle !== undefined) {
+      ctx.effect(() => registerTeamPresetHandle(this, presetHandle))
+    }
     this.projection = await ctx.sessionProjections.register(teamProjectionDefinition)
     this.journal = new TeamJournal(ctx, this.projection)
     this.tasks = new TeamTaskBoard(ctx, this.journal, this.maxTasks)
@@ -80,6 +101,7 @@ export class TeamService extends TypertRemoteService {
       ctx.on('agent/created', async ({ agent, source, signal }) => {
         // Child activation ownership is registered after agent/created settles.
         if (source !== 'startup' || agent.session.header.origin === 'subagent') return
+        if (TeamService.resolveSessionAgentPreset(ctx, agent.session) === 'minimal') return
         if (this.projection.stateOf(agent.session).enabled !== undefined) return
         await this.setEnabled(agent, true, signal)
       })
@@ -127,6 +149,7 @@ export class TeamService extends TypertRemoteService {
   async applyDefaultEnabled(agent: Agent, signal?: AbortSignal): Promise<void> {
     if (!this.defaultEnabled) return
     if (agent.session.header.origin === 'subagent') return
+    if (TeamService.resolveSessionAgentPreset(this.ctx, agent.session) === 'minimal') return
     if (this.ctx.agents.get(agent.id) === agent && this.ctx.subagents.rootOf(agent) !== agent) return
     if (this.projection.stateOf(agent.session).enabled !== undefined) return
     signal?.throwIfAborted()

@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, expect, onTestFinished, vi } from 'vitest'
 import { ok } from '@deepseek-ai/dsh-remote-mock'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
-import { createClientTest, type TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
+import { ClientRoster, createClientTest, type TestClient, webApp } from '@deepseek-ai/dsh-client-test-runtime/src/assembly/index.ts'
 import type {
   AccountDetails, AccountUserId, AccountView, SignInAttemptId,
 } from '@deepseek-ai/dsh-deepseek-account/types'
@@ -23,6 +23,20 @@ import { AccountQuotaNotice } from '../src/client/AccountQuotaNotice.tsx'
 import type { AccountQuotaNoticeInjected } from '../src/client/AccountQuotaNotice.tsx'
 
 const it = createClientTest({ roster: webApp })
+const withNotifications = createClientTest({
+  roster: ClientRoster.of([
+    ...webApp.rows,
+    {
+      name: '@deepseek-ai/dsh-client-ui-account-notifications',
+      inject: [
+        '@deepseek-ai/dsh-api-remotes',
+        '@deepseek-ai/dsh-client-locale',
+        '@deepseek-ai/dsh-client-ui-settings-account',
+      ],
+      immediately: false,
+    },
+  ]),
+})
 const withoutAccountAccess = createClientTest({ roster: webApp }, { access: action => action !== 'account/watch' })
 const SELF = '@deepseek-ai/dsh-client-ui-settings-account'
 const view: AccountView = {
@@ -392,7 +406,7 @@ it('uses the Desktop stream origin and exposes the native platform bridge', asyn
 }, 60_000)
 
 
-it('re-reads the account when the shared host returns from top-up, and not from usage or an absent page', async ({ start, mock }) => {
+withNotifications('re-reads the account when the shared host returns from top-up, and not from usage or an absent page', async ({ start, mock }) => {
   vi.stubGlobal('dshDesktop', {})
   const c = await start()
   vi.stubGlobal('dshPlatform', { open: vi.fn(), setBounds: vi.fn(), close: vi.fn() })
@@ -430,7 +444,7 @@ it('re-reads the account when the shared host returns from top-up, and not from 
   expect(mock.remote.account.getProfile).toHaveBeenCalledOnce()
 }, 60_000)
 
-it('re-reads profile and balance but no bonus for the onboarding recharge return, and nothing on supersede or release', async ({ start }) => {
+withNotifications('re-reads profile and balance but no bonus for the onboarding recharge return, and nothing on supersede or release', async ({ start }) => {
   vi.stubGlobal('dshDesktop', {})
   const c = await start()
   vi.stubGlobal('dshPlatform', { open: vi.fn(), setBounds: vi.fn(), close: vi.fn() })
@@ -479,7 +493,7 @@ it('re-reads profile and balance but no bonus for the onboarding recharge return
   expect(c.mock.remote.account.getNotifications.mock.calls.length).toBe(bonusesBefore)
 }, 60_000)
 
-it('waits for an in-flight pre-return read before the post-top-up read', async ({ start }) => {
+withNotifications('waits for an in-flight pre-return read before the post-top-up read', async ({ start }) => {
   vi.stubGlobal('dshDesktop', {})
   const c = await start()
   vi.stubGlobal('dshPlatform', { open: vi.fn(), setBounds: vi.fn(), close: vi.fn() })
@@ -547,7 +561,7 @@ it('ignores a terminal stream error when plugin disposal already owns teardown',
   expect(actions.hooks.account.getSnapshot().failed).toBe(false)
 }, 60_000)
 
-it('samples the build version, language, and UTC offset for every account call', async ({ start }) => {
+withNotifications('samples the build version, language, and UTC offset for every account call', async ({ start }) => {
   vi.stubGlobal('dshDesktop', {})
   const c = await start()
   const actions = operations(c)

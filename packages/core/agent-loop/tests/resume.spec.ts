@@ -52,12 +52,15 @@ async function mountPersistentHarness(root: string, adapter: MockAdapter, compre
   return ctx
 }
 
-/** Remove every `session.lock` under the root: the POSIX forfeit-by-unlink escape hatch, without importing backend internals. */
+/**
+ * Remove every lock file under the root (`.locks/*.lock` and legacy `session.lock`):
+ * the POSIX forfeit-by-unlink escape hatch, without importing backend internals.
+ */
 async function removeSessionLocks(dir: string): Promise<void> {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name)
     if (entry.isDirectory()) await removeSessionLocks(path)
-    else if (entry.name === 'session.lock') await rm(path, { force: true })
+    else if (entry.name.endsWith('.lock')) await rm(path, { force: true })
   }
 }
 

@@ -17,7 +17,7 @@ import {
 import {
   VoiceEdgeAssistantView, VoiceEdgeToolView, VoiceEdgeUserView,
 } from './VoiceEdgeNodes.tsx'
-import { en, zh, type VoiceEdgeKey } from './locales.ts'
+import { de, en, es, fr, ja, pt, ru, zh, type VoiceEdgeKey } from './locales.ts'
 
 export {
   voiceEdgeAssistantDefinition, voiceEdgeToolDefinition, voiceEdgeUserDefinition,
@@ -51,7 +51,7 @@ export function apply(ctx: ClientContext): void {
   ctx.uiConversation.events.register(voiceEdgeUserDefinition)
   ctx.uiConversation.events.register(voiceEdgeAssistantDefinition)
   ctx.uiConversation.events.register(voiceEdgeToolDefinition)
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'ui-voice-edge: dictionaries')
+  ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-voice-edge: dictionaries')
 
   ctx.slots.inject('conversation.chat.node', () => ctx.slots.register({
     name: 'conversation.chat.node',

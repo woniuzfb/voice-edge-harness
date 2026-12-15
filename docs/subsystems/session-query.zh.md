@@ -423,7 +423,7 @@ registerEventExtractor( eventType: string, descriptor: SessionEventExtractorDesc
  * Search the live-preferred logical corpus and group by session.
  * @param request - query text, metadata filters, page size, and cursor.
  * @param exec - optional cancellation control.
- * @returns session hits ranked by their strongest matching event.
+ * @returns session hits ordered newest-first by latest session activity time, with ties ranked by their strongest matching event.
  */
 abstract searchSessions( request: SessionSearchRequest, exec?: SessionSearchExecContext, ): Promise<SessionSearchPage<SessionSearchHit>>
 

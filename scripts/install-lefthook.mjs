@@ -504,28 +504,23 @@ function inspectOwnedHooksDirectory(hooksPath) {
     throw new Error(`refusing to use non-directory or symlinked hooks path ${hooksPath}`)
   }
   if (!existsSync(markerPath)) {
-    console.warn(`[install-lefthook] warning: unowned hooks directory ${hooksPath}, adopting with ownership marker`)
-    writeFileSync(markerPath, ownershipMarkerContent(hooksPath), { mode: 0o600 })
-    return { markerPath, hooksPath }
+    throw new Error(`refusing to overwrite unowned hooks directory ${hooksPath}`)
   }
   const markerStat = lstatSync(markerPath)
   const marker = markerStat.isFile() && !markerStat.isSymbolicLink() && markerStat.nlink === 1
     ? parseOwnershipMarker(readFileSync(markerPath, 'utf8'))
     : undefined
   if (marker === undefined) {
-    console.warn(`[install-lefthook] warning: refreshing invalid ownership marker in ${hooksPath}`)
-    writeFileSync(markerPath, ownershipMarkerContent(hooksPath), { mode: 0o600 })
-    return { markerPath, hooksPath }
+    throw new Error(`refusing to overwrite hooks directory with an invalid ownership marker: ${hooksPath}`)
   }
   for (const name of readdirSync(hooksPath)) {
     if (name === OWNERSHIP_MARKER) continue
     const entryPath = join(hooksPath, name)
     const entryStat = lstatSync(entryPath)
     if (!entryStat.isFile() || entryStat.isSymbolicLink() || entryStat.nlink !== 1) {
-      console.warn(
-        `[install-lefthook] warning: skipping non-regular or multiply linked hook entry ${JSON.stringify(entryPath)}`,
+      throw new Error(
+        `refusing to overwrite non-regular or multiply linked hook entry ${JSON.stringify(entryPath)}`,
       )
-      continue
     }
   }
   return { markerPath, ...marker }

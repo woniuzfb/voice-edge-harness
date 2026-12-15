@@ -21,7 +21,7 @@
   max-width: 100%;
   padding: 10px 16px;
   overflow-wrap: anywhere;
-  border-radius: 22px;
+  border-radius: var(--dsw-radius-xl);
   background: var(--dsw-specific-bubble);
   color: var(--dsw-alias-label-primary);
 }
@@ -41,7 +41,7 @@
   max-width: 100%;
   height: auto;
   margin: 0;
-  border-radius: 8px;
+  border-radius: var(--dsw-radius-sm);
 }
 
 .userImageAlt {
@@ -95,15 +95,17 @@
   height: 26px;
   padding: 5px;
   border: none;
-  border-radius: 8px;
+  border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-tertiary);
   cursor: pointer;
 }
 
-.actionButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
-  color: var(--dsw-alias-label-secondary);
+@media (hover: hover) {
+  .actionButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
 }
 
 .reasoning {
@@ -131,7 +133,7 @@
   min-width: 0;
   max-width: min(680px, 100%);
   padding: 8px 12px;
-  border-radius: 10px;
+  border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
@@ -155,7 +157,7 @@
 .toolStatus {
   flex: none;
   padding: 0 6px;
-  border-radius: 6px;
+  border-radius: var(--dsw-radius-xs);
   font-size: 11px;
   line-height: 18px;
   color: var(--dsw-alias-label-tertiary);

@@ -1048,4 +1048,150 @@ describe('TeamService.applyDefaultEnabled', () => {
     await expect(ctx.agentTeams.applyDefaultEnabled(resumed.agent)).rejects.toBe(failure)
     await resumed.dispose()
   })
+
+  it('skips auto-enabling Team mode for minimal preset sessions on creation and applyDefaultEnabled', async () => {
+    const { ctx } = await setup([], { defaultEnabled: true }, false)
+    const minimalHandle = await ctx.agents.create({
+      sessionId: SessionId('apply-default-minimal-header'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'minimal' },
+    })
+    expect(durable(minimalHandle.agent).enabled).toBeUndefined()
+    expect(ctx.agentTeams.isEnabled(minimalHandle.agent)).toBe(false)
+    expect(minimalHandle.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toEqual([])
+
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+    await ctx.agentTeams.applyDefaultEnabled(minimalHandle.agent)
+    expect(durable(minimalHandle.agent).enabled).toBeUndefined()
+    expect(ctx.agentTeams.isEnabled(minimalHandle.agent)).toBe(false)
+    expect(minimalHandle.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toEqual([])
+    expect(flushSpy).not.toHaveBeenCalled()
+    await minimalHandle.dispose()
+  })
+
+  it('skips applyDefaultEnabled when a session switches to minimal via agent-preset/selected or agentPresets service', async () => {
+    const { ctx, teamFiber } = await setup([], { defaultEnabled: false }, false)
+    const switchedId = SessionId('apply-default-switched-minimal')
+    const serviceId = SessionId('apply-default-service-minimal')
+    await createPersistedRoots(ctx, [switchedId, serviceId])
+    await teamFiber.dispose()
+    await ctx.plugin(TeamService, { defaultEnabled: true })
+
+    const switched = await ctx.agents.resume({
+      resumeSessionId: switchedId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    // Record a blank-session preset switch to minimal.
+    switched.agent.session.append([['agent-preset/selected', { agentPreset: 'minimal' }]] as never)
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+    await ctx.agentTeams.applyDefaultEnabled(switched.agent)
+    expect(durable(switched.agent).enabled).toBeUndefined()
+    expect(ctx.agentTeams.isEnabled(switched.agent)).toBe(false)
+    expect(switched.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toEqual([])
+    expect(flushSpy).not.toHaveBeenCalled()
+
+    // Switching back to standard allows applyDefaultEnabled to write team/mode.
+    switched.agent.session.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    await ctx.agentTeams.applyDefaultEnabled(switched.agent)
+    expect(durable(switched.agent).enabled).toBe(true)
+    expect(ctx.agentTeams.isEnabled(switched.agent)).toBe(true)
+    expect(switched.agent.session.ownEvents().filter(event => event.type === 'team/mode')).toHaveLength(1)
+    await switched.dispose()
+
+    // Optional agentPresets.presetForSession takes precedence when mounted.
+    const serviceResumed = await ctx.agents.resume({
+      resumeSessionId: serviceId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    ctx.provide('agentPresets' as never, {
+      presetForSession: (session: { id: SessionId }) => session.id === serviceId ? 'minimal' : null,
+    } as never)
+    flushSpy.mockClear()
+    await ctx.agentTeams.applyDefaultEnabled(serviceResumed.agent)
+    expect(durable(serviceResumed.agent).enabled).toBeUndefined()
+    expect(ctx.agentTeams.isEnabled(serviceResumed.agent)).toBe(false)
+    expect(flushSpy).not.toHaveBeenCalled()
+    await serviceResumed.dispose()
+  })
+
+  it('folds persisted seeded agent-preset/selected events on cold resume without agentPresets and respects authoritative null', async () => {
+    const { ctx, teamFiber } = await setup([], { defaultEnabled: false }, false)
+    const stdToMinId = SessionId('apply-default-cold-std-to-min')
+    const minToStdId = SessionId('apply-default-cold-min-to-std')
+    const authNullId = SessionId('apply-default-auth-null')
+
+    // Persist sessions with historical agent-preset/selected events, then dispose before mounting TeamService.
+    const h1 = await ctx.agents.create({
+      sessionId: stdToMinId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'standard' },
+    })
+    h1.agent.session.append([['agent-preset/selected', { agentPreset: 'minimal' }]] as never)
+    await ctx.sessions.flush(h1.agent.session)
+    await h1.dispose()
+
+    const h2 = await ctx.agents.create({
+      sessionId: minToStdId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'minimal' },
+    })
+    h2.agent.session.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    await ctx.sessions.flush(h2.agent.session)
+    await h2.dispose()
+
+    const h3 = await ctx.agents.create({
+      sessionId: authNullId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'minimal' },
+    })
+    h3.agent.session.append([['agent-preset/selected', { agentPreset: 'minimal' }]] as never)
+    await ctx.sessions.flush(h3.agent.session)
+    await h3.dispose()
+
+    // Re-mount TeamService after persistence so no live session/event was observed for the seeded events.
+    await teamFiber.dispose()
+    await ctx.plugin(TeamService, { defaultEnabled: true })
+
+    // 1) header:'standard' + seed:'minimal' -> recognized as minimal, applyDefaultEnabled is a no-op.
+    const coldStdToMin = await ctx.agents.resume({
+      resumeSessionId: stdToMinId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const flushSpy = vi.spyOn(ctx.sessions, 'flush')
+    await ctx.agentTeams.applyDefaultEnabled(coldStdToMin.agent)
+    expect(durable(coldStdToMin.agent).enabled).toBeUndefined()
+    expect(ctx.agentTeams.isEnabled(coldStdToMin.agent)).toBe(false)
+    expect(flushSpy).not.toHaveBeenCalled()
+
+    // 3) Live append after cold resume incrementally advances projection back to standard.
+    coldStdToMin.agent.session.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    await ctx.agentTeams.applyDefaultEnabled(coldStdToMin.agent)
+    expect(durable(coldStdToMin.agent).enabled).toBe(true)
+    expect(ctx.agentTeams.isEnabled(coldStdToMin.agent)).toBe(true)
+    await coldStdToMin.dispose()
+
+    // 2) header:'minimal' + seed:'standard' -> recognized as standard, applyDefaultEnabled enables Team mode.
+    const coldMinToStd = await ctx.agents.resume({
+      resumeSessionId: minToStdId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    await ctx.agentTeams.applyDefaultEnabled(coldMinToStd.agent)
+    expect(durable(coldMinToStd.agent).enabled).toBe(true)
+    expect(ctx.agentTeams.isEnabled(coldMinToStd.agent)).toBe(true)
+    await coldMinToStd.dispose()
+
+    // 4) Authoritative agentPresets.presetForSession returning null must NOT fall through to minimal header/seed.
+    const coldAuthNull = await ctx.agents.resume({
+      resumeSessionId: authNullId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    ctx.provide('agentPresets' as never, {
+      presetForSession: () => null,
+    } as never)
+    expect(TeamService.resolveSessionAgentPreset(ctx, coldAuthNull.agent.session)).toBeUndefined()
+    await ctx.agentTeams.applyDefaultEnabled(coldAuthNull.agent)
+    expect(durable(coldAuthNull.agent).enabled).toBe(true)
+    expect(ctx.agentTeams.isEnabled(coldAuthNull.agent)).toBe(true)
+    await coldAuthNull.dispose()
+  })
 })

@@ -25,10 +25,12 @@ afterEach(() => {
   for (const root of fixtureRoots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
+const GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null'
+
 function git(cwd: string, args: string[], input?: string | Buffer): string {
   return execFileSync('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
-    env: { ...process.env, LANG: 'C', LC_ALL: 'C' },
+    env: { ...process.env, LANG: 'C', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL },
     input,
     stdio: ['pipe', 'pipe', 'pipe'],
   }).trim()
@@ -36,7 +38,7 @@ function git(cwd: string, args: string[], input?: string | Buffer): string {
 
 function gitBytes(cwd: string, args: string[], input?: Buffer): Buffer {
   return execFileSync('git', ['-C', cwd, ...args], {
-    env: { ...process.env, LANG: 'C', LC_ALL: 'C' },
+    env: { ...process.env, LANG: 'C', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL },
     input,
     stdio: ['pipe', 'pipe', 'pipe'],
   })

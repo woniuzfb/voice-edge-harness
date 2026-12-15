@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SubagentError } from '@deepseek-ai/dsh-subagent'
-import { TeamTaskId } from '@deepseek-ai/dsh-agent-team'
+import TeamService, { TeamTaskId } from '@deepseek-ai/dsh-agent-team'
 import type { TeamTaskView } from '@deepseek-ai/dsh-agent-team'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { InferValue, ValueSchemaSpec } from '@deepseek-ai/dsh-tools'
@@ -101,6 +101,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     ownerId === undefined ? task : { ...task, owner: ownerName ?? ownerId }
   const enabled = (agent: Agent | undefined): boolean => {
     if (agent === undefined) return false
+    if (TeamService.resolveSessionAgentPreset(ctx, agent.session) === 'minimal') return false
     try {
       return ctx.agentTeams.isEnabled(agent)
     } catch (error: unknown) {

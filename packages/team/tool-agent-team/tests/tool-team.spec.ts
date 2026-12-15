@@ -1060,4 +1060,120 @@ describe('dsh-tool-team', () => {
     expect(toolTeam.name).toBe('tool-agent-team')
     expect(toolTeam.inject).toEqual(['agentTeams', 'subagents', 'tools', 'systemPrompt'])
   })
+
+  it('defensively hides team_task_* tools and team:policy for minimal preset sessions even when team/mode is enabled', async () => {
+    const { ctx, lead } = await setup([], true)
+    // Standard/unset preset exposes all 4 team_task_* tools and team:policy.
+    expect(teamTools(await assembly(ctx, lead))).toEqual(TEAM_TOOLS)
+    const enabledPrompt = await ctx.systemPrompt.assemble({ scope: lead, agent: lead })
+    expect(renderPrompt(enabledPrompt)).toContain('Agent Teams is available in this session.')
+
+    // Session created with header.agentPreset = 'minimal' stays gated even if team/mode is enabled.
+    const minimalHeader = await ctx.agents.create({
+      sessionId: SessionId('tool-team-minimal-header'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'minimal' },
+    })
+    await ctx.agentTeams.setEnabled(minimalHeader.agent, true)
+    expect(teamTools(await assembly(ctx, minimalHeader.agent))).toEqual([])
+    const minimalHeaderPrompt = await ctx.systemPrompt.assemble({ scope: minimalHeader.agent, agent: minimalHeader.agent })
+    expect(renderPrompt(minimalHeaderPrompt)).not.toContain('Agent Teams is available in this session.')
+    await minimalHeader.dispose()
+
+    // Switching an existing session to minimal via agent-preset/selected hides tools and policy; switching back restores them.
+    lead.session.append([['agent-preset/selected', { agentPreset: 'minimal' }]] as never)
+    expect(teamTools(await assembly(ctx, lead))).toEqual([])
+    const switchedMinimalPrompt = await ctx.systemPrompt.assemble({ scope: lead, agent: lead })
+    expect(renderPrompt(switchedMinimalPrompt)).not.toContain('Agent Teams is available in this session.')
+
+    lead.session.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    expect(teamTools(await assembly(ctx, lead))).toEqual(TEAM_TOOLS)
+    const switchedStandardPrompt = await ctx.systemPrompt.assemble({ scope: lead, agent: lead })
+    expect(renderPrompt(switchedStandardPrompt)).toContain('Agent Teams is available in this session.')
+
+    // Optional agentPresets.presetForSession returning minimal also gates tools and policy.
+    ctx.provide('agentPresets' as never, {
+      presetForSession: () => 'minimal',
+    } as never)
+    expect(teamTools(await assembly(ctx, lead))).toEqual([])
+    const serviceMinimalPrompt = await ctx.systemPrompt.assemble({ scope: lead, agent: lead })
+    expect(renderPrompt(serviceMinimalPrompt)).not.toContain('Agent Teams is available in this session.')
+  })
+
+  it('folds persisted seeded agent-preset/selected events on cold resume without agentPresets and respects authoritative null', async () => {
+    const { ctx } = await setup([], false)
+    const stdToMinId = SessionId('tool-team-cold-std-to-min')
+    const minToStdId = SessionId('tool-team-cold-min-to-std')
+    const authNullId = SessionId('tool-team-auth-null')
+
+    // Persist sessions with team/mode enabled + historical agent-preset/selected events.
+    const h1 = await ctx.agents.create({
+      sessionId: stdToMinId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'standard' },
+    })
+    await ctx.agentTeams.setEnabled(h1.agent, true)
+    h1.agent.session.append([['agent-preset/selected', { agentPreset: 'minimal' }]] as never)
+    await ctx.sessions.flush(h1.agent.session)
+    await h1.dispose()
+
+    const h2 = await ctx.agents.create({
+      sessionId: minToStdId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'minimal' },
+    })
+    await ctx.agentTeams.setEnabled(h2.agent, true)
+    h2.agent.session.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    await ctx.sessions.flush(h2.agent.session)
+    await h2.dispose()
+
+    const h3 = await ctx.agents.create({
+      sessionId: authNullId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+      meta: { agentPreset: 'minimal' },
+    })
+    await ctx.agentTeams.setEnabled(h3.agent, true)
+    h3.agent.session.append([['agent-preset/selected', { agentPreset: 'minimal' }]] as never)
+    await ctx.sessions.flush(h3.agent.session)
+    await h3.dispose()
+
+    // 1) header:'standard' + seed:'minimal' -> hides tools and policy on cold resume.
+    const coldStdToMin = await ctx.agents.resume({
+      resumeSessionId: stdToMinId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    expect(teamTools(await assembly(ctx, coldStdToMin.agent))).toEqual([])
+    const coldMinPrompt = await ctx.systemPrompt.assemble({ scope: coldStdToMin.agent, agent: coldStdToMin.agent })
+    expect(renderPrompt(coldMinPrompt)).not.toContain('Agent Teams is available in this session.')
+
+    // 3) Live append after cold resume incrementally restores tools and policy.
+    coldStdToMin.agent.session.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    expect(teamTools(await assembly(ctx, coldStdToMin.agent))).toEqual(TEAM_TOOLS)
+    const coldRestoredPrompt = await ctx.systemPrompt.assemble({ scope: coldStdToMin.agent, agent: coldStdToMin.agent })
+    expect(renderPrompt(coldRestoredPrompt)).toContain('Agent Teams is available in this session.')
+    await coldStdToMin.dispose()
+
+    // 2) header:'minimal' + seed:'standard' -> exposes tools and policy on cold resume.
+    const coldMinToStd = await ctx.agents.resume({
+      resumeSessionId: minToStdId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    expect(teamTools(await assembly(ctx, coldMinToStd.agent))).toEqual(TEAM_TOOLS)
+    const coldStdPrompt = await ctx.systemPrompt.assemble({ scope: coldMinToStd.agent, agent: coldMinToStd.agent })
+    expect(renderPrompt(coldStdPrompt)).toContain('Agent Teams is available in this session.')
+    await coldMinToStd.dispose()
+
+    // 4) Authoritative agentPresets.presetForSession returning null must NOT fall through to minimal header/seed.
+    const coldAuthNull = await ctx.agents.resume({
+      resumeSessionId: authNullId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    ctx.provide('agentPresets' as never, {
+      presetForSession: () => null,
+    } as never)
+    expect(teamTools(await assembly(ctx, coldAuthNull.agent))).toEqual(TEAM_TOOLS)
+    const authNullPrompt = await ctx.systemPrompt.assemble({ scope: coldAuthNull.agent, agent: coldAuthNull.agent })
+    expect(renderPrompt(authNullPrompt)).toContain('Agent Teams is available in this session.')
+    await coldAuthNull.dispose()
+  })
 })

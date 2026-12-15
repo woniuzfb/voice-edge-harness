@@ -1,9 +1,11 @@
 /** Paid selection, independent native requests, audit-before-I/O and cancellation. */
 import { Context, FiberState } from '@deepseek-ai/cordis'
 import { ReasoningEffortId, createUserMessage, createAssistantMessage, type PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { Config as AccountConfig } from '@deepseek-ai/dsh-llm-deepseek-account'
 import { Config as OfficialConfig } from '@deepseek-ai/dsh-llm-deepseek-api-key'
 import { pluginRecordOf, SessionId } from '@deepseek-ai/dsh-session'
+import * as SessionLogDeepSeek from '@deepseek-ai/dsh-session-log-deepseek'
 import { TimeoutReason } from '@deepseek-ai/dsh-timeout'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import Translator from '../src/index.ts'
@@ -80,7 +82,9 @@ describe('native Flash translation', () => {
 
   it.each(['deepseek-account', 'deepseek-official'] as const)(
     'keeps the enabled shipped session-log extension out of paid %s requests', async (provider) => {
-      const b = await paidFixture(cleanups, { withSessionLog: true }), session = b.session!
+      const b = await paidFixture(cleanups), session = b.session!
+      await b.ctx.plugin(DeepSeekLlmApiExtensionRegistry)
+      await b.ctx.plugin(SessionLogDeepSeek, { enabled: true })
       session.append('turn/start', { turn: 1 })
       session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Private main input and tool context' }],
         source: { kind: 'user' } }), { surfaceOp: 'append' })

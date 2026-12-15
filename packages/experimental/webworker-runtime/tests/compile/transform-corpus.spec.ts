@@ -13,8 +13,12 @@
  * The corpus is the build output, so this skips on a tree that has none.
  */
 import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { expect, test, TestRunner } from 'vitest'
+import { discover } from './discover-corpus.ts'
 
 const runner = fileURLToPath(new URL('./transform-corpus-check.ts', import.meta.url))
 
@@ -86,5 +90,30 @@ test.each([
   expect(output).toContain(finding)
   if (finding.startsWith('- UNEXPECTED BASELINE FAILURE')) {
     expect(output).toContain(`- UNEXPECTED BASELINE FAILURE ${bundle}: ${message}\n`)
+  }
+})
+
+test('discover skips orphaned lib/index.js directories without package.json', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-discover-corpus-'))
+  try {
+    const writeFile = (relativePath: string, content: string): void => {
+      const target = join(root, relativePath)
+      mkdirSync(join(target, '..'), { recursive: true })
+      writeFileSync(target, content)
+    }
+    writeFile('packages/core/valid-pkg/package.json', '{"name":"valid-pkg"}\n')
+    writeFile('packages/core/valid-pkg/lib/index.js', 'export {}\n')
+    writeFile('packages/core/orphan-pkg/lib/index.js', 'export {}\n')
+    writeFile('packages/core/no-lib-pkg/package.json', '{"name":"no-lib-pkg"}\n')
+    writeFile('vendor/valid-vendor/package.json', '{"name":"valid-vendor"}\n')
+    writeFile('vendor/valid-vendor/lib/index.js', 'export {}\n')
+    writeFile('vendor/orphan-vendor/lib/index.js', 'export {}\n')
+
+    expect(discover(root)).toEqual([
+      join(root, 'packages', 'core', 'valid-pkg', 'lib', 'index.js'),
+      join(root, 'vendor', 'valid-vendor', 'lib', 'index.js'),
+    ])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

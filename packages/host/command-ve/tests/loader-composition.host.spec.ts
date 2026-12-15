@@ -8,7 +8,7 @@ import Include from '@deepseek-ai/cordis-plugin-include'
 import Loader, { type ModuleLoaderV2 } from '@deepseek-ai/cordis-plugin-loader'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import * as CommandVePlugin from '../src/index.ts'
 import { ensureRepoRoleLessons, ROLE_LESSON_ROLES, ROLE_LESSON_SEED_FILES } from '../src/seeds.ts'
 
@@ -345,5 +345,130 @@ describe('command-ve real Loader composition & HMR disposal', () => {
     await Promise.all([...(veRuntime?.fibers ?? [])].map(fiber => fiber.dispose()))
     expect(registeredTools.has('ve_check_draft')).toBe(false)
     expect(registeredTools.has('ve_check_artifacts')).toBe(false)
+  })
+
+  it('hides ve_check_draft and ve_check_artifacts on minimal preset and exposes them on standard preset', async () => {
+    const registeredWhen = new Map<string, (ctx: { readonly agent?: { readonly session?: unknown } }) => boolean | Promise<boolean>>()
+
+    context = new Context()
+    await context.plugin(SessionStore)
+    await context.plugin(CommandRuntime)
+    context.provide('tools', {
+      register(
+        def: { readonly name: string },
+        options?: { readonly when?: (ctx: { readonly agent?: { readonly session?: unknown } }) => boolean | Promise<boolean> },
+      ) {
+        if (options?.when !== undefined) {
+          registeredWhen.set(def.name, options.when)
+        }
+        return () => {
+          registeredWhen.delete(def.name)
+        }
+      },
+    } as never)
+
+    await context.plugin(CommandVePlugin)
+
+    const draftWhen = registeredWhen.get('ve_check_draft')
+    const artifactsWhen = registeredWhen.get('ve_check_artifacts')
+    expect(draftWhen).toBeDefined()
+    expect(artifactsWhen).toBeDefined()
+
+    // Missing agent/session defaults to visible.
+    expect(await draftWhen!({})).toBe(true)
+    expect(await artifactsWhen!({})).toBe(true)
+
+    // Standard preset session is visible.
+    const standardSession = context.sessions.create(SessionId('ve-tool-standard'), { meta: { agentPreset: 'standard' } })
+    expect(await draftWhen!({ agent: { session: standardSession } })).toBe(true)
+    expect(await artifactsWhen!({ agent: { session: standardSession } })).toBe(true)
+
+    // Minimal preset header hides both tools.
+    const minimalSession = context.sessions.create(SessionId('ve-tool-minimal'), { meta: { agentPreset: 'minimal' } })
+    expect(await draftWhen!({ agent: { session: minimalSession } })).toBe(false)
+    expect(await artifactsWhen!({ agent: { session: minimalSession } })).toBe(false)
+
+    // Switching from standard to minimal via agent-preset/selected hides both tools; switching back restores them.
+    standardSession.append([['agent-preset/selected', { agentPreset: 'minimal' }]] as never)
+    expect(await draftWhen!({ agent: { session: standardSession } })).toBe(false)
+    expect(await artifactsWhen!({ agent: { session: standardSession } })).toBe(false)
+
+    standardSession.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    expect(await draftWhen!({ agent: { session: standardSession } })).toBe(true)
+    expect(await artifactsWhen!({ agent: { session: standardSession } })).toBe(true)
+
+    // Optional agentPresets.presetForSession takes precedence when mounted.
+    context.provide('agentPresets' as never, {
+      presetForSession: (session: { id: SessionId }) => session.id === standardSession.id ? 'minimal' : 'standard',
+    } as never)
+    expect(await draftWhen!({ agent: { session: standardSession } })).toBe(false)
+    expect(await artifactsWhen!({ agent: { session: standardSession } })).toBe(false)
+    expect(await draftWhen!({ agent: { session: minimalSession } })).toBe(true)
+    expect(await artifactsWhen!({ agent: { session: minimalSession } })).toBe(true)
+  })
+
+  it('folds seeded agent-preset/selected events without agentPresets, advances on live append, and never penetrates authoritative null', async () => {
+    const registeredWhen = new Map<string, (ctx: { readonly agent?: { readonly session?: unknown } }) => boolean | Promise<boolean>>()
+
+    context = new Context()
+    await context.plugin(SessionStore)
+    await context.plugin(CommandRuntime)
+    context.provide('tools', {
+      register(
+        def: { readonly name: string },
+        options?: { readonly when?: (ctx: { readonly agent?: { readonly session?: unknown } }) => boolean | Promise<boolean> },
+      ) {
+        if (options?.when !== undefined) {
+          registeredWhen.set(def.name, options.when)
+        }
+        return () => {
+          registeredWhen.delete(def.name)
+        }
+      },
+    } as never)
+
+    await context.plugin(CommandVePlugin)
+
+    const draftWhen = registeredWhen.get('ve_check_draft')!
+    const artifactsWhen = registeredWhen.get('ve_check_artifacts')!
+
+    const makeSeed = (agentPreset: string): SessionEvent => ({
+      type: 'agent-preset/selected',
+      seq: SessionSeq(0),
+      time: 1,
+      data: { agentPreset },
+    } as never)
+
+    // 1) header:'standard' + seed:'minimal' (seed events never emit on 'session/event') -> hidden.
+    const seededStdToMin = context.sessions.create(SessionId('ve-seeded-std-to-min'), {
+      meta: { agentPreset: 'standard' },
+      seed: [makeSeed('minimal')],
+    })
+    expect(await draftWhen({ agent: { session: seededStdToMin } })).toBe(false)
+    expect(await artifactsWhen({ agent: { session: seededStdToMin } })).toBe(false)
+
+    // 3) Live append after seeded restore incrementally advances projection back to standard -> visible.
+    seededStdToMin.append([['agent-preset/selected', { agentPreset: 'standard' }]] as never)
+    expect(await draftWhen({ agent: { session: seededStdToMin } })).toBe(true)
+    expect(await artifactsWhen({ agent: { session: seededStdToMin } })).toBe(true)
+
+    // 2) header:'minimal' + seed:'standard' -> visible.
+    const seededMinToStd = context.sessions.create(SessionId('ve-seeded-min-to-std'), {
+      meta: { agentPreset: 'minimal' },
+      seed: [makeSeed('standard')],
+    })
+    expect(await draftWhen({ agent: { session: seededMinToStd } })).toBe(true)
+    expect(await artifactsWhen({ agent: { session: seededMinToStd } })).toBe(true)
+
+    // 4) Authoritative agentPresets.presetForSession returning null must NOT fall through to minimal header/seed.
+    const seededAuthNull = context.sessions.create(SessionId('ve-seeded-auth-null'), {
+      meta: { agentPreset: 'minimal' },
+      seed: [makeSeed('minimal')],
+    })
+    context.provide('agentPresets' as never, {
+      presetForSession: () => null,
+    } as never)
+    expect(await draftWhen({ agent: { session: seededAuthNull } })).toBe(true)
+    expect(await artifactsWhen({ agent: { session: seededAuthNull } })).toBe(true)
   })
 })

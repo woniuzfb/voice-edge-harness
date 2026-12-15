@@ -18,9 +18,9 @@
  * Run: tsx tests/compile/transform-corpus-check.ts [files...]
  * With no arguments it discovers the corpus itself.
  */
-import { readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { discover } from './discover-corpus.ts'
 
 const repositoryRoot = fileURLToPath(new URL('../../../../../', import.meta.url))
 const DOCKKIT_BUNDLE = 'packages/client/ui-dockkit/lib/index.js'
@@ -52,40 +52,6 @@ const log = (line: string): void => {
 const fail = (line: string): void => {
   failures += 1
   log(line)
-}
-
-/** @returns Built bundles under a two-level package directory, in stable order. */
-function discover(): string[] {
-  const found: string[] = []
-  /** @returns Sorted subdirectory names, or none when the path is not a readable directory. */
-  const subdirectories = (path: string): string[] => {
-    try {
-      return readdirSync(path, { withFileTypes: true })
-        .filter(entry => entry.isDirectory())
-        .map(entry => entry.name)
-        .sort()
-    } catch {
-      return []
-    }
-  }
-  for (const group of ['packages', 'vendor']) {
-    const groupDirectory = join(repositoryRoot, group)
-    for (const entry of subdirectories(groupDirectory)) {
-      // `packages/<group>/<package>/lib/index.js`, `vendor/<package>/lib/index.js`.
-      const candidates = group === 'vendor'
-        ? [join(groupDirectory, entry, 'lib', 'index.js')]
-        : subdirectories(join(groupDirectory, entry))
-          .map(child => join(groupDirectory, entry, child, 'lib', 'index.js'))
-      for (const candidate of candidates) {
-        try {
-          if (statSync(candidate).isFile()) found.push(candidate)
-        } catch {
-          // No bundle for this package: it may not build a runtime artifact.
-        }
-      }
-    }
-  }
-  return found
 }
 
 /**

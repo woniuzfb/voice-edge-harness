@@ -202,16 +202,45 @@ describe('worktree checkout Git configuration', () => {
     await git(root, 'commit', '-m', 'foreign attributes')
     const attributesCommit = await git(root, 'rev-parse', 'HEAD')
     await git(root, 'checkout', 'main')
+
+    let supportsAttrSource = true
+    try {
+      await git(root, '--attr-source=HEAD', 'check-attr', '-a', 'tracked.txt')
+    } catch {
+      supportsAttrSource = false
+    }
+
     vi.stubEnv('GIT_ATTR_SOURCE', attributesCommit)
-    const control = join(root, 'ordinary-checkout')
-    await git(root, 'worktree', 'add', '-b', 'ordinary', control)
-    expect(await contents(join(control, 'tracked.txt'))).toBe('initial\r\n')
+
+    if (supportsAttrSource) {
+      const control = join(root, 'ordinary-checkout')
+      await git(root, 'worktree', 'add', '-b', 'ordinary', control)
+      expect(await contents(join(control, 'tracked.txt'))).toBe('initial\r\n')
+
+      ctx = await harness(root)
+      const created = await ctx.worktrees.create(testAgent(ctx, root), { name: 'selected' })
+
+      expect(created.baseCommit).toBe(baseCommit)
+      expect(await contents(join(created.path, 'tracked.txt'))).toBe('initial\n')
+      return
+    }
 
     ctx = await harness(root)
-    const created = await ctx.worktrees.create(testAgent(ctx, root), { name: 'selected' })
+    const spawnSpy = vi.spyOn(ctx.subprocess, 'spawn')
+    try {
+      const created = await ctx.worktrees.create(testAgent(ctx, root), { name: 'selected' })
 
-    expect(created.baseCommit).toBe(baseCommit)
-    expect(await contents(join(created.path, 'tracked.txt'))).toBe('initial\n')
+      expect(spawnSpy.mock.calls.length).toBeGreaterThan(0)
+      for (const call of spawnSpy.mock.calls) {
+        const options = call[0]
+        expect(Object.hasOwn(options.env ?? {}, 'GIT_ATTR_SOURCE')).toBe(true)
+        expect(options.env?.GIT_ATTR_SOURCE).toBeUndefined()
+      }
+      expect(created.baseCommit).toBe(baseCommit)
+      expect(await contents(join(created.path, 'tracked.txt'))).toBe('initial\n')
+    } finally {
+      spawnSpy.mockRestore()
+    }
   })
 
   it('honors repository-local replacement refs while reporting the resolved object name', async () => {

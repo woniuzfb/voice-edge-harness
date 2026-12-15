@@ -3323,7 +3323,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: 'abstract searchSessions( request: SessionSearchRequest, exec?: SessionSearchExecContext, ): Promise<SessionSearchPage<SessionSearchHit>>',
         description: 'Search the live-preferred logical corpus and group by session.',
         parameters: [{ name: 'request', description: 'query text, metadata filters, page size, and cursor.' }, { name: 'exec', description: 'optional cancellation control.' }],
-        returns: 'session hits ranked by their strongest matching event.',
+        returns: 'session hits ordered newest-first by latest session activity time, with ties ranked by their strongest matching event.',
       },
       {
         signature: 'abstract searchEvents( request: SessionEventSearchRequest, exec?: SessionSearchExecContext, ): Promise<SessionEventSearchPage>',

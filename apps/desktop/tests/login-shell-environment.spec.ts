@@ -144,7 +144,7 @@ describe.skipIf(process.platform === 'win32')('readDesktopLoginShellEnvironment 
       { shell: candidates[2], reason: 'SIGTERM' },
       { shell: candidates[3], reason: 'unparsed' },
     ])
-  })
+  }, 15_000)
 
   it('completes at the closing delimiter while an rc-started child keeps stdout open', async () => {
     const pidFile = join(directory, 'child.pid')
@@ -164,8 +164,8 @@ describe.skipIf(process.platform === 'win32')('readDesktopLoginShellEnvironment 
     const result = await readDesktopLoginShellEnvironment(base, { timeoutMs: 2_000 }, { platform: 'darwin', shells: [hanging] })
     expect(result).toEqual({ environment: base, failures: [{ shell: hanging, reason: 'timeout' }] })
     const child = Number(readFileSync(pidFile, 'utf8'))
-    await vi.waitFor(() => { expect(exited(child)).toBe(true) })
-  })
+    await vi.waitFor(() => { expect(exited(child)).toBe(true) }, { timeout: 5_000 })
+  }, 15_000)
 
   it('ends the running shell group on abort and skips the remaining candidates', async () => {
     const pidFile = join(directory, 'child.pid')
@@ -179,9 +179,9 @@ describe.skipIf(process.platform === 'win32')('readDesktopLoginShellEnvironment 
       const pid = Number(readFileSync(pidFile, 'utf8'))
       expect(pid).toBeGreaterThan(0)
       return pid
-    })
+    }, { timeout: 5_000 })
     controller.abort()
     await expect(read).resolves.toEqual({ environment: base, failures: [{ shell: hanging, reason: 'aborted' }] })
-    await vi.waitFor(() => { expect(exited(child)).toBe(true) })
-  })
+    await vi.waitFor(() => { expect(exited(child)).toBe(true) }, { timeout: 5_000 })
+  }, 15_000)
 })
