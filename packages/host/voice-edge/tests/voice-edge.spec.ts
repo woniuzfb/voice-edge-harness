@@ -2148,4 +2148,229 @@ describe('wait_agent bridged nextTurn settlement wake', () => {
     expect(followup.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
     expect(waitExecuteCount).toBe(beforeFollowupCount)
   }, 30_000)
+
+  it('BUG_REPRO: in-flight disconnect after settlement wake before response write does not advance reportedNextTurnIds', async () => {
+    const ctx = await boot()
+    let waitExecuteCount = 0
+    let waitStarted!: () => void
+    const waitReady = new Promise<void>((resolve) => { waitStarted = resolve })
+    let abortObserved!: () => void
+    const abortObservedReady = new Promise<void>((resolve) => { abortObserved = resolve })
+    let releaseUnwind!: () => void
+    const unwindGate = new Promise<void>((resolve) => { releaseUnwind = resolve })
+
+    ctx.tools.register(defineTool({
+      name: 'wait_agent',
+      description: 'Controlled wait_agent that pauses unwinding after abort so disconnect can race response write.',
+      parameters: {
+        timeout_ms: { type: 'integer', description: 'Wait duration in milliseconds.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { timedOut: { type: 'boolean', required: true } },
+        },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      execute(_args, exec) {
+        waitExecuteCount += 1
+        waitStarted()
+        return new Promise((_resolve, reject) => {
+          exec.signal.addEventListener('abort', () => {
+            abortObserved()
+            void unwindGate.then(() => {
+              reject(new Error('aborted'))
+            })
+          }, { once: true })
+        })
+      },
+    }))
+
+    const key = 'conv-wait-inflight-disconnect-race'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    const disconnectController = new AbortController()
+    const disconnectedReq = fetch(`http://127.0.0.1:${String(ctx.webServer.port)}/api/voice-edge/tool/execute`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify({
+        conversation_key: key,
+        call_id: 'call-wait-inflight-drop',
+        name: 'wait_agent',
+        arguments: { timeout_ms: 120_000 },
+      }),
+      signal: disconnectController.signal,
+    }).catch(() => undefined)
+    await waitReady
+
+    // Deliver settlement while wait_agent is in-flight -> WAKE_ON_SETTLEMENT aborts exec.signal.
+    const msg = makeInboxMessage('settle-inflight-drop', 'subagent-settled')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(msg)
+    ctx.emit('agent/inbox/inserted', { agent, message: msg })
+    await abortObservedReady
+
+    // Client disconnects BEFORE wait_agent finishes unwinding and writes HTTP 200.
+    disconnectController.abort()
+    await disconnectedReq
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // Let executeTool finish and attempt send(res, 200, ...); res is destroyed so cursor must NOT advance.
+    releaseUnwind()
+    await new Promise(resolve => setTimeout(resolve, 40))
+
+    // Next live wait_agent must short-circuit within milliseconds without calling wait_agent.execute again.
+    const beforeFollowupCount = waitExecuteCount
+    const t0 = Date.now()
+    const followup = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-after-drop',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+    expect(Date.now() - t0).toBeLessThan(2000)
+    expect(followup.status).toBe(200)
+    expect(followup.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+    expect(waitExecuteCount).toBe(beforeFollowupCount)
+  }, 30_000)
+
+  it('PRESERVATION: settlement arriving after wake before response write is not swallowed by commit', async () => {
+    const ctx = await boot()
+    let waitExecuteCount = 0
+    let firstStarted!: () => void
+    const firstReady = new Promise<void>((resolve) => { firstStarted = resolve })
+    let abortObserved!: () => void
+    const abortObservedReady = new Promise<void>((resolve) => { abortObserved = resolve })
+    let releaseUnwind!: () => void
+    const unwindGate = new Promise<void>((resolve) => { releaseUnwind = resolve })
+
+    ctx.tools.register(defineTool({
+      name: 'wait_agent',
+      description: 'Controlled wait_agent for testing post-wake settlement arrival.',
+      parameters: {
+        timeout_ms: { type: 'integer', description: 'Wait duration in milliseconds.' },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: { timedOut: { type: 'boolean', required: true } },
+        },
+        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+      },
+      execute(_args, exec) {
+        waitExecuteCount += 1
+        if (waitExecuteCount === 1) firstStarted()
+        return new Promise((_resolve, reject) => {
+          exec.signal.addEventListener('abort', () => {
+            if (waitExecuteCount === 1) {
+              abortObserved()
+              void unwindGate.then(() => { reject(new Error('aborted')) })
+            } else {
+              reject(new Error('aborted'))
+            }
+          }, { once: true })
+        })
+      },
+    }))
+
+    const key = 'conv-wait-settlement-2-preserved'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    const firstReq = post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-first',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+    await firstReady
+
+    // settlement-1 wakes the first wait_agent.
+    const settle1 = makeInboxMessage('settle-1', 'subagent-settled')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(settle1)
+    ctx.emit('agent/inbox/inserted', { agent, message: settle1 })
+    await abortObservedReady
+
+    // settlement-2 arrives AFTER wake fired but BEFORE HTTP 200 is written and committed.
+    const settle2 = makeInboxMessage('settle-2', 'subagent-settled')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(settle2)
+    ctx.emit('agent/inbox/inserted', { agent, message: settle2 })
+
+    releaseUnwind()
+    const first = await firstReq
+    expect(first.status).toBe(200)
+    expect(first.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+
+    // Second wait_agent must short-circuit immediately on settlement-2 (not swallowed).
+    const beforeSecondCount = waitExecuteCount
+    const second = await post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-second',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+    expect(second.status).toBe(200)
+    expect(second.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+    expect(waitExecuteCount).toBe(beforeSecondCount)
+  }, 30_000)
+
+  it('PRESERVATION: consecutive queued wait_agent calls do not double-wake on the same settlement', async () => {
+    const ctx = await boot()
+    let waitExecuteCount = 0
+    let secondWaitStarted!: () => void
+    const secondWaitReady = new Promise<void>((resolve) => { secondWaitStarted = resolve })
+    registerStubWaitAgent(ctx, {
+      onStart: () => {
+        waitExecuteCount += 1
+        secondWaitStarted()
+      },
+    })
+
+    const key = 'conv-wait-consecutive-queued'
+    expect((await post(ctx, '/session/bind', { conversation_key: key, model: 'm' })).status).toBe(200)
+    const agent = ctx.agents.get(sessionIdFor(key))
+    expect(agent).toBeDefined()
+    if (agent === undefined) return
+
+    ;(agent.inbox.nextTurn as UserMessage[]).push(makeInboxMessage('settle-queued-1', 'subagent-settled'))
+
+    // Fire two wait_agent requests back-to-back so the second queues behind the first on convo.chain.
+    const firstReq = post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-q1',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+    const secondReq = post(ctx, '/tool/execute', {
+      conversation_key: key,
+      call_id: 'call-wait-q2',
+      name: 'wait_agent',
+      arguments: { timeout_ms: 120_000 },
+    })
+
+    const first = await firstReq
+    expect(first.status).toBe(200)
+    expect(first.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+
+    // Second queued wait_agent must NOT double-wake on settle-queued-1; it must enter wait_agent.execute.
+    await secondWaitReady
+    expect(waitExecuteCount).toBe(1)
+
+    const settle2 = makeInboxMessage('settle-queued-2', 'subagent-settled')
+    ;(agent.inbox.nextTurn as UserMessage[]).push(settle2)
+    ctx.emit('agent/inbox/inserted', { agent, message: settle2 })
+
+    const second = await secondReq
+    expect(second.status).toBe(200)
+    expect(second.payload['tool_result']).toEqual({ isError: false, text: '{"timedOut":false}' })
+  }, 30_000)
 })

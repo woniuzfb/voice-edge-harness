@@ -10,6 +10,7 @@ import { constants as fsConstants, type Stats } from 'node:fs'
 import { lstat, open, readdir, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { validateRelativePath } from './path-safety.ts'
+import { REVIEW_PROTOCOL_INVARIANTS } from './review-protocol-ssot.ts'
 import {
   isPlainRecord,
   isWorkflowStageId,
@@ -36,6 +37,7 @@ import type {
   CandidateKind,
   CheckRepoArtifactsOptions,
   ComparisonVerdict,
+  DraftStatus,
   DualReviewPhase,
   ExternalReviewRecord,
   FinalOutcome,
@@ -187,17 +189,14 @@ const DOC_EXEMPTION_PHASES: ReadonlySet<DualReviewPhase> = new Set([
   'milestone_a',
   'stage_4_compare',
 ])
-const CODE_EXEMPTION_PHASES: ReadonlySet<DualReviewPhase> = new Set([
-  'stage_3_initial',
-  'stage_3_fresh_pair',
-  'stage_5_rework',
-  'post_finalize_rework',
-])
+const CODE_EXEMPTION_PHASES: ReadonlySet<DualReviewPhase> = new Set<DualReviewPhase>(
+  REVIEW_PROTOCOL_INVARIANTS.implDualReviewPhases,
+)
 const STAGE_ALLOWED_DUAL_REVIEW_PHASES: Readonly<Record<WorkflowStageId, ReadonlySet<DualReviewPhase>>> = {
   stage_0: new Set(),
   stage_1_milestone_a: new Set(['milestone_a']),
   stage_2_milestone_b: new Set(),
-  stage_3_pre_pass: new Set(['stage_3_initial', 'stage_3_fresh_pair']),
+  stage_3_pre_pass: new Set(['stage_3']),
   stage_4_compare: new Set(['stage_4_compare']),
   stage_5_rework: new Set(['stage_5_rework']),
   stage_6_finalize: new Set(['post_finalize_rework']),
@@ -253,17 +252,14 @@ const MIN_SUBSTANTIVE_CHARS = 80
 const MAX_REPORT_READ_BYTES = 1_048_576
 const MAX_EXEMPTION_DOC_BYTES = 1_048_576
 const MAX_EXEMPTION_DOC_LINES = 120
-const MAX_MILESTONE_A_ROUNDS = 3
-const MAX_STAGE_3_ROUNDS = 3
-const MAX_REWORK_ROUNDS = 3
-const STRICT_REWORK_RUN_ID_CUTOFF = '2026-12-17_1837'
-const RUN_ID_TIMESTAMP_PREFIX_RE = /^(\d{4}-\d{2}-\d{2}_\d{4})_/u
+const MAX_MILESTONE_A_ROUNDS = REVIEW_PROTOCOL_INVARIANTS.maxRoundsPerBatch
+const MAX_STAGE_3_ROUNDS = REVIEW_PROTOCOL_INVARIANTS.maxRoundsPerBatch
+const MAX_REWORK_ROUNDS = REVIEW_PROTOCOL_INVARIANTS.maxRoundsPerBatch
 
-function isStrictReworkEnforcementRun(runId: string): boolean {
-  const match = RUN_ID_TIMESTAMP_PREFIX_RE.exec(runId)
-  if (match?.[1] === undefined) return true
-  return match[1] >= STRICT_REWORK_RUN_ID_CUTOFF
-}
+const TERMINAL_DRAFT_STATUS_LIST: readonly DraftStatus[] = ['FROZEN', 'CLOSED', 'SUPERSEDED']
+
+/** Terminal foreman draft statuses skipped during unscoped repo-wide artifact scans. */
+export const TERMINAL_DRAFT_STATUSES: ReadonlySet<string> = new Set(TERMINAL_DRAFT_STATUS_LIST)
 
 /**
  * Two-phase Fail-Closed closed-fence line index collector (CommonMark §4.5):
@@ -915,14 +911,28 @@ function getMaxRoundDualReviewsForPhase(
   dualReviews: readonly ManifestDualReviewRecord[],
   phase: DualReviewPhase,
 ): readonly ManifestDualReviewRecord[] {
-  let maxRound = 0
+  const maxRoundByBatch = new Map<number, number>()
   for (const dr of dualReviews) {
-    if (dr.phase === phase && dr.round > maxRound) {
-      maxRound = dr.round
+    if (dr.phase !== phase) continue
+    const batch = dr.rework_batch ?? 1
+    const prevMax = maxRoundByBatch.get(batch) ?? 0
+    if (dr.round > prevMax) {
+      maxRoundByBatch.set(batch, dr.round)
     }
   }
-  if (maxRound === 0) return []
-  return dualReviews.filter(dr => dr.phase === phase && dr.round === maxRound)
+  if (maxRoundByBatch.size === 0) return []
+  const sortedBatches = [...maxRoundByBatch.keys()].sort((a, b) => a - b)
+  const result: ManifestDualReviewRecord[] = []
+  for (const batch of sortedBatches) {
+    const maxRound = maxRoundByBatch.get(batch)
+    if (maxRound === undefined) continue
+    for (const dr of dualReviews) {
+      if (dr.phase === phase && (dr.rework_batch ?? 1) === batch && dr.round === maxRound) {
+        result.push(dr)
+      }
+    }
+  }
+  return result
 }
 
 async function validateManifestDualReviewsAndStageGates(
@@ -935,7 +945,6 @@ async function validateManifestDualReviewsAndStageGates(
 ): Promise<void> {
   const dualReviews = manifest.dual_reviews ?? []
   const stageGates = manifest.stage_gates ?? []
-  const strictRework = isStrictReworkEnforcementRun(runId)
 
   // Step A: Validate every dual_reviews entry & build lookup maps
   const dualReviewById = new Map<string, ManifestDualReviewRecord>()
@@ -983,30 +992,6 @@ async function validateManifestDualReviewsAndStageGates(
       })
     }
 
-    if (dr.phase === 'stage_3_fresh_pair' && !dr.is_fresh_pair) {
-      drValid = false
-      issues.push({
-        kind: 'run_manifest',
-        owner: 'impl-lead',
-        file: relManifestPath,
-        code: 'dual_review_invalid',
-        message: `${label}: phase "stage_3_fresh_pair" requires is_fresh_pair === true.`,
-        hint: 'Set is_fresh_pair=true and dispatch a zero-prior-findings Fresh-Pair for stage_3_fresh_pair.',
-      })
-    }
-
-    if (dr.phase === 'stage_3_initial' && dr.is_fresh_pair) {
-      drValid = false
-      issues.push({
-        kind: 'run_manifest',
-        owner: 'impl-lead',
-        file: relManifestPath,
-        code: 'dual_review_invalid',
-        message: `${label}: phase "stage_3_initial" requires is_fresh_pair === false.`,
-        hint: 'Set is_fresh_pair=false for stage_3_initial.',
-      })
-    }
-
     if (dr.phase === 'milestone_a' && dr.round > MAX_MILESTONE_A_ROUNDS) {
       drValid = false
       issues.push({
@@ -1015,11 +1000,11 @@ async function validateManifestDualReviewsAndStageGates(
         file: relManifestPath,
         code: 'dual_review_invalid',
         message: `${label}: phase "milestone_a" round ${dr.round} exceeds maximum allowed rounds (${MAX_MILESTONE_A_ROUNDS}).`,
-        hint: `Milestone A dual review is strictly capped at <= ${MAX_MILESTONE_A_ROUNDS} rounds (never run round 4); remove invalid round > ${MAX_MILESTONE_A_ROUNDS} records and close within rounds 1..${MAX_MILESTONE_A_ROUNDS}.`,
+        hint: `Milestone A dual review is strictly capped at <= ${MAX_MILESTONE_A_ROUNDS} rounds (never run round ${MAX_MILESTONE_A_ROUNDS + 1}); remove invalid round > ${MAX_MILESTONE_A_ROUNDS} records and close within rounds 1..${MAX_MILESTONE_A_ROUNDS}.`,
       })
     }
 
-    if ((dr.phase === 'stage_3_initial' || dr.phase === 'stage_3_fresh_pair') && dr.round > MAX_STAGE_3_ROUNDS) {
+    if (dr.phase === 'stage_3' && dr.round > MAX_STAGE_3_ROUNDS) {
       drValid = false
       issues.push({
         kind: 'run_manifest',
@@ -1031,27 +1016,17 @@ async function validateManifestDualReviewsAndStageGates(
       })
     }
 
-    if (strictRework && (dr.phase === 'stage_5_rework' || dr.phase === 'post_finalize_rework')) {
-      if (!dr.is_fresh_pair) {
-        drValid = false
-        issues.push({
-          kind: 'run_manifest',
-          owner: 'impl-lead',
-          file: relManifestPath,
-          code: 'dual_review_invalid',
-          message: `${label}: phase "${dr.phase}" requires is_fresh_pair === true.`,
-          hint: `Set is_fresh_pair=true and dispatch a zero-prior-findings Fresh-Pair for ${dr.phase}.`,
-        })
-      }
+    if (dr.phase === 'stage_5_rework' || dr.phase === 'post_finalize_rework') {
       if (dr.round > MAX_REWORK_ROUNDS) {
         drValid = false
+        const batch = dr.rework_batch ?? 1
         issues.push({
           kind: 'run_manifest',
           owner: 'impl-lead',
           file: relManifestPath,
           code: 'dual_review_invalid',
-          message: `${label}: phase "${dr.phase}" round ${dr.round} exceeds maximum allowed rounds (${MAX_REWORK_ROUNDS}).`,
-          hint: `Rework dual review for "${dr.phase}" is strictly capped at <= ${MAX_REWORK_ROUNDS} rounds (never run round ${MAX_REWORK_ROUNDS + 1}); remove invalid round > ${MAX_REWORK_ROUNDS} records and close within rounds 1..${MAX_REWORK_ROUNDS}.`,
+          message: `${label}: phase "${dr.phase}" (batch ${batch}) round ${dr.round} exceeds maximum allowed rounds (${MAX_REWORK_ROUNDS}).`,
+          hint: `Each rework batch for "${dr.phase}" is strictly capped at <= ${MAX_REWORK_ROUNDS} dual-review rounds (never run round ${MAX_REWORK_ROUNDS + 1} in the same batch); to start a new user rework batch, increment rework_batch and reset round to 1.`,
         })
       }
     }
@@ -1157,7 +1132,7 @@ async function validateManifestDualReviewsAndStageGates(
           if (ex.changed_lines === undefined || ex.changed_lines > 150) {
             failExemption(`code exemption requires changed_lines <= 150 (got ${String(ex.changed_lines)}).`)
           }
-          if (dr.phase === 'stage_3_initial' || dr.phase === 'stage_3_fresh_pair') {
+          if (dr.phase === 'stage_3') {
             const changes = getLatestCandidateAAttemptChanges(manifest.attempts)
             if (changes === null || changes.length === 0) {
               failExemption(`phase "${dr.phase}" code exemption requires a latest candidate "A" attempt with non-empty changes[].`)
@@ -1360,69 +1335,120 @@ async function validateManifestDualReviewsAndStageGates(
     return finalRounds
   }
 
-  const validateFreshPairConvergenceAndDisjointness = (options: {
+  const validateRoundConvergenceAndDisjointness = (options: {
     readonly stageId: WorkflowStageId
-    readonly phase: 'stage_3_fresh_pair' | 'stage_5_rework' | 'post_finalize_rework'
+    readonly phase: 'stage_3' | 'stage_5_rework' | 'post_finalize_rework'
     readonly maxRounds: number
     readonly priorPhases: readonly DualReviewPhase[]
     readonly priorPhaseLabel: string
     readonly alreadyValidatedFinalRoundIds?: ReadonlySet<string>
+    readonly requireGaplessRounds?: boolean
   }): void => {
-    const { stageId, phase, maxRounds, priorPhases, priorPhaseLabel, alreadyValidatedFinalRoundIds } = options
+    const {
+      stageId,
+      phase,
+      maxRounds,
+      priorPhases,
+      priorPhaseLabel,
+      alreadyValidatedFinalRoundIds,
+      requireGaplessRounds,
+    } = options
     const phaseRounds = dualReviews.filter(dr => dr.phase === phase)
     if (phaseRounds.length === 0) return
 
-    const finalRounds = getMaxRoundDualReviewsForPhase(dualReviews, phase)
+    const isReworkPhase = phase === 'stage_5_rework' || phase === 'post_finalize_rework'
+    const formatRoundLabel = (batch: number, round: number): string =>
+      isReworkPhase ? `batch ${batch}, round ${round}` : `round ${round}`
     const skipFinalIds = alreadyValidatedFinalRoundIds ?? new Set<string>()
-    const seenRoundNumbers = new Set<number>()
-
+    const batches = new Map<number, ManifestDualReviewRecord[]>()
     for (const dr of phaseRounds) {
-      if (!skipFinalIds.has(dr.review_round_id) && !validDualReviewIds.has(dr.review_round_id)) {
-        issues.push({
-          kind: 'run_manifest',
-          owner: 'impl-lead',
-          file: relManifestPath,
-          code: 'stage_gate_dual_review_invalid',
-          message: `${relManifestPath}: ${phase} round "${dr.review_round_id}" (round ${dr.round}) failed dual-review validation.`,
-          hint: `Ensure ${phase} round "${dr.review_round_id}" satisfies swapped-focus, cross-examination, Fresh-Pair, and <= ${maxRounds} round constraints.`,
-        })
-      }
-      if (seenRoundNumbers.has(dr.round)) {
-        issues.push({
-          kind: 'run_manifest',
-          owner: 'impl-lead',
-          file: relManifestPath,
-          code: 'dual_review_invalid',
-          message: `${relManifestPath}: phase "${phase}" has duplicate round ${dr.round} ("${dr.review_round_id}").`,
-          hint: `Assign a strictly unique round number (1..${maxRounds}) to each ${phase} record.`,
-        })
+      const batch = dr.rework_batch ?? 1
+      const bucket = batches.get(batch)
+      if (bucket) {
+        bucket.push(dr)
       } else {
-        seenRoundNumbers.add(dr.round)
+        batches.set(batch, [dr])
       }
     }
+    const sortedBatches = [...batches.keys()].sort((a, b) => a - b)
 
-    for (const dr of finalRounds) {
-      if (!skipFinalIds.has(dr.review_round_id) && (dr.p0_count !== 0 || dr.p1_count !== 0 || dr.p2_count !== 0)) {
-        issues.push({
-          kind: 'run_manifest',
-          owner: 'impl-lead',
-          file: relManifestPath,
-          code: 'stage_gate_defects_open',
-          message: `${relManifestPath}: stage "${stageId}" final round "${dr.review_round_id}" (round ${dr.round}) for phase "${phase}" has non-zero defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}).`,
-          hint: `Resolve all P0/P1/P2 findings and record a clean 0/0/0 final dual-review round for "${phase}".`,
-        })
+    for (const batch of sortedBatches) {
+      const batchRounds = batches.get(batch)
+      if (!batchRounds) continue
+      const withinBatchSuffix = isReworkPhase ? ` within batch ${batch}` : ''
+      const parenBatchSuffix = isReworkPhase ? ` (batch ${batch})` : ''
+      const seenRoundNumbers = new Set<number>()
+      let batchMaxRound = 0
+
+      for (const dr of batchRounds) {
+        if (dr.round > batchMaxRound) {
+          batchMaxRound = dr.round
+        }
+        if (!skipFinalIds.has(dr.review_round_id) && !validDualReviewIds.has(dr.review_round_id)) {
+          issues.push({
+            kind: 'run_manifest',
+            owner: 'impl-lead',
+            file: relManifestPath,
+            code: 'stage_gate_dual_review_invalid',
+            message: `${relManifestPath}: ${phase} round "${dr.review_round_id}" (${formatRoundLabel(batch, dr.round)}) failed dual-review validation.`,
+            hint: `Ensure ${phase} round "${dr.review_round_id}" satisfies swapped-focus, cross-examination, mutually disjoint blind reviewer, and <= ${maxRounds} round constraints${withinBatchSuffix}.`,
+          })
+        }
+        if (seenRoundNumbers.has(dr.round)) {
+          issues.push({
+            kind: 'run_manifest',
+            owner: 'impl-lead',
+            file: relManifestPath,
+            code: 'dual_review_invalid',
+            message: `${relManifestPath}: phase "${phase}"${parenBatchSuffix} has duplicate round ${dr.round} ("${dr.review_round_id}").`,
+            hint: isReworkPhase
+              ? `Assign a strictly unique round number (1..${maxRounds}) to each ${phase} record within batch ${batch}; increment rework_batch for a new rework batch.`
+              : `Assign a strictly unique round number (1..${maxRounds}) to each ${phase} record.`,
+          })
+        } else {
+          seenRoundNumbers.add(dr.round)
+        }
+        if (requireGaplessRounds === true && dr.round >= 2) {
+          const hasValidPrevRound = batchRounds.some(
+            prev => prev.round === dr.round - 1 && validDualReviewIds.has(prev.review_round_id),
+          )
+          if (!hasValidPrevRound) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'impl-lead',
+              file: relManifestPath,
+              code: 'stage_gate_dual_review_missing',
+              message: `${relManifestPath}: ${phase} round "${dr.review_round_id}" (${formatRoundLabel(batch, dr.round)}) is missing a valid predecessor round ${dr.round - 1}.`,
+              hint: `Record a valid ${phase} round ${dr.round - 1} before round ${dr.round} (gapless round progression 1 -> 2 -> 3 is mandatory).`,
+            })
+          }
+        }
       }
-      const initialTotal = (dr.initial_p0_count ?? 0) + (dr.initial_p1_count ?? 0) + (dr.initial_p2_count ?? 0)
-      const triggeredFix = dr.triggered_code_change === true || initialTotal > 0
-      if (triggeredFix && dr.round < maxRounds) {
-        issues.push({
-          kind: 'run_manifest',
-          owner: 'impl-lead',
-          file: relManifestPath,
-          code: 'stage_gate_dual_review_invalid',
-          message: `${relManifestPath}: ${stageId} final Fresh-Pair "${dr.review_round_id}" (round ${dr.round}) triggered code changes or detected initial defects (triggered_code_change=${String(dr.triggered_code_change ?? false)}, initial_defects=${initialTotal}) and cannot serve as a clean convergence round.`,
-          hint: `After fixing defects and passing original-2-reviewer re-review, dispatch a new zero-prior-findings Fresh-Pair round (round ${dr.round + 1}, <= ${maxRounds}) until a Fresh-Pair passes cleanly with 0/0/0 and triggered_code_change: false (or close on terminal round ${maxRounds} after original-2-reviewer re-review confirms 0/0/0 closure).`,
-        })
+
+      const batchFinalRounds = batchRounds.filter(dr => dr.round === batchMaxRound)
+      for (const dr of batchFinalRounds) {
+        if (!skipFinalIds.has(dr.review_round_id) && (dr.p0_count !== 0 || dr.p1_count !== 0 || dr.p2_count !== 0)) {
+          issues.push({
+            kind: 'run_manifest',
+            owner: 'impl-lead',
+            file: relManifestPath,
+            code: 'stage_gate_defects_open',
+            message: `${relManifestPath}: stage "${stageId}" final round "${dr.review_round_id}" (${formatRoundLabel(batch, dr.round)}) for phase "${phase}" has non-zero defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}).`,
+            hint: `Resolve all P0/P1/P2 findings and record a clean 0/0/0 final dual-review round for "${phase}"${parenBatchSuffix}.`,
+          })
+        }
+        const initialTotal = (dr.initial_p0_count ?? 0) + (dr.initial_p1_count ?? 0) + (dr.initial_p2_count ?? 0)
+        const triggeredFix = dr.triggered_code_change === true || initialTotal > 0
+        if (triggeredFix && dr.round < maxRounds) {
+          issues.push({
+            kind: 'run_manifest',
+            owner: 'impl-lead',
+            file: relManifestPath,
+            code: 'stage_gate_dual_review_invalid',
+            message: `${relManifestPath}: ${stageId} final dual-review round "${dr.review_round_id}" (${formatRoundLabel(batch, dr.round)}) triggered code changes or detected initial defects (triggered_code_change=${String(dr.triggered_code_change ?? false)}, initial_defects=${initialTotal}) and cannot serve as a clean convergence round.`,
+            hint: `After fixing defects and passing original-2-reviewer re-review, dispatch two new mutually disjoint blind reviewers with zero prior-findings context (round ${dr.round + 1}, <= ${maxRounds})${withinBatchSuffix} until a round passes cleanly with 0/0/0 and triggered_code_change: false (or close on terminal round ${maxRounds} after original-2-reviewer re-review confirms 0/0/0 closure).`,
+          })
+        }
       }
     }
 
@@ -1434,43 +1460,55 @@ async function validateManifestDualReviewsAndStageGates(
       priorReviewers.add(prevDr.reviewer_b.trim().toLowerCase())
     }
 
-    const sortedRounds = [...phaseRounds].sort((a, b) => a.round - b.round)
-    for (const freshDr of sortedRounds) {
-      const freshA = freshDr.reviewer_a.trim().toLowerCase()
-      const freshB = freshDr.reviewer_b.trim().toLowerCase()
-      if (priorReviewers.has(freshA) || priorReviewers.has(freshB)) {
+    const priorScope = priorPhaseLabel.length > 0
+      ? `${priorPhaseLabel} or an earlier ${phase} round`
+      : `an earlier ${phase} round`
+    const priorHintScope = priorPhaseLabel.length > 0
+      ? `${priorPhaseLabel} and all prior ${phase} rounds`
+      : `all prior ${phase} rounds`
+
+    const sortedRounds = [...phaseRounds].sort(
+      (a, b) => (a.rework_batch ?? 1) - (b.rework_batch ?? 1) || a.round - b.round,
+    )
+    for (const curDr of sortedRounds) {
+      const curA = curDr.reviewer_a.trim().toLowerCase()
+      const curB = curDr.reviewer_b.trim().toLowerCase()
+      if (priorReviewers.has(curA) || priorReviewers.has(curB)) {
         issues.push({
           kind: 'run_manifest',
           owner: 'impl-lead',
           file: relManifestPath,
-          code: 'dual_review_fresh_pair_overlap',
-          message: `${relManifestPath}: ${phase} "${freshDr.review_round_id}" (round ${freshDr.round}) reuses a reviewer from ${priorPhaseLabel} or an earlier ${phase} round.`,
-          hint: `Dispatch two completely fresh reviewers for every ${phase} round, mutually disjoint from ${priorPhaseLabel} and all prior ${phase} rounds.`,
+          code: 'dual_review_reviewer_overlap',
+          message: `${relManifestPath}: ${phase} "${curDr.review_round_id}" (${formatRoundLabel(curDr.rework_batch ?? 1, curDr.round)}) reuses a reviewer from ${priorScope}.`,
+          hint: isReworkPhase
+            ? `Dispatch two completely new mutually disjoint reviewers for every ${phase} round, disjoint from ${priorHintScope} across all batches.`
+            : `Dispatch two completely new mutually disjoint reviewers for every ${phase} round, disjoint from ${priorHintScope}.`,
         })
       }
-      priorReviewers.add(freshA)
-      priorReviewers.add(freshB)
+      priorReviewers.add(curA)
+      priorReviewers.add(curB)
     }
   }
 
   const enforceStrictReworkForFinalize = (): void => {
-    if (!strictRework) return
     if (!stageGateByStage.has('stage_5_rework') && dualReviews.some(dr => dr.phase === 'stage_5_rework')) {
-      validateFreshPairConvergenceAndDisjointness({
+      validateRoundConvergenceAndDisjointness({
         stageId: 'stage_6_finalize',
         phase: 'stage_5_rework',
         maxRounds: MAX_REWORK_ROUNDS,
-        priorPhases: ['stage_3_initial', 'stage_3_fresh_pair'],
-        priorPhaseLabel: 'stage_3_initial / stage_3_fresh_pair',
+        priorPhases: ['stage_3'],
+        priorPhaseLabel: 'stage_3',
+        requireGaplessRounds: true,
       })
     }
     if (dualReviews.some(dr => dr.phase === 'post_finalize_rework')) {
-      validateFreshPairConvergenceAndDisjointness({
+      validateRoundConvergenceAndDisjointness({
         stageId: 'stage_6_finalize',
         phase: 'post_finalize_rework',
         maxRounds: MAX_REWORK_ROUNDS,
-        priorPhases: ['stage_3_initial', 'stage_3_fresh_pair', 'stage_5_rework'],
-        priorPhaseLabel: 'stage_3_initial / stage_3_fresh_pair / stage_5_rework',
+        priorPhases: ['stage_3', 'stage_5_rework'],
+        priorPhaseLabel: 'stage_3 / stage_5_rework',
+        requireGaplessRounds: true,
       })
     }
   }
@@ -1496,9 +1534,10 @@ async function validateManifestDualReviewsAndStageGates(
           'stage_1_milestone_a',
           'milestone_a',
           true,
-          dr => dr.round === MAX_MILESTONE_A_ROUNDS && dr.is_fresh_pair && dr.cross_exam_completed,
+          dr => dr.round === MAX_MILESTONE_A_ROUNDS && dr.cross_exam_completed,
         )
         const finalRoundIds = new Set(finalRounds.map(dr => dr.review_round_id))
+        const seenRoundNumbers = new Set<number>()
 
         for (const dr of milestoneARounds) {
           if (!finalRoundIds.has(dr.review_round_id) && !validDualReviewIds.has(dr.review_round_id)) {
@@ -1512,17 +1551,20 @@ async function validateManifestDualReviewsAndStageGates(
             })
           }
 
+          if (seenRoundNumbers.has(dr.round)) {
+            issues.push({
+              kind: 'run_manifest',
+              owner: 'impl-lead',
+              file: relManifestPath,
+              code: 'dual_review_invalid',
+              message: `${relManifestPath}: phase "milestone_a" has duplicate round ${dr.round} ("${dr.review_round_id}").`,
+              hint: `Assign a strictly unique round number (1..${MAX_MILESTONE_A_ROUNDS}) to each milestone_a record.`,
+            })
+          } else {
+            seenRoundNumbers.add(dr.round)
+          }
+
           if (dr.round >= 2) {
-            if (!dr.is_fresh_pair) {
-              issues.push({
-                kind: 'run_manifest',
-                owner: 'impl-lead',
-                file: relManifestPath,
-                code: 'stage_gate_fresh_pair_missing',
-                message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) requires is_fresh_pair === true.`,
-                hint: 'Every milestone_a round >= 2 must be executed by a Fresh-Pair (is_fresh_pair: true).',
-              })
-            }
             const hasValidPrevRound = milestoneARounds.some(
               prev => prev.round === dr.round - 1 && validDualReviewIds.has(prev.review_round_id),
             )
@@ -1536,9 +1578,7 @@ async function validateManifestDualReviewsAndStageGates(
                 hint: `Record a valid milestone_a round ${dr.round - 1} before round ${dr.round} (gapless round progression 1 -> 2 -> 3 is mandatory).`,
               })
             }
-          }
 
-          if (dr.is_fresh_pair) {
             const priorReviewers = new Set<string>()
             for (const prev of milestoneARounds) {
               if (prev.round < dr.round) {
@@ -1553,28 +1593,25 @@ async function validateManifestDualReviewsAndStageGates(
                 kind: 'run_manifest',
                 owner: 'impl-lead',
                 file: relManifestPath,
-                code: 'dual_review_fresh_pair_overlap',
-                message: `${relManifestPath}: milestone_a Fresh-Pair "${dr.review_round_id}" (round ${dr.round}) reuses a reviewer from an earlier milestone_a round.`,
-                hint: 'Dispatch two completely fresh reviewers for every milestone_a Fresh-Pair round, disjoint from all prior milestone_a rounds.',
+                code: 'dual_review_reviewer_overlap',
+                message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) reuses a reviewer from an earlier milestone_a round.`,
+                hint: 'Dispatch two completely new mutually disjoint blind reviewers for every milestone_a round >= 2, disjoint from all prior milestone_a rounds.',
               })
             }
           }
 
           if (dr.round < MAX_MILESTONE_A_ROUNDS && dr.p0_count + dr.p1_count + dr.p2_count > 0) {
-            const hasLaterValidFreshPair = milestoneARounds.some(
-              later =>
-                later.round > dr.round
-                && later.is_fresh_pair
-                && validDualReviewIds.has(later.review_round_id),
+            const hasLaterValidRound = milestoneARounds.some(
+              later => later.round > dr.round && validDualReviewIds.has(later.review_round_id),
             )
-            if (!hasLaterValidFreshPair) {
+            if (!hasLaterValidRound) {
               issues.push({
                 kind: 'run_manifest',
                 owner: 'impl-lead',
                 file: relManifestPath,
-                code: 'stage_gate_fresh_pair_missing',
-                message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) found defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}) but lacks a subsequent valid Fresh-Pair round.`,
-                hint: `After fixing defects in milestone_a round ${dr.round} and passing original-2-reviewer re-review, dispatch a subsequent Fresh-Pair round (round ${dr.round + 1}, is_fresh_pair: true).`,
+                code: 'stage_gate_review_missing',
+                message: `${relManifestPath}: milestone_a round "${dr.review_round_id}" (round ${dr.round}) found defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}) but lacks a subsequent valid disjoint dual-review round.`,
+                hint: `After fixing defects in milestone_a round ${dr.round} and passing original-2-reviewer re-review, dispatch a subsequent blind dual-review round (round ${dr.round + 1}) with two new mutually disjoint reviewers.`,
               })
             }
           }
@@ -1605,27 +1642,16 @@ async function validateManifestDualReviewsAndStageGates(
           })
         }
 
-        const finalRounds = requireFinalRoundDualReview('stage_3_pre_pass', 'stage_3_fresh_pair', true)
+        const finalRounds = requireFinalRoundDualReview('stage_3_pre_pass', 'stage_3', true)
         const finalRoundIds = new Set(finalRounds.map(dr => dr.review_round_id))
-        for (const initDr of dualReviews.filter(dr => dr.phase === 'stage_3_initial')) {
-          if (!validDualReviewIds.has(initDr.review_round_id)) {
-            issues.push({
-              kind: 'run_manifest',
-              owner: 'impl-lead',
-              file: relManifestPath,
-              code: 'stage_gate_dual_review_invalid',
-              message: `${relManifestPath}: stage_3_initial round "${initDr.review_round_id}" failed dual-review validation.`,
-              hint: 'Ensure stage_3_initial also satisfies swapped-focus or valid small-scope exemption.',
-            })
-          }
-        }
-        validateFreshPairConvergenceAndDisjointness({
+        validateRoundConvergenceAndDisjointness({
           stageId: 'stage_3_pre_pass',
-          phase: 'stage_3_fresh_pair',
+          phase: 'stage_3',
           maxRounds: MAX_STAGE_3_ROUNDS,
-          priorPhases: ['stage_3_initial'],
-          priorPhaseLabel: 'stage_3_initial',
+          priorPhases: [],
+          priorPhaseLabel: '',
           alreadyValidatedFinalRoundIds: finalRoundIds,
+          requireGaplessRounds: true,
         })
 
         requireStagePassedRecord('stage_3_pre_pass')
@@ -1664,20 +1690,17 @@ async function validateManifestDualReviewsAndStageGates(
 
       case 'stage_5_rework': {
         await enforceStage('stage_4_compare')
-        if (strictRework) {
-          const finalRounds = requireFinalRoundDualReview('stage_5_rework', 'stage_5_rework', true)
-          const finalRoundIds = new Set(finalRounds.map(dr => dr.review_round_id))
-          validateFreshPairConvergenceAndDisjointness({
-            stageId: 'stage_5_rework',
-            phase: 'stage_5_rework',
-            maxRounds: MAX_REWORK_ROUNDS,
-            priorPhases: ['stage_3_initial', 'stage_3_fresh_pair'],
-            priorPhaseLabel: 'stage_3_initial / stage_3_fresh_pair',
-            alreadyValidatedFinalRoundIds: finalRoundIds,
-          })
-        } else {
-          requireFinalRoundDualReview('stage_5_rework', 'stage_5_rework', false)
-        }
+        const finalRounds = requireFinalRoundDualReview('stage_5_rework', 'stage_5_rework', true)
+        const finalRoundIds = new Set(finalRounds.map(dr => dr.review_round_id))
+        validateRoundConvergenceAndDisjointness({
+          stageId: 'stage_5_rework',
+          phase: 'stage_5_rework',
+          maxRounds: MAX_REWORK_ROUNDS,
+          priorPhases: ['stage_3'],
+          priorPhaseLabel: 'stage_3',
+          alreadyValidatedFinalRoundIds: finalRoundIds,
+          requireGaplessRounds: true,
+        })
         requireStagePassedRecord('stage_5_rework')
         return
       }
@@ -1826,6 +1849,7 @@ async function validateRunDirectory(
   runId: string,
   issues: ArtifactValidationIssue[],
   requestedStage?: WorkflowStageId,
+  options?: { readonly skipFinalized?: boolean },
 ): Promise<number> {
   const relManifestPath = `.memory/DEGRADED_REVIEW/${runId}/manifest.json`
   const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'DEGRADED_REVIEW', runId], 'manifest.json')
@@ -1874,6 +1898,14 @@ async function validateRunDirectory(
       })
     }
     return 1
+  }
+
+  if (
+    options?.skipFinalized === true
+    && isPlainRecord(parsed.value)
+    && parsed.value.lifecycle_state === 'finalized'
+  ) {
+    return 0
   }
 
   const validated = validateRunManifest(parsed.value, relManifestPath)
@@ -2287,8 +2319,8 @@ async function checkForemanDrafts(
       'state.json',
     )
     let currentVersionSha256: string | undefined
-    checked += 1
     if (stateInspected.kind === 'missing') {
+      checked += 1
       issues.push({
         kind: 'draft_state',
         owner: 'foreman',
@@ -2298,6 +2330,7 @@ async function checkForemanDrafts(
         hint: ARTIFACT_SHARED_HINTS.draftStateMissing,
       })
     } else if (stateInspected.kind !== 'ok' || !stateInspected.stats.isFile()) {
+      checked += 1
       issues.push({
         kind: 'draft_state',
         owner: 'foreman',
@@ -2310,6 +2343,7 @@ async function checkForemanDrafts(
       const rawState = await readFile(stateInspected.absPath, 'utf8')
       const parsedState = parseJsonSafe(rawState, stateRelPath)
       if (!parsedState.ok) {
+        checked += 1
         for (const err of parsedState.errors) {
           issues.push({
             kind: 'draft_state',
@@ -2321,6 +2355,14 @@ async function checkForemanDrafts(
           })
         }
       } else {
+        if (
+          isPlainRecord(parsedState.value)
+          && typeof parsedState.value.status === 'string'
+          && TERMINAL_DRAFT_STATUSES.has(parsedState.value.status)
+        ) {
+          continue
+        }
+        checked += 1
         const validatedState = validateDraftState(parsedState.value, stateRelPath)
         if (!validatedState.ok) {
           for (const err of validatedState.errors) {
@@ -2437,11 +2479,15 @@ async function checkForemanDrafts(
  * Strictly read-only, lock-free validator for repo-local VE artifacts under `<repoRoot>/.memory/`.
  *
  * Checks:
- * 1. `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` (missing/misplaced, JSON, Schema v2, and finalized state machine).
+ * 1. `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` (missing/misplaced, JSON, Schema v2, and finalized state machine;
+ *    unscoped full-repo scans skip `lifecycle_state === 'finalized'` runs after path-safety and JSON checks, while
+ *    explicit `runId` calls enforce finalized runs strictly).
  * 2. `.memory/ve/pending_global_backprop.jsonl` (JSONL syntax, `ProposalRecord`, path safety, and `CONSTITUTION.md` guard).
  * 3. `.memory/ve/03-lessons.stats.json` (JSON syntax and `LessonStatsFile` v2).
  * 4. `.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md}` (non-following path safety and role/file whitelist).
- * 5. `.memory/foreman/drafts/<draft_id>/{state.json, reviews/*.json}` (JSON syntax, `DraftState`, and `ExternalReviewRecord`).
+ * 5. `.memory/foreman/drafts/<draft_id>/{state.json, reviews/*.json}` (active mutable drafts only during unscoped scans;
+ *    terminal `FROZEN`/`CLOSED`/`SUPERSEDED` drafts are skipped after path-safety and JSON checks and remain strictly
+ *    validated by `ve_check_draft` / `/ve check`).
  *
  * When `options.runId` is specified, only that run directory is validated (plus `pending_global_backprop.jsonl`
  * when `options.includeProposals === true`).
@@ -2593,7 +2639,7 @@ export async function checkRepoArtifacts(
           continue
         }
         if (entryInspected.kind !== 'ok' || !entryInspected.stats.isDirectory()) continue
-        checkedCount += await validateRunDirectory(resolvedRepoRoot, entry, issues)
+        checkedCount += await validateRunDirectory(resolvedRepoRoot, entry, issues, undefined, { skipFinalized: true })
       }
     }
   }

@@ -63,6 +63,13 @@ export const inboxProjectionDefinition = {
   stateVersion: 1,
 } satisfies ProjectionDefinition<'inbox', InboxState>
 
+/** Ordered inbox messages claimed for one step, grouped by their originating queue. */
+export interface ClaimedInboxBatch {
+  readonly nextStep: readonly UserMessage[]
+  readonly nextTurn: readonly UserMessage[]
+  readonly all: UserMessage[]
+}
+
 /**
  * Driver-owned durable Inbox implementation used by ReactLoopAgent and focused
  * provider tests.
@@ -106,10 +113,53 @@ export class ReactLoopInbox implements InboxContract {
    * @returns next-step input followed by the queued turn, when requested.
    */
   claim(target: InboxTarget, turn: number): UserMessage[] {
-    const claimed = this.mutate('next-step', 0, this.nextStep.length, [], false)
-    if (target === 'next-turn') claimed.push(...this.mutate('next-turn', 0, 1, [], false))
-    for (const message of claimed) this.dispatch.emit('agent/inbox/claimed', { message, turn })
-    return claimed
+    return this.claimBatch(target, turn).all
+  }
+
+  /**
+   * Remove and return the complete batch proposed for one step, preserving
+   * each message's originating queue so uncommitted work can be restored.
+   * @param target - whether this boundary also consumes one queued turn.
+   * @param turn - turn that will own the claimed batch.
+   */
+  claimBatch(target: InboxTarget, turn: number): ClaimedInboxBatch {
+    const nextStep = this.mutate('next-step', 0, this.nextStep.length, [], false)
+    const nextTurn = target === 'next-turn' ? this.mutate('next-turn', 0, 1, [], false) : []
+    const all = [...nextStep, ...nextTurn]
+    for (const message of all) this.dispatch.emit('agent/inbox/claimed', { message, turn })
+    return { nextStep, nextTurn, all }
+  }
+
+  /**
+   * Prepend previously claimed messages back onto their originating queues,
+   * skipping any identities that are already pending.
+   * @param batch - claimed messages grouped by originating queue.
+   */
+  restore(batch: Pick<ClaimedInboxBatch, 'nextStep' | 'nextTurn'>): void {
+    const filterPending = (items: readonly UserMessage[]): UserMessage[] => {
+      if (items.length === 0) return []
+      const state = this.readState()
+      const pendingIds = new Set<string>([
+        ...state['next-step'].map(message => message.id),
+        ...state['next-turn'].map(message => message.id),
+      ])
+      const unique: UserMessage[] = []
+      for (const message of items) {
+        if (!pendingIds.has(message.id)) {
+          pendingIds.add(message.id)
+          unique.push(message)
+        }
+      }
+      return unique
+    }
+    const toNextStep = filterPending(batch.nextStep)
+    if (toNextStep.length > 0) {
+      this.mutate('next-step', 0, 0, toNextStep, false)
+    }
+    const toNextTurn = filterPending(batch.nextTurn)
+    if (toNextTurn.length > 0) {
+      this.mutate('next-turn', 0, 0, toNextTurn, false)
+    }
   }
 
   /**

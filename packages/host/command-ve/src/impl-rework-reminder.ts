@@ -9,9 +9,16 @@
  * @module @deepseek-ai/dsh-command-ve/impl-rework-reminder
  */
 
+import type { Dirent } from 'node:fs'
+import { lstat, readdir, readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
-import { boundContextSummary, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import {
+  buildImplReworkReminderSummary,
+  buildImplReworkReminderText,
+} from './review-protocol-ssot.ts'
 import { getVeSessionRoleState } from './session-role.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -24,23 +31,149 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
+interface MinimalWorkingDirectoryService {
+  get?(session: unknown): string | undefined
+  current?(): string | undefined
+  defaultDirectory?: string
+}
+
+const MAX_MANIFEST_BYTES = 1_048_576
+
 /** Marker embedded in the initial `/ve run impl` startup prompt message. */
 export const VE_IMPL_STARTUP_PROMPT_MARKER =
   '[VE Implementation Team Lead Startup & Final Report Requirements]'
 
 /** Compact reminder text injected on subsequent user/steer turns for `impl-lead` (<= 1.2 KiB). */
-export const VE_IMPL_REWORK_REMINDER_TEXT = [
-  '<system-reminder>',
-  '[VE Implementation Team Lead Rework & Multi-Turn Redline Reminder]',
-  '- Permanently read-only on production source/tests; NEVER self-investigate root causes or spawn a Fresh-Pair prematurely.',
-  '- On rework/fix requests, strictly follow the 5-step sequence each round: (1) verify Confirmed vs False Positive (all False Positive: no edits, keep manifest finalized, write 07_post_finalize_rework_r<k>.md); (2) interrogate pre-rework Stage 3 dual reviewers for root-cause/omission lessons; (3) upstream contract/design/blueprint defects flow back to Milestone A as incremental copies (never overwrite originals), then owning Worker fixes & re-runs local gates; (4) original Stage 3 dual reviewers re-review closure; (5) 100% unguided Fresh-Pair blind review (Pass 1/Pass 2 physical separation + Pass 3 bidirectional concurrent cross-exam).',
-  '- Unified cap <= 3 rounds (Stage 3, Stage 5 & post-finalize rework): round < 3 requires 0/0/0 with triggered_code_change: false and disjoint reviewers; round === 3 closes on original-2-reviewer re-review (never round 4). Keep wait_agent <= 45_000 ms; update manifest.json & run ve_check_artifacts before advancing/closing.',
-  '</system-reminder>',
-].join('\n')
+export const VE_IMPL_REWORK_REMINDER_TEXT = buildImplReworkReminderText()
 
-const VE_IMPL_REWORK_REMINDER_SUMMARY = boundContextSummary(
-  'VE impl-lead rework & multi-turn redline reminder (5-step sequence, <= 3 rounds, Pass 1/2/3, ve_check_artifacts)',
-)
+const VE_IMPL_REWORK_REMINDER_SUMMARY = buildImplReworkReminderSummary()
+
+async function isRealDirectory(dirPath: string): Promise<boolean> {
+  try {
+    const st = await lstat(dirPath)
+    return !st.isSymbolicLink() && st.isDirectory()
+  } catch {
+    return false
+  }
+}
+
+async function pathExistsLstat(targetPath: string): Promise<boolean> {
+  try {
+    await lstat(targetPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function resolveSessionCwd(ctx: Context, session: { readonly header: unknown }): string | undefined {
+  const wdService = ctx.get('workingDirectory') as MinimalWorkingDirectoryService | undefined
+  if (wdService !== undefined) {
+    if (typeof wdService.get === 'function') {
+      const fromSession = wdService.get(session)
+      if (typeof fromSession === 'string' && fromSession.trim().length > 0) return fromSession
+    }
+    if (typeof wdService.current === 'function') {
+      const fromCurrent = wdService.current()
+      if (typeof fromCurrent === 'string' && fromCurrent.trim().length > 0) return fromCurrent
+    }
+    if (typeof wdService.defaultDirectory === 'string' && wdService.defaultDirectory.trim().length > 0) {
+      return wdService.defaultDirectory
+    }
+  }
+  const header = session.header
+  if (typeof header === 'object' && header !== null && 'cwd' in header) {
+    const cwd = (header as { readonly cwd?: unknown }).cwd
+    if (typeof cwd === 'string' && cwd.trim().length > 0) return cwd
+  }
+  return undefined
+}
+
+/**
+ * Walk upward from `startDir` (zero child processes, never falling back to `process.cwd()`)
+ * to locate the nearest repository root containing a real non-symlink `.memory/DEGRADED_REVIEW`
+ * directory. Stops and returns `undefined` if `.git` is reached without `.memory/DEGRADED_REVIEW`.
+ */
+export async function resolveMemoryRepoRoot(startDir: string): Promise<string | undefined> {
+  const trimmed = startDir.trim()
+  if (trimmed.length === 0) return undefined
+  let current = resolve(trimmed)
+  while (true) {
+    if (
+      await isRealDirectory(join(current, '.memory'))
+      && await isRealDirectory(join(current, '.memory', 'DEGRADED_REVIEW'))
+    ) {
+      return current
+    }
+    if (await pathExistsLstat(join(current, '.git'))) {
+      return undefined
+    }
+    const parent = dirname(current)
+    if (parent === current) {
+      return undefined
+    }
+    current = parent
+  }
+}
+
+/**
+ * Check whether `.memory/DEGRADED_REVIEW/` under `repoRoot` contains a real, non-symlink
+ * `manifest.json` (`<= 1 MiB`) whose `draft_id === draftId` and `lifecycle_state === 'finalized'`.
+ * Fail-Closed: returns `false` on any missing directory, symlink, malformed JSON, or I/O error.
+ */
+export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string): Promise<boolean> {
+  const trimmedDraftId = draftId.trim()
+  if (trimmedDraftId.length === 0) return false
+  const memoryDir = join(repoRoot, '.memory')
+  const degradedDir = join(memoryDir, 'DEGRADED_REVIEW')
+  if (!(await isRealDirectory(memoryDir)) || !(await isRealDirectory(degradedDir))) {
+    return false
+  }
+
+  let entries: Dirent[]
+  try {
+    entries = await readdir(degradedDir, { withFileTypes: true })
+  } catch {
+    return false
+  }
+
+  const dirNames: string[] = []
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+    dirNames.push(entry.name)
+  }
+
+  const priorityOf = (name: string): number => {
+    if (name === trimmedDraftId) return 0
+    if (name.endsWith(trimmedDraftId)) return 1
+    return 2
+  }
+  dirNames.sort((a, b) => priorityOf(a) - priorityOf(b))
+
+  for (const dirName of dirNames) {
+    const manifestPath = join(degradedDir, dirName, 'manifest.json')
+    try {
+      const st = await lstat(manifestPath)
+      if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_MANIFEST_BYTES) continue
+      const raw = await readFile(manifestPath, 'utf8')
+      const parsed: unknown = JSON.parse(raw)
+      if (
+        typeof parsed === 'object'
+        && parsed !== null
+        && !Array.isArray(parsed)
+        && 'draft_id' in parsed
+        && 'lifecycle_state' in parsed
+        && (parsed as { readonly draft_id?: unknown }).draft_id === trimmedDraftId
+        && (parsed as { readonly lifecycle_state?: unknown }).lifecycle_state === 'finalized'
+      ) {
+        return true
+      }
+    } catch {
+      // Fail-Closed: skip unreadable or malformed manifests.
+    }
+  }
+  return false
+}
 
 /**
  * Check whether `message` is the initial `/ve run impl` startup prompt by
@@ -67,6 +200,8 @@ export function buildImplReworkReminderMessage(): UserMessage {
   })
 }
 
+const isSignalAborted = (sig: AbortSignal): boolean => sig.aborted
+
 /**
  * Install the stateless runtime rework reminder listener on `ctx`.
  *
@@ -77,11 +212,12 @@ export function buildImplReworkReminderMessage(): UserMessage {
 export function installImplReworkReminder(ctx: Context): void {
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next): Promise<PreStepDecision> => {
     const decision = await next()
-    if (decision.kind === 'reject' || signal.aborted) return decision
+    if (decision.kind === 'reject' || isSignalAborted(signal)) return decision
     if (decision.messages.length === 0) return decision
 
     if (agent.session.header.origin === 'subagent') return decision
-    if (getVeSessionRoleState(ctx, agent.session).role !== 'impl-lead') return decision
+    const veRole = getVeSessionRoleState(ctx, agent.session)
+    if (veRole.role !== 'impl-lead') return decision
     if (turn === 1 && step === 1) return decision
 
     // Subagent failure halt redline takes absolute priority over rework dispatch reminders.
@@ -99,6 +235,19 @@ export function installImplReworkReminder(ctx: Context): void {
     if (decision.messages.some(m => m.source.kind === 've-impl-rework-reminder')) {
       return decision
     }
+
+    // Post-finalize gate (Fail-Closed): only inject once a finalized run manifest exists for this draftId.
+    const draftId = veRole.draftId?.trim()
+    if (!draftId) return decision
+
+    const startDir = resolveSessionCwd(ctx, agent.session)
+    if (!startDir) return decision
+
+    const repoRoot = await resolveMemoryRepoRoot(startDir)
+    if (!repoRoot || isSignalAborted(signal)) return decision
+
+    const finalized = await hasFinalizedRunForDraft(repoRoot, draftId)
+    if (!finalized || isSignalAborted(signal)) return decision
 
     return {
       ...decision,

@@ -219,8 +219,7 @@ export type WorkflowStageId =
 /** Dual-review phase recorded in `manifest.json -> dual_reviews[]`. */
 export type DualReviewPhase =
   | 'milestone_a'
-  | 'stage_3_initial'
-  | 'stage_3_fresh_pair'
+  | 'stage_3'
   | 'stage_4_compare'
   | 'stage_5_rework'
   | 'post_finalize_rework'
@@ -252,8 +251,13 @@ export interface ManifestDualReviewRecord {
   readonly review_round_id: string
   /** Workflow phase audited in this round. */
   readonly phase: DualReviewPhase
-  /** Positive 1-based round number within this phase. */
+  /** Positive 1-based round number within this phase (or within `rework_batch` for rework phases). */
   readonly round: number
+  /**
+   * Optional positive 1-based rework batch index (`>= 1`, allowed only for
+   * `stage_5_rework` and `post_finalize_rework`; defaults to batch `1` when omitted).
+   */
+  readonly rework_batch?: number
   /** Identifier of reviewer A (must differ from `reviewer_b`). */
   readonly reviewer_a: string
   /** Identifier of reviewer B (must differ from `reviewer_a`). */
@@ -268,8 +272,6 @@ export interface ManifestDualReviewRecord {
   readonly swapped_focus_completed: boolean
   /** Quantitative exemption evidence when `mode === 'small_scope_single_round'`, else `null`. */
   readonly small_scope_exemption: SmallScopeExemptionEvidence | null
-  /** Whether this round used a zero-prior-findings fresh reviewer pair. */
-  readonly is_fresh_pair: boolean
   /** Count of confirmed P0 findings in this round. */
   readonly p0_count: number
   /** Count of confirmed P1 findings in this round. */
@@ -733,7 +735,7 @@ export interface ReviewFinding {
 export type ExternalReviewAuditMode = 'revisable' | 'read_only'
 
 /** Review round kind recorded on new-protocol `ExternalReviewRecord` entries. */
-export type ExternalReviewKind = 'initial_dual' | 'rework_recheck' | 'fresh_pair' | 'read_only_dual'
+export type ExternalReviewKind = 'dual_review' | 'rework_recheck' | 'read_only_dual'
 
 /** Allowed stop reason recorded when an external audit batch terminates or hands off. */
 export type ExternalReviewStopReason =

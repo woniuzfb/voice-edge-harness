@@ -7,6 +7,7 @@ import SessionStore, { Session, SessionId, SessionLogOffset, SessionSeq } from '
 import SessionProjectionRegistry, { type ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as CommandVePlugin from '../src/index.ts'
+import { buildLegacyForbiddenTermsRegex } from '../src/review-protocol-ssot.ts'
 import {
   applyVeSessionRoleEvent,
   assignVeSessionRole,
@@ -101,7 +102,8 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(auditLead).toContain('read_only_report')
     expect(auditLead).toContain('pending_global_backprop.jsonl')
     expect(auditLead).toContain('.memory/ve/roles/audit-lead/')
-    expect(auditLead).toContain('Fresh-Pair')
+    expect(auditLead).toContain('independent disjoint blind recheck')
+    expect(auditLead).not.toMatch(buildLegacyForbiddenTermsRegex())
     expect(auditLead).toContain('--max-rounds N')
     expect(auditLead).toContain('NEVER hand back `FIX_BEFORE_FREEZE` while `round < max_rounds`')
     expect(auditLead).toContain('NEVER halt or write `open_blockers` to ask the user about whitelist/gate conflicts')
@@ -111,7 +113,7 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(auditLead).toContain('Tool-call-level Pass 1 / Pass 2 physical separation (STRICT)')
     expect(auditLead).toContain('initial concurrent `subagent` dispatch for Pass 1 MUST contain ONLY each reviewer\'s single Pass 1 Focus')
     expect(auditLead).toContain('STRICTLY FORBIDDEN to merge, append, embed, or preview Pass 2 (swapped-focus) instructions inside the Pass 1 `subagent` prompt')
-    expect(auditLead).toContain('First collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms), THEN concurrently call `send_message` to the same two reviewers to dispatch Pass 2')
+    expect(auditLead).toContain('First collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms, recommended `30_000` ms), THEN regardless of whether Pass 1 found defects, concurrently call `send_message` to the same two reviewers to dispatch Pass 2')
     expect(auditLead).toContain('Pass 3 mandatory bidirectional concurrent cross-examination (STRICT)')
     expect(auditLead).toContain('concurrently call `send_message` to BOTH reviewer A and reviewer B')
     expect(auditLead).toContain('STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking')
@@ -137,7 +139,7 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).toContain('Tool-call-level Pass 1 / Pass 2 physical separation (STRICT')
     expect(implLead).toContain('initial concurrent `subagent` dispatch for Pass 1 MUST contain ONLY each reviewer\'s single Pass 1 Focus')
     expect(implLead).toContain('STRICTLY FORBIDDEN to merge, append, embed, or preview Pass 2 (swapped-focus) instructions inside the Pass 1 `subagent` prompt')
-    expect(implLead).toContain('First collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms), THEN concurrently call `send_message` to the same two reviewers to dispatch Pass 2')
+    expect(implLead).toContain('First collect BOTH reviewers\' complete Pass 1 reports via `wait_agent` (`timeout_ms <= 45_000` ms, recommended `30_000` ms), THEN regardless of whether Pass 1 found defects, concurrently call `send_message` to the same two reviewers to dispatch Pass 2')
     expect(implLead).toContain('Pass 3 mandatory bidirectional concurrent cross-examination (STRICT')
     expect(implLead).toContain('concurrently call `send_message` to BOTH reviewer A and reviewer B')
     expect(implLead).toContain('STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking')
@@ -258,7 +260,8 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implPrompt).toContain('[VE Implementation Team Lead Runtime Redlines]')
     expect(implPrompt).toContain('Permanently read-only')
     expect(implPrompt).toContain('Strict post-finalize rework sequence')
-    expect(implPrompt).toContain('`stage_3_fresh_pair`, `stage_5_rework`, and `post_finalize_rework`')
+    expect(implPrompt).toContain('`stage_3`, `stage_5_rework`, and `post_finalize_rework`')
+    expect(implPrompt).not.toMatch(buildLegacyForbiddenTermsRegex())
     expect(implPrompt).toContain('`<= 3` round cap')
 
     // Zero user-message pollution via agent/pre-step on turn=1 step=1
@@ -498,24 +501,30 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).toContain('keep strongly dependent, small-scope, or simple tasks in a single Worker (NEVER force-split into multi-wave serial Workers)')
     expect(implLead).toContain('ALWAYS parallelize extra-long or independent disjoint-scope tasks across multiple Workers instead of degenerating into a single serial Worker')
 
-    // Oracle 2 (2.1): 100% unguided Fresh-Pair identical to pre-rework
-    expect(implLead).toContain('100% unguided Fresh-Pair dual blind review')
+    // Oracle 2 (2.1): 100% unguided blind 3-Pass dual review identical to pre-rework (legacy jargon removed)
+    expect(implLead).toContain('100% unguided blind 3-Pass dual review with two new mutually disjoint reviewers')
+    expect(implLead).not.toMatch(buildLegacyForbiddenTermsRegex())
+    expect(implLead).toContain('Milestone A 3-Pass dual blind review')
     expect(implLead).toContain('NEVER disclose fix checklists, change focus, or edit history')
     expect(implLead).toContain('Pass 1 + Swapped-Focus Pass 2 + Pass 3 cross-examination on findings/disagreements, identical to pre-rework')
 
-    // Oracle 3 (2.2): strict pre-gate forbidding premature Fresh-Pair
-    expect(implLead).toContain('NEVER spawn a Fresh-Pair prematurely')
+    // Oracle 3 (2.2): strict pre-gate forbidding premature new blind reviewers
+    expect(implLead).toContain('NEVER spawn new blind reviewers prematurely')
     expect(implLead).toContain('pre-rework Stage 3 dual reviewers diagnose root causes and record omission/error lessons')
     expect(implLead).toContain('route fixes to the pre-rework owning Worker and re-run local gates')
-    expect(implLead).toContain('have the pre-rework Stage 3 dual reviewers re-review and confirm closure -> ONLY THEN launch a 100% unguided Fresh-Pair')
+    expect(implLead).toContain('have the pre-rework Stage 3 dual reviewers re-review and confirm closure; (5) ONLY AFTER step (4) confirms closure, launch a 100% unguided blind 3-Pass dual review')
 
     // Oracle 4 (2.3): upstream defects reconvene Milestone A + separate user-plan copy without overwriting original
     expect(implLead).toContain('defects in the task contract, design ledger/finalized design, engineering blueprint, or user-provided initial plan')
     expect(implLead).toContain('reconvene Milestone A subagents to produce new rework contract/design/blueprint (never overwriting frozen docs)')
     expect(implLead).toContain('save a separate revised copy of the user-provided plan (NEVER overwrite the original)')
 
-    // Oracle 5 (2.4): repeated identically across every rework round
-    expect(implLead).toContain('repeated identically across every rework round')
+    // Oracle 5 (2.4): repeated identically across every rework batch + BUG_REPRO (2.31.0) batch vs per-batch cap
+    expect(implLead).toContain('repeated identically across every rework batch')
+    expect(implLead).toContain('no total cap on independent user rework batches')
+    expect(implLead).toContain('increment `rework_batch` and reset `round` to `1`')
+    expect(implLead).toContain('per-batch blind dual-review cap `<= 3` rounds')
+    expect(implLead).toContain('never run round 4 within the same batch')
 
     // PRESERVATION: zero conflicting authorization exception patterns
     expect(implLead).not.toMatch(/without explicit human authorization/iu)

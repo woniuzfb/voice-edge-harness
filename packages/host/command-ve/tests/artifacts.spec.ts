@@ -2,9 +2,11 @@ import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { checkRepoArtifacts, formatRepoArtifactsReport, partitionArtifactIssuesForRole } from '../src/artifacts.ts'
+import { checkRepoArtifacts, formatRepoArtifactsReport, partitionArtifactIssuesForRole, TERMINAL_DRAFT_STATUSES } from '../src/artifacts.ts'
+import { checkDraftGates } from '../src/drafts.ts'
 import { validateRunManifest } from '../src/schemas.ts'
 import { SEED_VERSION } from '../src/seeds.ts'
+import { DRAFT_STATUSES } from '../src/validation-hints.ts'
 import { buildVeRoleSystemPromptSection } from '../src/session-role.ts'
 import { validateManifestTransition } from '../src/state-machine.ts'
 import type { ArtifactValidationIssue, ManifestDualReviewRecord, ManifestTransitionInput, SubagentFailureGuard, WorkflowStageId } from '../src/types.ts'
@@ -288,7 +290,7 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     const result = await checkRepoArtifacts(repo)
     expect(result.ok).toBe(true)
     expect(result.issues).toEqual([])
-    expect(result.checkedCount).toBe(7)
+    expect(result.checkedCount).toBe(6)
     expect(formatRepoArtifactsReport(result)).toContain('PASSED')
 
     // Empty repo with no .memory at all also passes with 0 checked
@@ -367,7 +369,9 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     expect(result.ok).toBe(false)
     const codes = new Set(result.issues.map(i => `${i.kind}:${i.code}`))
     expect(codes.has('run_manifest:invalid_json')).toBe(true)
-    expect(codes.has('run_manifest:state_machine_invalid')).toBe(true)
+    const badSmRes = await checkRepoArtifacts(repo, { runId: badSmRun })
+    expect(badSmRes.ok).toBe(false)
+    expect(badSmRes.issues.some(i => i.kind === 'run_manifest' && i.code === 'state_machine_invalid')).toBe(true)
     expect(codes.has('proposal_queue:invalid_json')).toBe(true)
     expect(codes.has('proposal_queue:schema_invalid')).toBe(true)
     expect(codes.has('proposal_queue:invalid_target_path')).toBe(true)
@@ -876,7 +880,6 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
       mode: 'swapped_focus',
       swapped_focus_completed: true,
       small_scope_exemption: null,
-      is_fresh_pair: false,
       p0_count: 0,
       p1_count: 0,
       p2_count: 0,
@@ -902,7 +905,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(badEnum.issues[0]?.code).toBe('stage_gate_invalid_request')
   })
 
-  it('BUG_REPRO (a): enforces full 7-stage chain, swapped-focus, kind-phase binding, disk <=120 line check, Fresh-Pair disjointness, stage_4 NOT_RUN vs DEGRADED_FAILED, and stratified terminal outcomes', async () => {
+  it('BUG_REPRO (a): enforces full 7-stage chain, swapped-focus, kind-phase binding, disk <=120 line check, disjoint blind review disjointness, stage_4 NOT_RUN vs DEGRADED_FAILED, and stratified terminal outcomes', async () => {
     const repo = await makeTempDir('ve-art-stage-full-')
     const runId = 'run-stage'
     const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
@@ -944,8 +947,8 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
       }),
       dual_reviews: [
         makeDualReview({ review_round_id: 'dr-m1', phase: 'milestone_a', report_ref: `.memory/report/${runId}/01_milestone_a_design.md` }),
-        makeDualReview({ review_round_id: 'dr-s3-init', phase: 'stage_3_initial', is_fresh_pair: false, p1_count: 1, cross_exam_completed: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
-        makeDualReview({ review_round_id: 'dr-s3-fp', phase: 'stage_3_fresh_pair', reviewer_a: 'fresh-a', reviewer_b: 'fresh-b', is_fresh_pair: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
+        makeDualReview({ review_round_id: 'dr-s3-init', phase: 'stage_3', p1_count: 1, cross_exam_completed: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
+        makeDualReview({ review_round_id: 'dr-s3-fp', phase: 'stage_3', round: 2, reviewer_a: 'rev-r2-a', reviewer_b: 'rev-r2-b', report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
         makeDualReview({ review_round_id: 'dr-s4', phase: 'stage_4_compare', report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md` }),
       ],
       stage_gates: [
@@ -999,7 +1002,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
         }),
         makeDualReview({
           review_round_id: 'dr-s3-init',
-          phase: 'stage_3_initial',
+          phase: 'stage_3',
           mode: 'small_scope_single_round',
           swapped_focus_completed: false,
           small_scope_exemption: {
@@ -1099,7 +1102,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(partitionArtifactIssuesForRole(fullScan.issues, 'audit-lead').deferredToOtherOwners).toContainEqual(bakIssue)
   })
 
-  it('BUG_REPRO (Stage 3 Fresh-Pair P2): rejects 0-line empty doc exemption evidence_ref and unbound stage_gates[].dual_review_ids', async () => {
+  it('BUG_REPRO (Stage 3 disjoint blind review P2): rejects 0-line empty doc exemption evidence_ref and unbound stage_gates[].dual_review_ids', async () => {
     const repo = await makeTempDir('ve-art-p2-rework-')
     const runId = 'run-stage'
     const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
@@ -1162,7 +1165,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(unboundRes.issues.some(i => i.code === 'stage_gate_dual_review_unbound')).toBe(true)
   })
 
-  it('BUG_REPRO & PRESERVATION (Oracle 2, 3, 4): enforces stage_1_milestone_a <= 3 rounds, Fresh-Pair disjointness, defect-driven Fresh-Pair, round 3 closure without deadlock, and historical compatibility', async () => {
+  it('BUG_REPRO & PRESERVATION (Oracle 2, 3, 4): enforces stage_1_milestone_a <= 3 rounds, disjoint blind review disjointness, defect-driven disjoint blind review, round 3 closure without deadlock, and historical compatibility', async () => {
     const repo = await makeTempDir('ve-art-ma-cap-')
     const runId = 'run-ma-cap'
     const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
@@ -1190,84 +1193,84 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
       }, null, 2), 'utf8')
     }
 
-    // 1. PRESERVATION (historical manifest): round 1 (0/0/0) + round 2 (is_fresh_pair: true, 0/0/0, disjoint reviewers) -> PASS
+    // 1. PRESERVATION (historical manifest): round 1 (0/0/0) + round 2 (removed legacy flag: true, 0/0/0, disjoint reviewers) -> PASS
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r2-fp', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2-fp', phase: 'milestone_a', round: 2, reviewer_a: 'rev-c', reviewer_b: 'rev-d', report_ref: maReport }),
     ], ['dr-ma-r1', 'dr-ma-r2-fp'])
     expect((await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })).ok).toBe(true)
 
     // 2. BUG_REPRO (Oracle 2): round > 3 (round 4) -> FAIL with dual_review_invalid
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r4', phase: 'milestone_a', round: 4, is_fresh_pair: true, reviewer_a: 'rev-g', reviewer_b: 'rev-h', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r4', phase: 'milestone_a', round: 4, reviewer_a: 'rev-g', reviewer_b: 'rev-h', report_ref: maReport }),
     ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3', 'dr-ma-r4'])
     const r4Res = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
     expect(r4Res.ok).toBe(false)
     expect(r4Res.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('round 4'))).toBe(true)
 
-    // 3. BUG_REPRO (Oracle 3): Fresh-Pair reviewer overlap (case-insensitive) -> FAIL with dual_review_fresh_pair_overlap
+    // 3. BUG_REPRO (Oracle 3): reviewer overlap (case-insensitive) -> FAIL (dual_review_reviewer_overlap)
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'REV-A', reviewer_b: 'rev-d', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, reviewer_a: 'REV-A', reviewer_b: 'rev-d', report_ref: maReport }),
     ], ['dr-ma-r1', 'dr-ma-r2'])
     const overlapRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
     expect(overlapRes.ok).toBe(false)
-    expect(overlapRes.issues.some(i => i.code === 'dual_review_fresh_pair_overlap')).toBe(true)
+    expect(overlapRes.issues.some(i => i.code === 'dual_review_reviewer_overlap')).toBe(true)
 
-    // 4. BUG_REPRO (Oracle 4): round 1 with defects as final round -> FAIL (stage_gate_fresh_pair_missing + stage_gate_defects_open)
+    // 4. BUG_REPRO (Oracle 4): round 1 with defects as final round -> FAIL (stage_gate_review_missing + stage_gate_defects_open)
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
     ], ['dr-ma-r1'])
     const r1DefectsRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
     expect(r1DefectsRes.ok).toBe(false)
-    expect(r1DefectsRes.issues.some(i => i.code === 'stage_gate_fresh_pair_missing')).toBe(true)
+    expect(r1DefectsRes.issues.some(i => i.code === 'stage_gate_review_missing')).toBe(true)
     expect(r1DefectsRes.issues.some(i => i.code === 'stage_gate_defects_open')).toBe(true)
 
-    // 5. BUG_REPRO (Oracle 4): round 2 with defects as final round -> FAIL (stage_gate_fresh_pair_missing + stage_gate_defects_open)
+    // 5. BUG_REPRO (Oracle 4): round 2 with defects as final round -> FAIL (stage_gate_review_missing + stage_gate_defects_open)
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
     ], ['dr-ma-r1', 'dr-ma-r2'])
     const r2DefectsRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
     expect(r2DefectsRes.ok).toBe(false)
-    expect(r2DefectsRes.issues.some(i => i.code === 'stage_gate_fresh_pair_missing')).toBe(true)
+    expect(r2DefectsRes.issues.some(i => i.code === 'stage_gate_review_missing')).toBe(true)
     expect(r2DefectsRes.issues.some(i => i.code === 'stage_gate_defects_open')).toBe(true)
 
-    // 6. BUG_REPRO (Oracle 4): non-Fresh-Pair round 2 masked by round 3 -> FAIL (stage_gate_fresh_pair_missing)
+    // 6. BUG_REPRO (Oracle 4): overlapping reviewer in round 2 masked by round 3 -> FAIL (dual_review_reviewer_overlap)
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: false, reviewer_a: 'rev-c', reviewer_b: 'rev-d', report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, reviewer_a: 'rev-a', reviewer_b: 'rev-d', report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, reviewer_a: 'rev-e', reviewer_b: 'rev-f', report_ref: maReport }),
     ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3'])
-    const nonFpR2Res = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
-    expect(nonFpR2Res.ok).toBe(false)
-    expect(nonFpR2Res.issues.some(i => i.code === 'stage_gate_fresh_pair_missing')).toBe(true)
+    const overlapR2Res = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(overlapR2Res.ok).toBe(false)
+    expect(overlapR2Res.issues.some(i => i.code === 'dual_review_reviewer_overlap')).toBe(true)
 
     // 7. BUG_REPRO (Oracle 4): isolated round 3 without round 1/2 -> FAIL (stage_gate_dual_review_missing)
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
     ], ['dr-ma-r3'])
     const orphanR3Res = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
     expect(orphanR3Res.ok).toBe(false)
     expect(orphanR3Res.issues.some(i => i.code === 'stage_gate_dual_review_missing')).toBe(true)
 
-    // 8. BUG_REPRO (Oracle 4): valid R1 -> R2 (Fresh-Pair) -> R3 (Fresh-Pair) with defects & cross_exam_completed: true -> PASS
+    // 8. BUG_REPRO (Oracle 4): valid R1 -> R2 -> R3 with defects & cross_exam_completed: true -> PASS
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
     ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3'])
     const r3PassRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
     expect(r3PassRes.ok).toBe(true)
 
     // 9. BUG_REPRO (Oracle 4): round 3 with defects and cross_exam_completed: false -> FAIL
     await writeMaManifest([
-      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, is_fresh_pair: false, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, is_fresh_pair: true, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
-      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, is_fresh_pair: true, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p2_count: 1, cross_exam_completed: false, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r1', phase: 'milestone_a', round: 1, reviewer_a: 'rev-a', reviewer_b: 'rev-b', p1_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r2', phase: 'milestone_a', round: 2, reviewer_a: 'rev-c', reviewer_b: 'rev-d', p2_count: 1, cross_exam_completed: true, report_ref: maReport }),
+      makeDualReview({ review_round_id: 'dr-ma-r3', phase: 'milestone_a', round: 3, reviewer_a: 'rev-e', reviewer_b: 'rev-f', p2_count: 1, cross_exam_completed: false, report_ref: maReport }),
     ], ['dr-ma-r1', 'dr-ma-r2', 'dr-ma-r3'])
     const r3NoCrossExam = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
     expect(r3NoCrossExam.ok).toBe(false)
@@ -1316,7 +1319,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
       'utf8',
     )
 
-    // Round 1 (defects) -> Round 2 (terminal max_rounds=2, fresh_pair, FIXED findings, READY + terminal_round_recheck_closed)
+    // Round 1 (defects) -> Round 2 (terminal max_rounds=2, disjoint blind review, FIXED findings, READY + terminal_round_recheck_closed)
     await writeFile(
       join(reviewsDir, 'rev-20261210-0311-r1.json'),
       JSON.stringify({
@@ -1331,7 +1334,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
         audit_mode: 'revisable',
         round: 1,
         max_rounds: 2,
-        review_kind: 'initial_dual',
+        review_kind: 'dual_review',
         is_final_handoff: false,
         findings: [
           {
@@ -1365,7 +1368,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
         audit_mode: 'revisable',
         round: 2,
         max_rounds: 2,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: 'terminal_round_recheck_closed',
         is_final_handoff: true,
         findings: [
@@ -1404,7 +1407,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
         audit_mode: 'revisable',
         round: 2,
         max_rounds: 2,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: 'terminal_round_recheck_closed',
         is_final_handoff: true,
         findings: [
@@ -1442,7 +1445,7 @@ describe('dual_review_swap_missing and dual_review_cross_exam_missing 2.22.0 hin
       dual_reviews: [
         {
           review_round_id: 'dr-s3-r1',
-          phase: 'stage_3_initial',
+          phase: 'stage_3',
           round: 1,
           reviewer_a: 'rev-a',
           reviewer_b: 'rev-b',
@@ -1451,7 +1454,6 @@ describe('dual_review_swap_missing and dual_review_cross_exam_missing 2.22.0 hin
           mode: 'swapped_focus',
           swapped_focus_completed: false,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 1,
           p2_count: 0,
@@ -1461,7 +1463,7 @@ describe('dual_review_swap_missing and dual_review_cross_exam_missing 2.22.0 hin
       ],
     })
     await writeFile(join(runDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
-    const res = await checkRepoArtifacts(repo)
+    const res = await checkRepoArtifacts(repo, { runId })
     const swapIssue = res.issues.find(i => i.code === 'dual_review_swap_missing')
     const crossIssue = res.issues.find(i => i.code === 'dual_review_cross_exam_missing')
     expect(swapIssue?.hint).toContain('Pass 1')
@@ -1593,7 +1595,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -1602,7 +1603,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         },
         {
           review_round_id: 'dr-s3-fp',
-          phase: 'stage_3_fresh_pair',
+          phase: 'stage_3',
           round: 1,
           reviewer_a: 'fresh-a',
           reviewer_b: 'fresh-b',
@@ -1611,7 +1612,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: true,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -1629,7 +1629,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -1775,7 +1774,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         '04_compare_team_vs_degraded.md': substantive,
         '06_finalize.md': substantive,
       }, manifest)
-      const res = await checkRepoArtifacts(repo)
+      const res = await checkRepoArtifacts(repo, { runId })
       expect(res.ok).toBe(false)
       expect(res.issues.some(i => i.code === 'subagent_failure_halt_finalize_forbidden')).toBe(true)
       expect(res.issues.some(i => i.code === 'schema_invalid')).toBe(false)
@@ -1808,7 +1807,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '00_subagent_halt_progress.md': substantive,
       '06_finalize.md': substantive,
     }, strippedManifest)
-    const resA = await checkRepoArtifacts(repo)
+    const resA = await checkRepoArtifacts(repo, { runId })
     expect(resA.ok).toBe(false)
     expect(resA.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(true)
 
@@ -1819,7 +1818,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       `${substantive}\n<!-- VE_SUBAGENT_HALT:TRIPPED -->\n`,
       'utf8',
     )
-    const resB = await checkRepoArtifacts(repo)
+    const resB = await checkRepoArtifacts(repo, { runId })
     expect(resB.ok).toBe(false)
     expect(resB.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(true)
 
@@ -1838,7 +1837,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       ].join('\n'),
       'utf8',
     )
-    const resC = await checkRepoArtifacts(repo)
+    const resC = await checkRepoArtifacts(repo, { runId })
     expect(resC.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(false)
 
     // Case D: unclosed backtick fence reaching EOF MUST NOT swallow subsequent standalone marker (Fail-Closed)
@@ -1851,7 +1850,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       ].join('\n'),
       'utf8',
     )
-    const resD = await checkRepoArtifacts(repo)
+    const resD = await checkRepoArtifacts(repo, { runId })
     expect(resD.ok).toBe(false)
     expect(resD.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(true)
 
@@ -1865,7 +1864,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       ].join('\n'),
       'utf8',
     )
-    const resD2 = await checkRepoArtifacts(repo)
+    const resD2 = await checkRepoArtifacts(repo, { runId })
     expect(resD2.ok).toBe(false)
     expect(resD2.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(true)
 
@@ -1879,7 +1878,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       ].join('\n'),
       'utf8',
     )
-    const resE = await checkRepoArtifacts(repo)
+    const resE = await checkRepoArtifacts(repo, { runId })
     expect(resE.ok).toBe(false)
     expect(resE.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(true)
 
@@ -1889,7 +1888,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       join(repo, '.memory', 'report', runId, '06_finalize.md'),
       join(repo, '.memory', 'report', runId, '00_subagent_halt_progress.md'),
     )
-    const resF = await checkRepoArtifacts(repo)
+    const resF = await checkRepoArtifacts(repo, { runId })
     expect(resF.ok).toBe(false)
     expect(
       resF.issues.some(
@@ -1932,7 +1931,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -1989,7 +1987,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       join(repoH, '.memory', 'report', runIdH, '00_workflow_patch.md'),
     )
     await mkdir(join(repoH, '.memory', 'report', runIdH, '04_compare_team_vs_degraded.md'), { recursive: true })
-    const resH = await checkRepoArtifacts(repoH)
+    const resH = await checkRepoArtifacts(repoH, { runId: runIdH })
     expect(resH.ok).toBe(false)
     expect(
       resH.issues.some(
@@ -2033,7 +2031,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       'utf8',
     )
     await symlink(outsideI, join(repoI, '.memory', 'report', runIdI))
-    const resI = await checkRepoArtifacts(repoI)
+    const resI = await checkRepoArtifacts(repoI, { runId: runIdI })
     expect(resI.ok).toBe(false)
     const parentPathViolations = resI.issues.filter(
       i =>
@@ -2075,7 +2073,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2127,7 +2124,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2136,7 +2132,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         },
         {
           review_round_id: 'dr-s3-fp',
-          phase: 'stage_3_fresh_pair',
+          phase: 'stage_3',
           round: 1,
           reviewer_a: 'fp-a',
           reviewer_b: 'fp-b',
@@ -2145,7 +2141,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: true,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2190,7 +2185,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     await seedRunFiles(repoOversize, runIdBig, {
       '06_finalize.md': `# Huge\n${'a'.repeat(1_048_577)}\n<!-- VE_SUBAGENT_HALT:TRIPPED -->\n`,
     }, baseManifest(runIdBig))
-    const resBig = await checkRepoArtifacts(repoOversize)
+    const resBig = await checkRepoArtifacts(repoOversize, { runId: runIdBig })
     expect(resBig.ok).toBe(false)
     expect(
       resBig.issues.some(
@@ -2212,7 +2207,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       const reportPath = join(repoUnreadable, '.memory', 'report', runIdUnr, '06_finalize.md')
       await chmod(reportPath, 0o000)
       try {
-        const resUnr = await checkRepoArtifacts(repoUnreadable)
+        const resUnr = await checkRepoArtifacts(repoUnreadable, { runId: runIdUnr })
         expect(resUnr.ok).toBe(false)
         expect(
           resUnr.issues.some(
@@ -2239,7 +2234,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       'utf8',
     )
     await writeFile(join(repoNotDir, '.memory', 'report', runIdNotDir), 'not-a-directory', 'utf8')
-    const resNotDir = await checkRepoArtifacts(repoNotDir)
+    const resNotDir = await checkRepoArtifacts(repoNotDir, { runId: runIdNotDir })
     expect(resNotDir.ok).toBe(false)
     const notDirViolations = resNotDir.issues.filter(
       i =>
@@ -2257,7 +2252,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '06_finalize.md': substantive,
     }, baseManifest(runIdDirProg))
     await mkdir(join(repoDirProg, '.memory', 'report', runIdDirProg, '00_subagent_halt_progress.md'), { recursive: true })
-    const resDirProg = await checkRepoArtifacts(repoDirProg)
+    const resDirProg = await checkRepoArtifacts(repoDirProg, { runId: runIdDirProg })
     expect(resDirProg.ok).toBe(false)
     expect(
       resDirProg.issues.some(
@@ -2278,7 +2273,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       JSON.stringify(baseManifest(runIdMiss), null, 2),
       'utf8',
     )
-    const resMiss = await checkRepoArtifacts(repoMissingDir)
+    const resMiss = await checkRepoArtifacts(repoMissingDir, { runId: runIdMiss })
     expect(resMiss.ok).toBe(true)
     expect(resMiss.issues).toEqual([])
 
@@ -2292,7 +2287,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       const reportDir = join(repoNoExec, '.memory', 'report', runIdNoExec)
       await chmod(reportDir, 0o000)
       try {
-        const resNoExec = await checkRepoArtifacts(repoNoExec)
+        const resNoExec = await checkRepoArtifacts(repoNoExec, { runId: runIdNoExec })
         expect(resNoExec.ok).toBe(false)
         const dirViolations = resNoExec.issues.filter(
           i =>
@@ -2363,7 +2358,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '01_milestone_a_design.md': substantive,
       '02_team_pre_pass.md': substantive,
     }, manifest)
-    const res = await checkRepoArtifacts(repo)
+    const res = await checkRepoArtifacts(repo, { runId })
     expect(res.ok).toBe(false)
     expect(res.issues.some(i => i.code === 'stage_gate_progressed_after_failure')).toBe(true)
 
@@ -2393,7 +2388,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '04_compare_team_vs_degraded.md': substantive,
       '06_finalize.md': substantive,
     }, passReworkFailed)
-    const resPassRework = await checkRepoArtifacts(repoPassRework)
+    const resPassRework = await checkRepoArtifacts(repoPassRework, { runId })
     expect(resPassRework.ok).toBe(false)
     expect(resPassRework.issues.some(i => i.code === 'stage_gate_progressed_after_failure')).toBe(true)
 
@@ -2432,7 +2427,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '04_compare_team_vs_degraded.md': substantive,
       '06_finalize.md': substantive,
     }, localReworkFailed)
-    const resLocalRework = await checkRepoArtifacts(repoLocalRework)
+    const resLocalRework = await checkRepoArtifacts(repoLocalRework, { runId })
     expect(resLocalRework.ok).toBe(false)
     expect(resLocalRework.issues.some(i => i.code === 'stage_gate_progressed_after_failure')).toBe(true)
     expect(resLocalRework.issues.some(i => i.code === 'stage_gate_failed')).toBe(true)
@@ -2455,7 +2450,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2464,7 +2458,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         },
         {
           review_round_id: 'dr-s3-fp',
-          phase: 'stage_3_fresh_pair',
+          phase: 'stage_3',
           round: 1,
           reviewer_a: 'rev-c',
           reviewer_b: 'rev-d',
@@ -2473,7 +2467,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: true,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2491,7 +2484,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2517,7 +2509,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '06_finalize.md': '# Finalize\nTBD\nTODO\n',
       '99_custom_dual_review.md': '# Dual Review\nplaceholder\n',
     }, manifest)
-    const res = await checkRepoArtifacts(repo)
+    const res = await checkRepoArtifacts(repo, { runId })
     expect(res.ok).toBe(false)
     const relManifest = `.memory/DEGRADED_REVIEW/${runId}/manifest.json`
     const substantiveIssues = res.issues.filter(
@@ -2536,7 +2528,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '正文第三行补充了回归测试命令、产物路径清单与最终验收证据说明，确保达到最低字节要求。',
     ].join('\n')
     await writeFile(join(repo, '.memory', 'report', runId, '06_finalize.md'), bareHashReport, 'utf8')
-    const resBareHash = await checkRepoArtifacts(repo)
+    const resBareHash = await checkRepoArtifacts(repo, { runId })
     expect(resBareHash.ok).toBe(false)
     expect(
       resBareHash.issues.some(
@@ -2560,7 +2552,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '04_compare_team_vs_degraded.md': substantive,
       '06_finalize.md': substantive,
     }, passManifest)
-    const resPass = await checkRepoArtifacts(repo)
+    const resPass = await checkRepoArtifacts(repo, { runId })
     expect(resPass.ok).toBe(false)
     expect(resPass.issues.some(i => i.code === 'stage_gate_missing_required_artifact')).toBe(true)
 
@@ -2572,7 +2564,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       comparisons: [{ comparison_id: 'cmp-1', verdict: 'FUSE_BASE_A', evidence_gap: false }],
     })
     await writeFile(join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'), JSON.stringify(fusionManifest, null, 2), 'utf8')
-    const resFusion = await checkRepoArtifacts(repo)
+    const resFusion = await checkRepoArtifacts(repo, { runId })
     expect(resFusion.ok).toBe(false)
     expect(resFusion.issues.some(i => i.code === 'stage_gate_missing_required_artifact')).toBe(true)
     expect(resFusion.issues.some(i => i.code === 'manifest_fusion_c_attempt_missing')).toBe(true)
@@ -2595,7 +2587,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       dual_reviews: [],
     })
     await writeFile(join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'), JSON.stringify(blockedManifest, null, 2), 'utf8')
-    const resBlocked = await checkRepoArtifacts(repo)
+    const resBlocked = await checkRepoArtifacts(repo, { runId })
     expect(resBlocked.ok).toBe(false)
     expect(resBlocked.issues.some(i => i.code === 'stage_gate_forbidden_artifact_for_outcome')).toBe(true)
 
@@ -2624,7 +2616,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2633,7 +2624,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         },
         {
           review_round_id: 'dr-s3-fp',
-          phase: 'stage_3_fresh_pair',
+          phase: 'stage_3',
           round: 1,
           reviewer_a: 'fp-a',
           reviewer_b: 'fp-b',
@@ -2642,7 +2633,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: true,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2665,7 +2655,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '02_team_pre_pass.md': substantive,
       '06_finalize.md': substantive,
     }, localManifest)
-    const resLocal = await checkRepoArtifacts(repoLocal)
+    const resLocal = await checkRepoArtifacts(repoLocal, { runId: runIdLocal })
     expect(resLocal.ok).toBe(false)
     expect(resLocal.issues.some(i => i.code === 'stage_gate_compare_not_run')).toBe(true)
   })
@@ -2694,19 +2684,115 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '04_compare_team_vs_degraded.md': substantive,
       '06_finalize.md': substantive,
     }, manifest)
-    const res = await checkRepoArtifacts(repo)
+    const res = await checkRepoArtifacts(repo, { runId })
     expect(res.ok).toBe(false)
     expect(res.issues.some(i => i.code === 'manifest_selected_attempt_mismatch')).toBe(true)
   })
 
-  it('ADV-10: real repository checkRepoArtifacts(process.cwd()) passes with zero false positives', async () => {
-    const res = await checkRepoArtifacts(process.cwd())
-    expect(res.ok).toBe(true)
+  it('ADV-10: isolated full new-spec repository artifact tree passes checkRepoArtifacts(tmpRepo) with zero issues', async () => {
+    const repo = await makeTempDir('ve-adv10-full-repo-')
+    const runId = '2026-12-19_1000_adv10_new_spec'
+    const draftId = '2026-12-19_0950_adv10_draft'
+    const sha = 'a'.repeat(64)
+
+    // 1. Finalized run manifest + substantive reports (unified stage_3, zero legacy fields)
+    const manifest = makeFullStageManifest(runId, {
+      dual_reviews: [
+        { review_round_id: 'dr-ma-1', phase: 'milestone_a', round: 1, reviewer_a: 'ma-a', reviewer_b: 'ma-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/report/${runId}/01_milestone_a_design.md` },
+        { review_round_id: 'dr-s3-1', phase: 'stage_3', round: 1, reviewer_a: 's3-a', reviewer_b: 's3-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, triggered_code_change: false, initial_p0_count: 0, initial_p1_count: 0, initial_p2_count: 0, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` },
+        { review_round_id: 'dr-s4-1', phase: 'stage_4_compare', round: 1, reviewer_a: 's4-a', reviewer_b: 's4-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md` },
+      ],
+      stage_gates: [
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-19T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-19T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-ma-1'] },
+        { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-19T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-19T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-1'] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-19T10:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4-1'] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-19T10:05:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+      ],
+    })
+    await seedRunFiles(repo, runId, {
+      '00_workflow_patch.md': substantive,
+      '01_milestone_a_design.md': substantive,
+      '02_team_pre_pass.md': substantive,
+      '03_team_final_pass.md': substantive,
+      '04_compare_team_vs_degraded.md': substantive,
+      '06_finalize.md': substantive,
+    }, manifest)
+
+    // 2. Foreman draft + unified dual_review external audit review
+    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draftId)
+    await mkdir(join(draftDir, 'reviews'), { recursive: true })
+    await writeFile(join(draftDir, 'state.json'), JSON.stringify({
+      schema_version: 2,
+      draft_id: draftId,
+      task_slug: 'adv10_draft',
+      status: 'EXTERNAL_REVIEW',
+      basis_status: 'FRESH',
+      revision: 1,
+      current_version_file: 'versions/v001.md',
+      current_version_sha256: sha,
+      requirement: 'Verify full new-spec repo tree',
+      requirement_sha256: sha,
+      attachment_hashes: [],
+      frozen_basis_hashes: {},
+      basis_override_ack: null,
+      effective_lessons_sha256: sha,
+      template_sha256: sha,
+      open_blockers: [],
+      head_sha: null,
+      created_at: '2026-12-19T09:50:00Z',
+      updated_at: '2026-12-19T09:55:00Z',
+      frozen_export_path: `.memory/prompt/${draftId}.md`,
+      final_prompt_sha256: sha,
+      frozen_export_sha256: sha,
+      frozen_at: '2026-12-19T09:55:00Z',
+      superseded_by: null,
+      archived_export_path: null,
+      parent_draft_id: null,
+    }, null, 2), 'utf8')
+    await writeFile(join(draftDir, 'reviews', 'rev-20261219-0952-r1.json'), JSON.stringify({
+      review_id: 'rev-20261219-0952-r1',
+      draft_id: draftId,
+      target_state: 'DRAFT',
+      prompt_sha256: sha,
+      start_sha256_verified: true,
+      end_sha256_verified: true,
+      verdict: 'READY',
+      audit_batch_id: 'batch-20261219-0952',
+      audit_mode: 'revisable',
+      round: 1,
+      max_rounds: 3,
+      review_kind: 'dual_review',
+      stop_reason: 'converged_zero_defects',
+      is_final_handoff: true,
+      findings: [],
+    }, null, 2), 'utf8')
+
+    // 3. VE lessons, stats, proposals, and 3-role Layer 2 lessons
+    await mkdir(join(repo, '.memory', 've'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', '03-lessons.stats.json'), JSON.stringify({
+      schema_version: 2,
+      aggregated_run_ids: [runId],
+      lessons: {},
+    }, null, 2), 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'pending_global_backprop.jsonl'), '', 'utf8')
+    for (const role of ['foreman', 'impl-lead', 'audit-lead'] as const) {
+      const roleDir = join(repo, '.memory', 've', 'roles', role)
+      await mkdir(roleDir, { recursive: true })
+      await writeFile(join(roleDir, 'lessons.md'), '# Role Lessons\n<!-- ve-layer2-peer-review: v1 -->\n1. [同行判定通过: seed @ 2026-12-19] Verified rule.\n', 'utf8')
+    }
+
+    const res = await checkRepoArtifacts(repo)
     expect(res.issues).toEqual([])
+    expect(res.ok).toBe(true)
+    const scopedRes = await checkRepoArtifacts(repo, { runId })
+    expect(scopedRes.issues).toEqual([])
+    expect(scopedRes.ok).toBe(true)
   })
 
-  it('ADV-11: SEED_VERSION is 2.30.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
-    expect(SEED_VERSION).toBe('2.30.0')
+  it('ADV-11: SEED_VERSION is 2.34.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
+    expect(SEED_VERSION).toBe('2.34.0')
     for (const role of ['foreman', 'impl-lead', 'audit-lead'] as const) {
       const content = await readFile(join(process.cwd(), 'packages/host/command-ve/src/seeds/roles', role, 'lessons.md'))
       expect(content.byteLength).toBeLessThan(9216)
@@ -2814,7 +2900,6 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -2993,7 +3078,7 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
   })
 })
 
-describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (BUG_REPRO & PRESERVATION)', () => {
+describe('VE 2.26.0 Problem A: Stage 3 disjoint blind review clean-round convergence gate (BUG_REPRO & PRESERVATION)', () => {
   const substantive = [
     '# Stage Report',
     '',
@@ -3013,7 +3098,7 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
   ): ManifestDualReviewRecord {
     return {
       review_round_id: 'dr-s3-r1',
-      phase: 'stage_3_initial',
+      phase: 'stage_3',
       round: 1,
       reviewer_a: 'rev-s3-a1',
       reviewer_b: 'rev-s3-b1',
@@ -3022,7 +3107,6 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
       mode: 'swapped_focus',
       swapped_focus_completed: true,
       small_scope_exemption: null,
-      is_fresh_pair: false,
       p0_count: 0,
       p1_count: 0,
       p2_count: 0,
@@ -3060,7 +3144,7 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
     })
   }
 
-  it('BUG_REPRO: rejects stage_3_fresh_pair final round when triggered_code_change=true or initial_p1_count>0, rejects round>3 and pairwise reviewer overlap, and passes clean R3 with disjoint reviewers', async () => {
+  it('BUG_REPRO: rejects stage_3 final round when triggered_code_change=true or initial_p1_count>0, rejects round>3 and pairwise reviewer overlap, and passes clean R3 with disjoint reviewers', async () => {
     const repo = await makeTempDir('ve-prob-a-repro-')
     const runId = '2026-12-14_1400_prob_a'
 
@@ -3102,16 +3186,15 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
       '02_team_pre_pass.md': substantive,
     }
 
-    // 1) Final stage_3_fresh_pair triggered_code_change: true -> blocked
+    // 1) Final stage_3 triggered_code_change: true -> blocked
     const fakeConvergeTriggered = makeStage3Manifest([
-      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3_initial', round: 1, p1_count: 1 }),
+      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3', round: 1, p1_count: 1 }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r2',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 'rev-s3-a2',
         reviewer_b: 'rev-s3-b2',
-        is_fresh_pair: true,
         triggered_code_change: true,
         initial_p0_count: 0,
         initial_p1_count: 1,
@@ -3125,24 +3208,22 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
 
     // 2) Multi-round reviewer overlap (R2 vs R3) -> blocked
     const overlapR2R3 = makeStage3Manifest([
-      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3_initial', round: 1, p1_count: 1 }),
+      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3', round: 1, p1_count: 1 }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r2',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 'rev-s3-a2',
         reviewer_b: 'rev-s3-b2',
-        is_fresh_pair: true,
         triggered_code_change: true,
         initial_p1_count: 1,
       }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r3',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 3,
         reviewer_a: 'rev-s3-a2',
         reviewer_b: 'rev-s3-b3',
-        is_fresh_pair: true,
         triggered_code_change: false,
         initial_p0_count: 0,
         initial_p1_count: 0,
@@ -3153,18 +3234,20 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
     await seedRunFiles(repo, runId, files, overlapR2R3)
     const res2 = await checkRepoArtifacts(repo, { runId, stage: 'stage_3_pre_pass' })
     expect(res2.ok).toBe(false)
-    expect(res2.issues.some(i => i.code === 'dual_review_fresh_pair_overlap')).toBe(true)
+    const overlapStage3Issue = res2.issues.find(i => i.code === 'dual_review_reviewer_overlap')
+    expect(overlapStage3Issue).toBeDefined()
+    expect(overlapStage3Issue?.message).not.toContain('batch')
+    expect(overlapStage3Issue?.hint).not.toContain('batch')
 
     // 3) Stage 3 round > 3 -> blocked
     const overRound = makeStage3Manifest([
-      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3_initial', round: 1, p1_count: 1 }),
+      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3', round: 1, p1_count: 1 }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r4',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 4,
         reviewer_a: 'rev-s3-a4',
         reviewer_b: 'rev-s3-b4',
-        is_fresh_pair: true,
         triggered_code_change: false,
         initial_p0_count: 0,
         initial_p1_count: 0,
@@ -3179,14 +3262,13 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
 
     // 4) Clean R3 after R2 triggered_code_change: true with disjoint reviewers -> PASS
     const cleanR3 = makeStage3Manifest([
-      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3_initial', round: 1, p1_count: 1 }),
+      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3', round: 1, p1_count: 1 }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r2',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 'rev-s3-a2',
         reviewer_b: 'rev-s3-b2',
-        is_fresh_pair: true,
         triggered_code_change: true,
         initial_p0_count: 0,
         initial_p1_count: 1,
@@ -3194,11 +3276,10 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
       }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r3',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 3,
         reviewer_a: 'rev-s3-a3',
         reviewer_b: 'rev-s3-b3',
-        is_fresh_pair: true,
         triggered_code_change: false,
         initial_p0_count: 0,
         initial_p1_count: 0,
@@ -3211,26 +3292,24 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
     expect(res4.issues).toEqual([])
     expect(res4.ok).toBe(true)
 
-    // 5) Duplicate round number among stage_3_fresh_pair records -> dual_review_invalid
+    // 5) Duplicate round number among stage_3 records -> dual_review_invalid
     const dupRound = makeStage3Manifest([
-      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3_initial', round: 1, p1_count: 1 }),
+      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3', round: 1, p1_count: 1 }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r2a',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 'rev-s3-a2',
         reviewer_b: 'rev-s3-b2',
-        is_fresh_pair: true,
         triggered_code_change: true,
         initial_p1_count: 1,
       }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r2b',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 'rev-s3-a3',
         reviewer_b: 'rev-s3-b3',
-        is_fresh_pair: true,
         triggered_code_change: false,
         initial_p0_count: 0,
         initial_p1_count: 0,
@@ -3241,18 +3320,20 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
     await seedRunFiles(repo, runId, files, dupRound)
     const res5 = await checkRepoArtifacts(repo, { runId, stage: 'stage_3_pre_pass' })
     expect(res5.ok).toBe(false)
-    expect(res5.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('duplicate round'))).toBe(true)
+    const dupStage3Issue = res5.issues.find(i => i.code === 'dual_review_invalid' && i.message.includes('duplicate round'))
+    expect(dupStage3Issue).toBeDefined()
+    expect(dupStage3Issue?.hint).toBe('Assign a strictly unique round number (1..3) to each stage_3 record.')
+    expect(dupStage3Issue?.hint).not.toContain('rework_batch')
 
     // 6) triggered_code_change: false with initial_p*_count !== p*_count -> dual_review_invalid
     const inconsistentCounts = makeStage3Manifest([
-      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3_initial', round: 1, p1_count: 1 }),
+      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3', round: 1, p1_count: 1 }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r2',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 'rev-s3-a2',
         reviewer_b: 'rev-s3-b2',
-        is_fresh_pair: true,
         triggered_code_change: false,
         initial_p0_count: 0,
         initial_p1_count: 1,
@@ -3270,14 +3351,13 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
 
     // 7) triggered_code_change: true with cross_exam_completed: false -> dual_review_cross_exam_missing
     const missingCrossExam = makeStage3Manifest([
-      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3_initial', round: 1, p1_count: 1 }),
+      makeStage3Review(runId, { review_round_id: 'dr-s3-r1', phase: 'stage_3', round: 1, p1_count: 1 }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r2',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 'rev-s3-a2',
         reviewer_b: 'rev-s3-b2',
-        is_fresh_pair: true,
         triggered_code_change: true,
         initial_p0_count: 0,
         initial_p1_count: 1,
@@ -3286,11 +3366,10 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
       }),
       makeStage3Review(runId, {
         review_round_id: 'dr-s3-r3',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 3,
         reviewer_a: 'rev-s3-a3',
         reviewer_b: 'rev-s3-b3',
-        is_fresh_pair: true,
         triggered_code_change: false,
         initial_p0_count: 0,
         initial_p1_count: 0,
@@ -3304,7 +3383,7 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
     expect(res7.issues.some(i => i.code === 'dual_review_cross_exam_missing')).toBe(true)
   })
 
-  it('PRESERVATION: allows post_finalize_rework round=4, stage_4_compare matching initial_p2=p2, and legacy manifests without new optional fields', async () => {
+  it('PRESERVATION: allows post_finalize_rework round=3, stage_4_compare matching initial_p2=p2, and manifests without optional rework fields', async () => {
     const repo = await makeTempDir('ve-prob-a-preserve-')
     const runId = '2026-12-14_1405_prob_a_pres'
     const manifest = makeFullStageManifest(runId, {
@@ -3331,18 +3410,17 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
         }),
         makeStage3Review(runId, {
           review_round_id: 'dr-s3-r1',
-          phase: 'stage_3_initial',
+          phase: 'stage_3',
           round: 1,
           p1_count: 0,
           cross_exam_completed: false,
         }),
         makeStage3Review(runId, {
           review_round_id: 'dr-s3-fp-legacy',
-          phase: 'stage_3_fresh_pair',
+          phase: 'stage_3',
           round: 2,
           reviewer_a: 'rev-s3-fp-a',
           reviewer_b: 'rev-s3-fp-b',
-          is_fresh_pair: true,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -3363,9 +3441,9 @@ describe('VE 2.26.0 Problem A: Stage 3 Fresh-Pair clean-round convergence gate (
           report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md`,
         }),
         makeStage3Review(runId, {
-          review_round_id: 'dr-pfr4',
+          review_round_id: 'dr-pfr3',
           phase: 'post_finalize_rework',
-          round: 4,
+          round: 3,
           reviewer_a: 'rev-pfr-a',
           reviewer_b: 'rev-pfr-b',
           cross_exam_completed: false,
@@ -3411,7 +3489,7 @@ describe('VE 2.27.0: historical batch-20261213-1511 review migration compatibili
         schema_version: 2,
         draft_id: draftId,
         task_slug: 'memory_architecture_ve_gate1_wait_agent_telemetr',
-        status: 'FROZEN',
+        status: 'EXTERNAL_REVIEW',
         basis_status: 'FRESH',
         revision: 6,
         current_version_file: 'versions/v006.md',
@@ -3427,10 +3505,10 @@ describe('VE 2.27.0: historical batch-20261213-1511 review migration compatibili
         head_sha: '37f97aabdc843a128a22b19e9b75028b2947ab59',
         created_at: '2026-12-13T06:40:24.484Z',
         updated_at: '2026-12-13T07:55:02.483Z',
-        frozen_export_path: `.memory/prompt/${draftId}.md`,
-        final_prompt_sha256: sha6,
-        frozen_export_sha256: sha6,
-        frozen_at: '2026-12-13T07:55:02.483Z',
+        frozen_export_path: null,
+        final_prompt_sha256: null,
+        frozen_export_sha256: null,
+        frozen_at: null,
         superseded_by: null,
         archived_export_path: null,
         parent_draft_id: null,
@@ -3463,7 +3541,7 @@ describe('VE 2.27.0: historical batch-20261213-1511 review migration compatibili
       audit_mode: 'revisable',
       round: 1,
       max_rounds: 3,
-      review_kind: 'initial_dual',
+      review_kind: 'dual_review',
       is_final_handoff: false,
       findings: fifteenFindings,
     }
@@ -3483,7 +3561,7 @@ describe('VE 2.27.0: historical batch-20261213-1511 review migration compatibili
         audit_mode: 'revisable',
         round: 2,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         is_final_handoff: false,
         findings: [
           {
@@ -3516,7 +3594,7 @@ describe('VE 2.27.0: historical batch-20261213-1511 review migration compatibili
         audit_mode: 'revisable',
         round: 3,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: 'converged_zero_defects',
         is_final_handoff: true,
         findings: [],
@@ -3631,7 +3709,7 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
             checked_at: '2026-12-14T15:20:00Z',
             required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`],
             dual_review_ids: dualReviews
-              .filter(r => r.phase === 'stage_3_initial' || r.phase === 'stage_3_fresh_pair')
+              .filter(r => r.phase === 'stage_3')
               .map(r => String(r.review_round_id)),
           },
         ],
@@ -3660,7 +3738,6 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
       mode: 'swapped_focus',
       swapped_focus_completed: true,
       small_scope_exemption: null,
-      is_fresh_pair: phase === 'stage_3_fresh_pair',
       cross_exam_completed: true,
       p0_count: 0,
       p1_count: 0,
@@ -3673,9 +3750,9 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
   it('BUG_REPRO-3: allows Stage 3 terminal round (round === 3) with triggered_code_change: true after 0/0/0 re-review closure', async () => {
     const { repo, runId } = await writeStage3Fixture([
       makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
-      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
-      makeReview('dr-s3-2', 'stage_3_fresh_pair', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
-      makeReview('dr-s3-3', 'stage_3_fresh_pair', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, initial_p1_count: 1 }),
+      makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
+      makeReview('dr-s3-2', 'stage_3', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
+      makeReview('dr-s3-3', 'stage_3', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, initial_p1_count: 1 }),
     ])
 
     const res = await checkRepoArtifacts(repo, { runId, stage: 'stage_3_pre_pass' })
@@ -3684,11 +3761,11 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
   })
 
   it('PRESERVATION: still blocks intermediate round (round === 2) with triggered_code_change: true and still blocks round > 3 or non-zero p1_count on round 3', async () => {
-    // Intermediate round 2 with triggered_code_change: true -> MUST still fail stage_3_fresh_pair_not_clean
+    // Intermediate round 2 with triggered_code_change: true -> MUST still fail stage_3_not_clean
     const intermediate = await writeStage3Fixture([
       makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
-      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
-      makeReview('dr-s3-2', 'stage_3_fresh_pair', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
+      makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
+      makeReview('dr-s3-2', 'stage_3', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
     ])
     const resInter = await checkRepoArtifacts(intermediate.repo, { runId: intermediate.runId, stage: 'stage_3_pre_pass' })
     expect(resInter.ok).toBe(false)
@@ -3697,8 +3774,9 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
     // Terminal round 3 with unclosed p1_count: 1 -> MUST still fail
     const unclosed = await writeStage3Fixture([
       makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
-      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b']),
-      makeReview('dr-s3-3', 'stage_3_fresh_pair', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, p1_count: 1 }),
+      makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
+      makeReview('dr-s3-2', 'stage_3', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
+      makeReview('dr-s3-3', 'stage_3', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, p1_count: 1 }),
     ])
     const resUnclosed = await checkRepoArtifacts(unclosed.repo, { runId: unclosed.runId, stage: 'stage_3_pre_pass' })
     expect(resUnclosed.ok).toBe(false)
@@ -3706,8 +3784,8 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
     // Round 4 -> MUST still fail max_rounds hard block
     const round4 = await writeStage3Fixture([
       makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
-      makeReview('dr-s3-1', 'stage_3_initial', 1, ['s3-r1-a', 's3-r1-b']),
-      makeReview('dr-s3-4', 'stage_3_fresh_pair', 4, ['s3-r4-a', 's3-r4-b']),
+      makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b']),
+      makeReview('dr-s3-4', 'stage_3', 4, ['s3-r4-a', 's3-r4-b']),
     ])
     const resRound4 = await checkRepoArtifacts(round4.repo, { runId: round4.runId, stage: 'stage_3_pre_pass' })
     expect(resRound4.ok).toBe(false)
@@ -3715,7 +3793,7 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
   })
 })
 
-describe('strict rework enforcement (2.30.0)', () => {
+describe('strict rework enforcement (v2.30+)', () => {
   const substantive = [
     '# Rework Verification Report',
     '',
@@ -3817,7 +3895,6 @@ describe('strict rework enforcement (2.30.0)', () => {
         mode: 'swapped_focus',
         swapped_focus_completed: true,
         small_scope_exemption: null,
-        is_fresh_pair: false,
         cross_exam_completed: true,
         p0_count: 0,
         p1_count: 0,
@@ -3826,7 +3903,7 @@ describe('strict rework enforcement (2.30.0)', () => {
       },
       {
         review_round_id: 'dr-s3-1',
-        phase: 'stage_3_initial',
+        phase: 'stage_3',
         round: 1,
         reviewer_a: 's3-a',
         reviewer_b: 's3-b',
@@ -3835,7 +3912,6 @@ describe('strict rework enforcement (2.30.0)', () => {
         mode: 'swapped_focus',
         swapped_focus_completed: true,
         small_scope_exemption: null,
-        is_fresh_pair: false,
         cross_exam_completed: true,
         p0_count: 0,
         p1_count: 0,
@@ -3844,7 +3920,7 @@ describe('strict rework enforcement (2.30.0)', () => {
       },
       {
         review_round_id: 'dr-s3-2',
-        phase: 'stage_3_fresh_pair',
+        phase: 'stage_3',
         round: 2,
         reviewer_a: 's3-fp-a',
         reviewer_b: 's3-fp-b',
@@ -3853,7 +3929,6 @@ describe('strict rework enforcement (2.30.0)', () => {
         mode: 'swapped_focus',
         swapped_focus_completed: true,
         small_scope_exemption: null,
-        is_fresh_pair: true,
         cross_exam_completed: true,
         p0_count: 0,
         p1_count: 0,
@@ -3895,7 +3970,6 @@ describe('strict rework enforcement (2.30.0)', () => {
       mode: 'swapped_focus',
       swapped_focus_completed: true,
       small_scope_exemption: null,
-      is_fresh_pair: true,
       cross_exam_completed: true,
       p0_count: 0,
       p1_count: 0,
@@ -3908,21 +3982,20 @@ describe('strict rework enforcement (2.30.0)', () => {
     }
   }
 
-  it('BUG_REPRO: rejects round > 3, is_fresh_pair === false, intermediate triggered_code_change === true, and reviewer overlap across stage_5_rework and post_finalize_rework', async () => {
+  it('BUG_REPRO: rejects round > 3, removed legacy flag === false, intermediate triggered_code_change === true, and reviewer overlap across stage_5_rework and post_finalize_rework', async () => {
     const runId = '2026-12-17_1837_rework_reject'
 
-    // 1. round=4 + is_fresh_pair=false on post_finalize_rework
+    // 1. round=4 + removed legacy flag=false on post_finalize_rework
     const badRound = await writeReworkFixture({
       runId,
       dualReviews: [
         ...makeBaseReviews(runId),
-        makeReworkReview(runId, 'dr-pfr-4', 'post_finalize_rework', 4, ['pfr-a', 'pfr-b'], { is_fresh_pair: false }),
+        makeReworkReview(runId, 'dr-pfr-4', 'post_finalize_rework', 4, ['pfr-a', 'pfr-b']),
       ],
       stageGates: makeBaseGates(runId),
     })
     const resBadRound = await checkRepoArtifacts(badRound.repo, { runId, stage: 'stage_6_finalize' })
     expect(resBadRound.ok).toBe(false)
-    expect(resBadRound.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('is_fresh_pair === true'))).toBe(true)
     expect(resBadRound.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('exceeds maximum allowed rounds (3)'))).toBe(true)
 
     // 2. intermediate round=2 with triggered_code_change: true on stage_5_rework
@@ -3951,7 +4024,7 @@ describe('strict rework enforcement (2.30.0)', () => {
     })
     const resOverlap = await checkRepoArtifacts(badOverlap.repo, { runId, stage: 'stage_6_finalize' })
     expect(resOverlap.ok).toBe(false)
-    expect(resOverlap.issues.some(i => i.code === 'dual_review_fresh_pair_overlap' && i.message.includes('reuses a reviewer'))).toBe(true)
+    expect(resOverlap.issues.some(i => i.code === 'dual_review_reviewer_overlap' && i.message.includes('reuses a reviewer'))).toBe(true)
 
     // 4. unregistered stage_5_rework caught by stage_6_finalize fallback
     const unregisteredS5 = await writeReworkFixture({
@@ -3964,7 +4037,7 @@ describe('strict rework enforcement (2.30.0)', () => {
     })
     const resUnreg = await checkRepoArtifacts(unregisteredS5.repo, { runId, stage: 'stage_6_finalize' })
     expect(resUnreg.ok).toBe(false)
-    expect(resUnreg.issues.some(i => i.code === 'dual_review_fresh_pair_overlap' && i.message.includes('reuses a reviewer'))).toBe(true)
+    expect(resUnreg.issues.some(i => i.code === 'dual_review_reviewer_overlap' && i.message.includes('reuses a reviewer'))).toBe(true)
 
     // 5. LOCAL_PASS_ONLY still validates post_finalize_rework at stage_6_finalize
     const localPass = await writeReworkFixture({
@@ -4018,41 +4091,504 @@ describe('strict rework enforcement (2.30.0)', () => {
       expect(resBlocked.ok).toBe(true)
     }
 
-    // 3. Historical run (< 2026-12-17_1837) with round=4 & is_fresh_pair=false -> still PASS
-    const legacyRunId = '2026-12-16_2359_legacy_rework'
-    const legacy = await writeReworkFixture({
-      runId: legacyRunId,
+    // 3. No hardcoded date cutoff: older runId with round=4 is unconditionally rejected
+    const olderRunId = '2026-12-16_2359_no_cutoff_rework'
+    const older = await writeReworkFixture({
+      runId: olderRunId,
       dualReviews: [
-        ...makeBaseReviews(legacyRunId),
-        makeReworkReview(legacyRunId, 'dr-pfr-leg', 'post_finalize_rework', 4, ['s3-fp-a', 'leg-b'], {
-          is_fresh_pair: false,
+        ...makeBaseReviews(olderRunId),
+        makeReworkReview(olderRunId, 'dr-pfr-old', 'post_finalize_rework', 4, ['old-a', 'old-b'], {
           triggered_code_change: true,
         }),
       ],
-      stageGates: makeBaseGates(legacyRunId),
+      stageGates: makeBaseGates(olderRunId),
     })
-    const resLegacy = await checkRepoArtifacts(legacy.repo, { runId: legacyRunId, stage: 'stage_6_finalize' })
-    expect(resLegacy.issues).toEqual([])
-    expect(resLegacy.ok).toBe(true)
+    const resOlder = await checkRepoArtifacts(older.repo, { runId: olderRunId, stage: 'stage_6_finalize' })
+    expect(resOlder.ok).toBe(false)
+    expect(resOlder.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('exceeds maximum allowed rounds (3)'))).toBe(true)
+  })
 
-    // 4. In-flight bootstrap run (2026-12-17_1836_*, frozen on prior seed version 2-round rework budget) -> still PASS
-    const bootstrapRunId = '2026-12-17_1836_bootstrap_229_rework'
-    const bootstrap = await writeReworkFixture({
-      runId: bootstrapRunId,
+  it('BUG_REPRO (2.31.0): allows >= 4 independent post_finalize_rework batches and multi-batch stage_5_rework while enforcing per-batch <= 3 cap, duplicate-round rejection, anti-masking, and cross-batch reviewer disjointness', async () => {
+    const runId = '2026-12-18_1547_rework_batches'
+
+    // 1. Oracle 1 (BUG_REPRO): 4 independent post_finalize_rework batches
+    // (rework_batch: 1..4), each round=1 clean 0/0/0, disjoint reviewers -> PASS
+    const fourBatches = await writeReworkFixture({
+      runId,
       dualReviews: [
-        ...makeBaseReviews(bootstrapRunId),
-        makeReworkReview(bootstrapRunId, 'dr-pfr-boot-1', 'post_finalize_rework', 1, ['boot-a', 'boot-b'], {
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-pfr-b1-r1', 'post_finalize_rework', 1, ['b1-a', 'b1-b'], { rework_batch: 1 }),
+        makeReworkReview(runId, 'dr-pfr-b2-r1', 'post_finalize_rework', 1, ['b2-a', 'b2-b'], { rework_batch: 2 }),
+        makeReworkReview(runId, 'dr-pfr-b3-r1', 'post_finalize_rework', 1, ['b3-a', 'b3-b'], { rework_batch: 3 }),
+        makeReworkReview(runId, 'dr-pfr-b4-r1', 'post_finalize_rework', 1, ['b4-a', 'b4-b'], { rework_batch: 4 }),
+      ],
+      stageGates: makeBaseGates(runId),
+    })
+    const resFour = await checkRepoArtifacts(fourBatches.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resFour.issues).toEqual([])
+    expect(resFour.ok).toBe(true)
+
+    // 2. PRESERVATION: same batch round=4 -> dual_review_invalid (exceeds maximum allowed rounds (3))
+    const sameBatchR4 = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-pfr-b2-r4', 'post_finalize_rework', 4, ['r4-a', 'r4-b'], { rework_batch: 2 }),
+      ],
+      stageGates: makeBaseGates(runId),
+    })
+    const resSameBatchR4 = await checkRepoArtifacts(sameBatchR4.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resSameBatchR4.ok).toBe(false)
+    expect(
+      resSameBatchR4.issues.some(
+        i => i.code === 'dual_review_invalid'
+          && i.message.includes('batch 2')
+          && i.message.includes('exceeds maximum allowed rounds (3)'),
+      ),
+    ).toBe(true)
+
+    // 3. PRESERVATION: duplicate round=1 within same batch (implicit omitted vs
+    // explicit batch 1) -> dual_review_invalid (duplicate round + batch <n>)
+    const dupSameBatch = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-pfr-b1-implicit', 'post_finalize_rework', 1, ['imp-a', 'imp-b']),
+        makeReworkReview(runId, 'dr-pfr-b1-explicit', 'post_finalize_rework', 1, ['exp-a', 'exp-b'], { rework_batch: 1 }),
+      ],
+      stageGates: makeBaseGates(runId),
+    })
+    const resDupSameBatch = await checkRepoArtifacts(dupSameBatch.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resDupSameBatch.ok).toBe(false)
+    expect(
+      resDupSameBatch.issues.some(
+        i => i.code === 'dual_review_invalid'
+          && i.message.includes('duplicate round 1')
+          && i.message.includes('batch 1'),
+      ),
+    ).toBe(true)
+
+    // 4. PRESERVATION: intermediate round < 3 with triggered_code_change: true in batch 2
+    // without round 2 in batch 2 -> rejected (not masked by batch 1 round 2)
+    const unclosedIntermediate = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-pfr-b1-r1', 'post_finalize_rework', 1, ['m1-a', 'm1-b'], {
+          rework_batch: 1,
           triggered_code_change: true,
+          initial_p1_count: 1,
         }),
-        makeReworkReview(bootstrapRunId, 'dr-pfr-boot-2', 'post_finalize_rework', 2, ['boot-a', 'boot-b'], {
-          is_fresh_pair: false,
+        makeReworkReview(runId, 'dr-pfr-b1-r2', 'post_finalize_rework', 2, ['m2-a', 'm2-b'], { rework_batch: 1 }),
+        makeReworkReview(runId, 'dr-pfr-b2-r1', 'post_finalize_rework', 1, ['m3-a', 'm3-b'], {
+          rework_batch: 2,
+          triggered_code_change: true,
+          initial_p1_count: 1,
+        }),
+      ],
+      stageGates: makeBaseGates(runId),
+    })
+    const resUnclosed = await checkRepoArtifacts(unclosedIntermediate.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resUnclosed.ok).toBe(false)
+    expect(
+      resUnclosed.issues.some(
+        i => i.code === 'stage_gate_dual_review_invalid'
+          && i.message.includes('dr-pfr-b2-r1')
+          && i.message.includes('batch 2'),
+      ),
+    ).toBe(true)
+
+    // 5. Anti-masking (post_finalize_rework): batch 1 round=2 (0/0/0) does NOT mask batch 2 round=1 with open p1_count=1
+    const maskedPfr = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-pfr-b1-r1', 'post_finalize_rework', 1, ['mp1-a', 'mp1-b'], {
+          rework_batch: 1,
+          triggered_code_change: true,
+          initial_p1_count: 1,
+        }),
+        makeReworkReview(runId, 'dr-pfr-b1-r2', 'post_finalize_rework', 2, ['mp2-a', 'mp2-b'], { rework_batch: 1 }),
+        makeReworkReview(runId, 'dr-pfr-b2-r1', 'post_finalize_rework', 1, ['mp3-a', 'mp3-b'], {
+          rework_batch: 2,
+          p1_count: 1,
+        }),
+      ],
+      stageGates: makeBaseGates(runId),
+    })
+    const resMaskedPfr = await checkRepoArtifacts(maskedPfr.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resMaskedPfr.ok).toBe(false)
+    expect(
+      resMaskedPfr.issues.some(
+        i => i.code === 'stage_gate_defects_open'
+          && i.message.includes('dr-pfr-b2-r1')
+          && i.message.includes('batch 2'),
+      ),
+    ).toBe(true)
+
+    // 6. Anti-masking (stage_5_rework): batch 1 round=2 does NOT mask batch 2 round=1 unbound in stage_gates or with open defects
+    const maskedS5 = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-s5-b1-r1', 'stage_5_rework', 1, ['s5m1-a', 's5m1-b'], {
+          rework_batch: 1,
+          triggered_code_change: true,
+          initial_p1_count: 1,
+        }),
+        makeReworkReview(runId, 'dr-s5-b1-r2', 'stage_5_rework', 2, ['s5m2-a', 's5m2-b'], { rework_batch: 1 }),
+        makeReworkReview(runId, 'dr-s5-b2-r1', 'stage_5_rework', 1, ['s5m3-a', 's5m3-b'], {
+          rework_batch: 2,
+          p1_count: 1,
+        }),
+      ],
+      stageGates: makeBaseGates(runId, [
+        {
+          stage: 'stage_5_rework',
+          passed: true,
+          checked_at: '2026-12-18T10:40:00Z',
+          required_artifacts: [],
+          dual_review_ids: ['dr-s5-b1-r2'],
+        },
+      ]),
+    })
+    const resMaskedS5 = await checkRepoArtifacts(maskedS5.repo, { runId, stage: 'stage_5_rework' })
+    expect(resMaskedS5.ok).toBe(false)
+    expect(resMaskedS5.issues.some(i => i.code === 'stage_gate_defects_open' && i.message.includes('dr-s5-b2-r1'))).toBe(true)
+    expect(resMaskedS5.issues.some(i => i.code === 'stage_gate_dual_review_unbound' && i.message.includes('dr-s5-b2-r1'))).toBe(true)
+
+    // 7. Valid multi-batch stage_5_rework (both batch final rounds bound in stage_gates) -> PASS
+    const validMultiS5 = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-s5-b1-r1', 'stage_5_rework', 1, ['s5v1-a', 's5v1-b'], { rework_batch: 1 }),
+        makeReworkReview(runId, 'dr-s5-b2-r1', 'stage_5_rework', 1, ['s5v2-a', 's5v2-b'], { rework_batch: 2 }),
+      ],
+      stageGates: makeBaseGates(runId, [
+        {
+          stage: 'stage_5_rework',
+          passed: true,
+          checked_at: '2026-12-18T10:40:00Z',
+          required_artifacts: [],
+          dual_review_ids: ['dr-s5-b1-r1', 'dr-s5-b2-r1'],
+        },
+      ]),
+    })
+    const resValidMultiS5 = await checkRepoArtifacts(validMultiS5.repo, { runId, stage: 'stage_5_rework' })
+    expect(resValidMultiS5.issues).toEqual([])
+    expect(resValidMultiS5.ok).toBe(true)
+
+    // 8. Cross-batch reviewer overlap (batch 2 reuses reviewer from batch 1) -> dual_review_reviewer_overlap
+    const crossBatchOverlap = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        ...makeBaseReviews(runId),
+        makeReworkReview(runId, 'dr-pfr-b1-r1', 'post_finalize_rework', 1, ['ov-a', 'ov-b'], { rework_batch: 1 }),
+        makeReworkReview(runId, 'dr-pfr-b2-r1', 'post_finalize_rework', 1, ['ov-a', 'ov-c'], { rework_batch: 2 }),
+      ],
+      stageGates: makeBaseGates(runId),
+    })
+    const resCrossOverlap = await checkRepoArtifacts(crossBatchOverlap.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resCrossOverlap.ok).toBe(false)
+    expect(
+      resCrossOverlap.issues.some(
+        i => i.code === 'dual_review_reviewer_overlap'
+          && i.message.includes('dr-pfr-b2-r1')
+          && i.message.includes('batch 2'),
+      ),
+    ).toBe(true)
+  })
+
+  it('BUG_REPRO (2.34.0 Bug 2): supports unified stage_3 sequence (<= 3 rounds, gapless, R1 clean convergence, optional removed legacy flag, no legacy mixing, rework disjointness)', async () => {
+    const runId = '2026-12-18_1900_unified_stage3'
+
+    const makeStage3Record = (
+      id: string,
+      round: number,
+      reviewers: readonly [string, string],
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      review_round_id: id,
+      phase: 'stage_3',
+      round,
+      reviewer_a: reviewers[0],
+      reviewer_b: reviewers[1],
+      focus_a: 'arch-correctness',
+      focus_b: 'tests-gates',
+      mode: 'swapped_focus',
+      swapped_focus_completed: true,
+      small_scope_exemption: null,
+      p0_count: 0,
+      p1_count: 0,
+      p2_count: 0,
+      cross_exam_completed: false,
+      report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+      ...extra,
+    })
+
+    const makeMilestoneARecord = (
+      id: string,
+      round: number,
+      reviewers: readonly [string, string],
+      extra: Record<string, unknown> = {},
+    ): Record<string, unknown> => ({
+      review_round_id: id,
+      phase: 'milestone_a',
+      round,
+      reviewer_a: reviewers[0],
+      reviewer_b: reviewers[1],
+      focus_a: 'arch',
+      focus_b: 'exec',
+      mode: 'swapped_focus',
+      swapped_focus_completed: true,
+      small_scope_exemption: null,
+      p0_count: 0,
+      p1_count: 0,
+      p2_count: 0,
+      cross_exam_completed: false,
+      report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+      ...extra,
+    })
+
+    const makeUnifiedGates = (
+      stage3Ids: readonly string[],
+      maIds: readonly string[] = ['dr-ma-1'],
+      extra: readonly Record<string, unknown>[] = [],
+    ): readonly Record<string, unknown>[] => [
+      { stage: 'stage_0', passed: true, checked_at: '2026-12-18T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+      { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-18T10:10:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: maIds },
+      { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-18T10:20:00Z', required_artifacts: [], dual_review_ids: [] },
+      { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-18T10:30:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: stage3Ids },
+      { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-18T10:35:00Z', required_artifacts: [], dual_review_ids: [] },
+      ...extra,
+      { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-18T10:50:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`, `.memory/report/${runId}/03_team_final_pass.md`], dual_review_ids: [] },
+    ]
+
+    // 1. R1 clean 0/0/0 (triggered_code_change: false, removed legacy flag omitted) converges directly
+    const r1Clean = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: false }),
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1']),
+    })
+    const resR1Clean = await checkRepoArtifacts(r1Clean.repo, { runId, stage: 'stage_3_pre_pass' })
+    expect(resR1Clean.issues).toEqual([])
+    expect(resR1Clean.ok).toBe(true)
+
+    // 2. R1 triggered_code_change: true without R2 is rejected
+    const r1Dirty = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], {
+          triggered_code_change: true,
+          initial_p1_count: 1,
+          cross_exam_completed: true,
+        }),
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1']),
+    })
+    const resR1Dirty = await checkRepoArtifacts(r1Dirty.repo, { runId, stage: 'stage_3_pre_pass' })
+    expect(resR1Dirty.ok).toBe(false)
+    expect(resR1Dirty.issues.some(i => i.code === 'stage_gate_dual_review_invalid')).toBe(true)
+
+    // 3. R1 -> R2 -> R3 terminal convergence with disjoint reviewers passes
+    const r3Terminal = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1, cross_exam_completed: true }),
+        makeStage3Record('dr-s3-r2', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1, cross_exam_completed: true }),
+        makeStage3Record('dr-s3-r3', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, initial_p2_count: 1, cross_exam_completed: true }),
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1', 'dr-s3-r2', 'dr-s3-r3']),
+    })
+    const resR3 = await checkRepoArtifacts(r3Terminal.repo, { runId, stage: 'stage_3_pre_pass' })
+    expect(resR3.issues).toEqual([])
+    expect(resR3.ok).toBe(true)
+
+    // 4. Gapless violation: R1 -> R3 (skipping R2) is rejected
+    const gapSkip = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, cross_exam_completed: true }),
+        makeStage3Record('dr-s3-r3', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: false }),
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1', 'dr-s3-r3']),
+    })
+    const resGap = await checkRepoArtifacts(gapSkip.repo, { runId, stage: 'stage_3_pre_pass' })
+    expect(resGap.ok).toBe(false)
+    expect(resGap.issues.some(i => i.code === 'stage_gate_dual_review_missing' && i.message.includes('predecessor round 2'))).toBe(true)
+
+    // 5. Removed legacy phase names are rejected unconditionally at schema validation
+    const removedLegacyPhase = ['stage_3', 'initial'].join('_')
+    const legacyPhaseRun = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        { ...makeStage3Record('dr-s3-legacy', 1, ['s3-leg-a', 's3-leg-b']), phase: removedLegacyPhase },
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-legacy']),
+    })
+    const resLegacyPhase = await checkRepoArtifacts(legacyPhaseRun.repo, { runId, stage: 'stage_3_pre_pass' })
+    expect(resLegacyPhase.ok).toBe(false)
+    expect(resLegacyPhase.issues.some(i => i.code === 'schema_invalid' && i.message.includes('field "phase"'))).toBe(true)
+
+    // 6. post_finalize_rework passes when disjoint from stage_3 and fails when overlapping a stage_3 reviewer
+    const pfrNoFlag = makeReworkReview(runId, 'dr-pfr-b1-r1', 'post_finalize_rework', 1, ['pfr-a', 'pfr-b'], { rework_batch: 1 })
+    const pfrValid = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: false }),
+        pfrNoFlag,
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1']),
+    })
+    const resPfrValid = await checkRepoArtifacts(pfrValid.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resPfrValid.issues).toEqual([])
+    expect(resPfrValid.ok).toBe(true)
+
+    const pfrOverlapRecord = makeReworkReview(runId, 'dr-pfr-ov', 'post_finalize_rework', 1, ['s3-r1-a', 'pfr-z'], { rework_batch: 1 })
+    const pfrOverlap = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: false }),
+        pfrOverlapRecord,
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1']),
+    })
+    const resPfrOverlap = await checkRepoArtifacts(pfrOverlap.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resPfrOverlap.ok).toBe(false)
+    expect(resPfrOverlap.issues.some(i => i.code === 'dual_review_reviewer_overlap' && i.message.includes('dr-pfr-ov'))).toBe(true)
+
+    // 7. milestone_a omitting removed legacy flag on round 2 still enforces reviewer disjointness
+    const maOverlap = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b'], { p1_count: 1, cross_exam_completed: true }),
+        makeMilestoneARecord('dr-ma-2', 2, ['ma-a', 'ma-c']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: false }),
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1'], ['dr-ma-1', 'dr-ma-2']),
+    })
+    const resMaOverlap = await checkRepoArtifacts(maOverlap.repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(resMaOverlap.ok).toBe(false)
+    expect(resMaOverlap.issues.some(i => i.code === 'dual_review_reviewer_overlap' && i.message.includes('dr-ma-2'))).toBe(true)
+
+    // 8. milestone_a duplicate round number is rejected (dual_review_invalid + duplicate round)
+    const maDup = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1a', 1, ['ma-a', 'ma-b']),
+        makeMilestoneARecord('dr-ma-1b', 1, ['ma-c', 'ma-d']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: false }),
+      ],
+      stageGates: makeUnifiedGates(['dr-s3-r1'], ['dr-ma-1a', 'dr-ma-1b']),
+    })
+    const resMaDup = await checkRepoArtifacts(maDup.repo, { runId, stage: 'stage_1_milestone_a' })
+    expect(resMaDup.ok).toBe(false)
+    expect(resMaDup.issues.some(i => i.code === 'dual_review_invalid' && i.message.includes('duplicate round 1'))).toBe(true)
+
+    // 9. stage_5_rework & post_finalize_rework reject gap-skipping directly to round 3 (must progress 1 -> 2 -> 3)
+    const pfrGapSkip = await writeReworkFixture({
+      runId,
+      dualReviews: [
+        makeMilestoneARecord('dr-ma-1', 1, ['ma-a', 'ma-b']),
+        makeStage3Record('dr-s3-r1', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: false }),
+        makeReworkReview(runId, 'dr-pfr-skip-r3', 'post_finalize_rework', 3, ['pfr-skip-a', 'pfr-skip-b'], {
+          rework_batch: 1,
           triggered_code_change: true,
         }),
       ],
-      stageGates: makeBaseGates(bootstrapRunId),
+      stageGates: makeUnifiedGates(['dr-s3-r1']),
     })
-    const resBootstrap = await checkRepoArtifacts(bootstrap.repo, { runId: bootstrapRunId, stage: 'stage_6_finalize' })
-    expect(resBootstrap.issues).toEqual([])
-    expect(resBootstrap.ok).toBe(true)
+    const resPfrGap = await checkRepoArtifacts(pfrGapSkip.repo, { runId, stage: 'stage_6_finalize' })
+    expect(resPfrGap.ok).toBe(false)
+    expect(resPfrGap.issues.some(i => i.code === 'stage_gate_dual_review_missing' && i.message.includes('predecessor round 2'))).toBe(true)
+  })
+})
+
+describe('BUG_REPRO (2.34.0): unscoped terminal-artifact skip & strict scoped enforcement', () => {
+  it('unscoped checkRepoArtifacts skips finalized runs and terminal drafts (0 false positives) while catching active defects and strictly validating explicit runId', async () => {
+    const repo = await makeTempDir('ve-terminal-skip-')
+    const finalizedRunId = '2026-12-10_0900_old_finalized'
+    const activeRunId = '2026-12-18_1200_active_bad'
+    const sha = 'b'.repeat(64)
+
+    // 1. Finalized historical run with legacy removed field (skipped by unscoped scan, caught by explicit { runId })
+    const finDir = join(repo, '.memory', 'DEGRADED_REVIEW', finalizedRunId)
+    await mkdir(finDir, { recursive: true })
+    await writeFile(
+      join(finDir, 'manifest.json'),
+      JSON.stringify({ schema_version: 2, run_id: finalizedRunId, lifecycle_state: 'finalized', legacy_removed_key: true }),
+      'utf8',
+    )
+
+    // 2. Terminal drafts (FROZEN, CLOSED, SUPERSEDED) with bad/legacy review JSONs (skipped by unscoped scan)
+    const terminalDraftIds: string[] = []
+    for (const [idx, status] of (['FROZEN', 'CLOSED', 'SUPERSEDED'] as const).entries()) {
+      const dId = `2026-12-10_090${idx}_term_${status.toLowerCase()}`
+      terminalDraftIds.push(dId)
+      const dDir = join(repo, '.memory', 'foreman', 'drafts', dId)
+      await mkdir(join(dDir, 'reviews'), { recursive: true })
+      await writeFile(join(dDir, 'state.json'), JSON.stringify({ schema_version: 2, draft_id: dId, status }), 'utf8')
+      await writeFile(join(dDir, 'reviews', 'r1.json'), JSON.stringify({ invalid_review: true }), 'utf8')
+    }
+
+    // Unscoped scan on repo with only terminal artifacts -> ok: true, checkedCount: 0, issues: []
+    const cleanTerminal = await checkRepoArtifacts(repo)
+    expect(cleanTerminal.ok).toBe(true)
+    expect(cleanTerminal.checkedCount).toBe(0)
+    expect(cleanTerminal.issues).toEqual([])
+
+    // Explicit { runId } still strictly validates the finalized run -> ok: false
+    const scopedFinalized = await checkRepoArtifacts(repo, { runId: finalizedRunId })
+    expect(scopedFinalized.ok).toBe(false)
+    expect(scopedFinalized.issues.some(i => i.code === 'schema_invalid')).toBe(true)
+
+    // Explicit checkDraftGates still strictly rejects all 3 terminal drafts -> ok: false
+    for (const dId of terminalDraftIds) {
+      const gateRes = await checkDraftGates(repo, dId)
+      expect(gateRes.ok).toBe(false)
+    }
+
+    // 3. Add active run with schema error + active EXTERNAL_REVIEW draft with bad review -> unscoped scan catches both
+    const actDir = join(repo, '.memory', 'DEGRADED_REVIEW', activeRunId)
+    await mkdir(actDir, { recursive: true })
+    await writeFile(
+      join(actDir, 'manifest.json'),
+      JSON.stringify({ schema_version: 2, run_id: activeRunId, lifecycle_state: 'active' }),
+      'utf8',
+    )
+    const activeDraftId = '2026-12-18_1201_active_draft'
+    const activeDraftDir = join(repo, '.memory', 'foreman', 'drafts', activeDraftId)
+    await mkdir(join(activeDraftDir, 'reviews'), { recursive: true })
+    await writeFile(
+      join(activeDraftDir, 'state.json'),
+      JSON.stringify({ ...makeValidDraftState(activeDraftId), status: 'EXTERNAL_REVIEW', current_version_sha256: sha }),
+      'utf8',
+    )
+    await writeFile(join(activeDraftDir, 'reviews', 'r1.json'), JSON.stringify({ review_id: '' }), 'utf8')
+
+    const activeScan = await checkRepoArtifacts(repo)
+    expect(activeScan.ok).toBe(false)
+    expect(activeScan.checkedCount).toBe(3)
+    expect(activeScan.issues.some(i => i.file.includes(activeRunId) && i.code === 'schema_invalid')).toBe(true)
+    expect(activeScan.issues.some(i => i.file.includes(activeDraftId) && i.kind === 'external_review')).toBe(true)
+    expect(activeScan.issues.some(i => i.file.includes(finalizedRunId))).toBe(false)
+    for (const dId of terminalDraftIds) {
+      expect(activeScan.issues.some(i => i.file.includes(dId))).toBe(false)
+    }
+
+    // 4. Complementarity between TERMINAL_DRAFT_STATUSES and DRAFT_STATUSES
+    const mutableStatuses = DRAFT_STATUSES.filter(st => !TERMINAL_DRAFT_STATUSES.has(st))
+    expect([...TERMINAL_DRAFT_STATUSES].sort()).toEqual(['CLOSED', 'FROZEN', 'SUPERSEDED'])
+    expect([...mutableStatuses].sort()).toEqual(['DRAFTING', 'EXTERNAL_REVIEW', 'READY_TO_FREEZE', 'WAITING_USER'])
   })
 })

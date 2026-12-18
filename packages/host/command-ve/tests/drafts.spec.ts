@@ -175,7 +175,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(content).toContain('max_rounds: `3`')
       expect(content).toContain('PROMPT_HASH_MISMATCH')
       expect(content).toContain('concurrent cross-examination')
-      expect(content).toContain('Fresh-Pair 0 P0/P1/P2')
+      expect(content).toContain('independent blind recheck 0 P0/P1/P2')
       expect(content).toContain('REJECTED / DEFERRED')
       expect(content).toContain('ve_check_draft')
       expect(content).toContain(`draft_id: "${draft.draft_id}"`)
@@ -2840,7 +2840,7 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(lexicalImport.ok).toBe(true)
   })
 
-  it('BUG_REPRO (Oracle 6 & 7): read-only and revisable audit prompts enforce wait_agent discipline, mandatory swapped-focus blind review, cross-examination, original-2-reviewer re-review, and Fresh-Pair 0 P0/P1/P2 closure', async () => {
+  it('BUG_REPRO (Oracle 6 & 7): read-only and revisable audit prompts enforce wait_agent discipline, mandatory swapped-focus blind review, cross-examination, original-2-reviewer re-review, and independent blind recheck 0 P0/P1/P2 closure', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'blind review protocol check', {
@@ -2976,7 +2976,7 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
   })
 })
 
-describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completion rework, and Fresh-Pair / small-change discipline', () => {
+describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completion rework, and next-round dual review / small-change discipline', () => {
   it('BUG_REPRO (R2): read-only and revisable audit prompts whitelist repo-local 03-lessons.md (+ history backup) while keeping other .memory/ve/ files forbidden', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
@@ -3068,10 +3068,10 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     }
   })
 
-  it('BUG_REPRO (R4): read-only and revisable audit prompts forbid leaking Lead edits to Fresh-Pair, forbid extra focus restrictions, and define <= 120-line Fail-Closed single-round criteria', async () => {
+  it('BUG_REPRO (R4): read-only and revisable audit prompts forbid leaking Lead edits to next-round dual review, forbid extra focus restrictions, and define <= 120-line Fail-Closed single-round criteria', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
-    const draft = await createDraft(repo, 'audit r4 fresh-pair and small-change', {
+    const draft = await createDraft(repo, 'audit r4 next-round dual review and small-change', {
       initialContent: CLEAN_PROMPT,
       effectiveLessonsSha256: LESSONS_HASH,
       templateSha256: TEMPLATE_HASH,
@@ -3094,10 +3094,10 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       ['read-only guardrail', singleGuardrails],
       ['revisable prompt', loopText],
     ] as const) {
-      expect(content, `${label} must forbid mentioning Lead edits or edit history to Fresh-Pair`).toMatch(
+      expect(content, `${label} must forbid mentioning Lead edits or edit history to next-round dual review`).toMatch(
         /(修正过的内容|历史修改脉络|Lead.*修正|what.*Lead.*edited|edit history)/i,
       )
-      expect(content, `${label} must forbid restricting Fresh-Pair review scope beyond Focus split`).toMatch(
+      expect(content, `${label} must forbid restricting next-round dual review review scope beyond Focus split`).toMatch(
         /(除\s*Focus.*外.*严禁|beyond.*Focus.*split|严禁额外限制)/i,
       )
       expect(content, `${label} must specify <= 120 lines full target document threshold for small-doc review`).toMatch(
@@ -3731,7 +3731,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       audit_mode: 'revisable',
       round: 1,
       max_rounds: 3,
-      review_kind: 'initial_dual',
+      review_kind: 'dual_review',
       is_final_handoff: false,
       findings: [{
         finding_id: 'F-01',
@@ -3759,7 +3759,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     const checkV2BeforeFresh = await checkDraftGates(repo, draft.draft_id, { env })
     expect(checkV2BeforeFresh.ok).toBe(true)
 
-    // Round 2 on v002: fresh_pair READY converges cleanly
+    // Round 2 on v002: next-round dual review READY converges cleanly
     const r2: ExternalReviewRecord = {
       review_id: 'rev-b1-r2',
       draft_id: draft.draft_id,
@@ -3772,7 +3772,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       audit_mode: 'revisable',
       round: 2,
       max_rounds: 3,
-      review_kind: 'fresh_pair',
+      review_kind: 'dual_review',
       stop_reason: 'converged_zero_defects',
       is_final_handoff: true,
       findings: [],
@@ -3803,7 +3803,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       audit_mode: 'revisable',
       round: 1,
       max_rounds: 3,
-      review_kind: 'initial_dual',
+      review_kind: 'dual_review',
       findings: [],
     }
     const normalizedV3 = await readFile(join(draftDir, v3.state.current_version_file), 'utf8')
@@ -3816,7 +3816,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(frozenV3.ok).toBe(true)
   })
 
-  it('BUG_REPRO (Stage 3 Fresh-Pair P1/P2): audit-lead /ve resume uses Separate new session, revisable Step 5 scopes Fresh-Pair to max_rounds >= 2, and loadFrozenDraftForRun rejects Windows drive-prefixed frozen_export_path', async () => {
+  it('BUG_REPRO (Stage 3 next-round dual review P1/P2): audit-lead /ve resume uses Separate new session, revisable Step 5 scopes next-round dual review to max_rounds >= 2, and loadFrozenDraftForRun rejects Windows drive-prefixed frozen_export_path', async () => {
     const { getNextExecutableCommands } = await import('../src/next-commands.ts')
     const draftId = '2026-12-08_2104_scope_check'
     for (const scenario of ['audit_read_only_fix', 'audit_escalated', 'audit_frozen_blocked'] as const) {
@@ -3837,7 +3837,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     const auditPrompt = await generateAuditPrompt(repo, draft.draft_id, { maxRounds: 1 })
     expect(auditPrompt.ok).toBe(true)
     if (auditPrompt.ok) {
-      expect(auditPrompt.content).toContain('when `max_rounds >= 2`, Audit Lead MUST dispatch a brand-new Fresh-Pair')
+      expect(auditPrompt.content).toContain('when `max_rounds >= 2`, Audit Lead MUST dispatch two brand-new mutually disjoint strictly read-only reviewers')
     }
 
     // Tamper frozen_export_path with Windows drive prefix and verify loadFrozenDraftForRun rejects it
@@ -3887,7 +3887,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.content).not.toContain('CURATION RECOMMENDED')
     expect(revisable.content).toContain(`/ve run audit ${draft.draft_id} --max-rounds 3`)
 
-    // Isolated Step 5c Fresh-Pair & Step 9c post-completion rework Fresh-Pair 2.22.0 assertions
+    // Isolated Step 5c next-round dual review & Step 9c post-completion rework next-round dual review 2.22.0 assertions
     const step5cStart = revisable.content.indexOf('(c) While `round < max_rounds`')
     const step5cEnd = revisable.content.indexOf('(d) On intermediate rounds', step5cStart)
     expect(step5cStart).toBeGreaterThan(-1)
@@ -4448,7 +4448,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
         audit_mode: 'revisable',
         round: 1,
         max_rounds: 3,
-        review_kind: 'initial_dual',
+        review_kind: 'dual_review',
         is_final_handoff: false,
         findings: [
           {
@@ -4481,7 +4481,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
         audit_mode: 'revisable',
         round: 2,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         is_final_handoff: false,
         findings: [
           {
@@ -4516,7 +4516,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
         audit_mode: 'revisable',
         round: 3,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: 'terminal_round_recheck_closed',
         is_final_handoff: true,
         findings: [
@@ -4567,7 +4567,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
         audit_mode: 'revisable',
         round: 3,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: 'terminal_round_recheck_closed',
         is_final_handoff: true,
         findings: [
@@ -4605,7 +4605,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
         audit_mode: 'revisable',
         round: 3,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: 'terminal_round_recheck_closed',
         is_final_handoff: true,
         findings: [
@@ -4814,7 +4814,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
         audit_mode: 'revisable',
         round: 1,
         max_rounds: 3,
-        review_kind: 'initial_dual',
+        review_kind: 'dual_review',
         stop_reason: 'user_intent_deviation',
         is_final_handoff: true,
         findings: [

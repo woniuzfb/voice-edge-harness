@@ -231,7 +231,6 @@
           "mode",
           "swapped_focus_completed",
           "small_scope_exemption",
-          "is_fresh_pair",
           "p0_count",
           "p1_count",
           "p2_count",
@@ -246,14 +245,17 @@
           "phase": {
             "enum": [
               "milestone_a",
-              "stage_3_initial",
-              "stage_3_fresh_pair",
+              "stage_3",
               "stage_4_compare",
               "stage_5_rework",
               "post_finalize_rework"
             ]
           },
           "round": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "rework_batch": {
             "type": "integer",
             "minimum": 1
           },
@@ -327,9 +329,6 @@
                 }
               }
             ]
-          },
-          "is_fresh_pair": {
-            "type": "boolean"
           },
           "p0_count": {
             "type": "integer",

@@ -38,6 +38,7 @@ import { ToolActivationError, ToolBatchExecutionError } from '@deepseek-ai/dsh-t
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox } from './inbox.ts'
+import type { ClaimedInboxBatch } from './inbox.ts'
 import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 import { SystemPromptProjection } from './runtime-context.ts'
@@ -58,7 +59,14 @@ type Phase =
     lastTurn: number
     wakeRequested: boolean
   }
-  | { kind: 'running'; abort: AbortController; turn: number; step: number; wakeRequested: boolean }
+  | {
+    kind: 'running'
+    abort: AbortController
+    turn: number
+    step: number
+    wakeRequested: boolean
+    clearedInboxOnCancel: boolean
+  }
 
 type StepEndReason = Extract<TurnEndReason, { kind: 'completed' | 'max-tokens' }>
 
@@ -67,12 +75,21 @@ type PreparedStep =
   | {
     kind: 'enter'
     messages: UserMessage[]
+    claimedBatch: ClaimedInboxBatch
     startsRequestSeries?: true
     assembly: PromptAssembly
     selection: Readonly<ModelSelection>
     /** Admission shared by the step's declarations and dispatch; the turn disposes it after the step. */
     toolSet: ResolvedToolSet
   }
+
+/** Retain only non-user (internal/system delivery) messages for pre-step rollback. */
+function nonUserBatch(batch: ClaimedInboxBatch): Pick<ClaimedInboxBatch, 'nextStep' | 'nextTurn'> {
+  return {
+    nextStep: batch.nextStep.filter(message => message.source.kind !== 'user'),
+    nextTurn: batch.nextTurn.filter(message => message.source.kind !== 'user'),
+  }
+}
 
 /** Remove adapter-derived values before plugins propose the next request config. */
 function requestProposal(header: EpochHeader): LlmCallConfig {
@@ -195,7 +212,12 @@ export class ReactLoopAgent implements Agent {
     } finally {
       // Queue persistence must not prevent cancellation of admitted work.
       if (this.phase.kind !== 'idle') {
-        if (!options.keepInbox) this.phase.wakeRequested = false
+        if (!options.keepInbox) {
+          this.phase.wakeRequested = false
+          if (this.phase.kind === 'running') {
+            this.phase.clearedInboxOnCancel = true
+          }
+        }
         this.phase.abort.abort(cause)
       }
     }
@@ -252,6 +274,7 @@ export class ReactLoopAgent implements Agent {
       turn: this.phase.lastTurn,
       step: 0,
       wakeRequested: false,
+      clearedInboxOnCancel: false,
     })
     this.loopCtx.agents.withInitiator(this, () => this.kick()).then(driver.resolve, driver.reject)
   }
@@ -289,14 +312,17 @@ export class ReactLoopAgent implements Agent {
   private async preStep(target: InboxTarget, position: { turn: number; step: number }): Promise<PreparedStep> {
     /* v8 ignore next -- private callers establish the running phase before proposing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": pre-step outside running phase`)
-    const signal = this.phase.abort.signal
-    const claimed = this.inbox.claim(target, position.turn)
-    const selection = this.model.current()
-    if (selection === undefined) {
-      throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
-    }
-    const toolSet = await this.loopCtx.tools.resolve({ agent: this, modelSelection: selection, signal })
+    const phase = this.phase
+    const signal = phase.abort.signal
+    const claimedBatch = this.inbox.claimBatch(target, position.turn)
+    const claimed = claimedBatch.all
+    let toolSet: ResolvedToolSet | undefined
     try {
+      const selection = this.model.current()
+      if (selection === undefined) {
+        throw new Error(`agent "${this.id}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`)
+      }
+      toolSet = await this.loopCtx.tools.resolve({ agent: this, modelSelection: selection, signal })
       const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolSet })
       signal.throwIfAborted()
       const decision = await this.dispatch.waterfall(
@@ -315,9 +341,12 @@ export class ReactLoopAgent implements Agent {
         toolSet.dispose()
         return decision
       }
-      return { ...decision, assembly, selection, toolSet }
+      return { ...decision, claimedBatch, assembly, selection, toolSet }
     } catch (error: unknown) {
-      toolSet.dispose()
+      toolSet?.dispose()
+      if (!phase.clearedInboxOnCancel) {
+        this.inbox.restore(nonUserBatch(claimedBatch))
+      }
       throw error
     }
   }
@@ -434,6 +463,7 @@ export class ReactLoopAgent implements Agent {
     phase.abort = new AbortController()
     // A fresh controller makes a latch set on the old one stale: the live driver claims the queue itself.
     phase.wakeRequested = false
+    phase.clearedInboxOnCancel = false
     phase.step = 0
     return true
   }
@@ -441,177 +471,189 @@ export class ReactLoopAgent implements Agent {
   private async step(decision: Extract<PreparedStep, { kind: 'enter' }>): Promise<StepEndReason | null> {
     /* v8 ignore next -- private callers establish the running phase before executing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": step outside running phase`)
-    const { turn, step, abort: { signal } } = this.phase
-    signal.throwIfAborted()
-
-    const { assembly } = decision
-    const renderedPrompt = renderPrompt(assembly)
-    let firstAttempt = true
-    while (true) {
-      const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
-      const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
-        ...assembleContextFor(this, signal), modelSelection: decision.selection,
-      })
-      const sections = renderContextSections(currentContext)
-      const context = this.runtimeContext.project(sections)
+    const phase = this.phase
+    const { turn, step, abort: { signal } } = phase
+    let userMessagesCommitted = false
+    let enteredPrepareRequest = false
+    try {
       signal.throwIfAborted()
-      const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
-      const commits = this.systemPrompt.project(renderedPrompt, {
-        inHistory: preparedCall?.systemPromptUpdate === 'in-history',
-        startsSeries: startsRequestSeries
-          || this.requestSurfaceGeneration !== this.session.surface.contentGeneration
-          || (preparedCall?.toolUpdate === undefined && this.toolsChanged(assembly.tools)),
-      })
-      for (const { message, intent } of commits) {
-        this.session.append('system/message', { turn, step, message }, intent)
-      }
-      let contextAdmitted = false
-      if (firstAttempt) {
-        for (const message of decision.messages) {
-          if (message.source.kind === 'runtime-context') {
-            if (context !== undefined && !contextAdmitted) {
-              this.session.append('user/message', context, { surfaceOp: 'append' })
-              contextAdmitted = true
+
+      const { assembly } = decision
+      const renderedPrompt = renderPrompt(assembly)
+      enteredPrepareRequest = true
+      let firstAttempt = true
+      while (true) {
+        const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
+        const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
+          ...assembleContextFor(this, signal), modelSelection: decision.selection,
+        })
+        const sections = renderContextSections(currentContext)
+        const context = this.runtimeContext.project(sections)
+        signal.throwIfAborted()
+        const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
+        const commits = this.systemPrompt.project(renderedPrompt, {
+          inHistory: preparedCall?.systemPromptUpdate === 'in-history',
+          startsSeries: startsRequestSeries
+            || this.requestSurfaceGeneration !== this.session.surface.contentGeneration
+            || (preparedCall?.toolUpdate === undefined && this.toolsChanged(assembly.tools)),
+        })
+        for (const { message, intent } of commits) {
+          this.session.append('system/message', { turn, step, message }, intent)
+        }
+        let contextAdmitted = false
+        if (firstAttempt) {
+          for (const message of decision.messages) {
+            if (message.source.kind === 'runtime-context') {
+              if (context !== undefined && !contextAdmitted) {
+                this.session.append('user/message', context, { surfaceOp: 'append' })
+                contextAdmitted = true
+              }
+            } else {
+              this.session.append('user/message', message, { surfaceOp: 'append' })
             }
-          } else {
-            this.session.append('user/message', message, { surfaceOp: 'append' })
           }
+          userMessagesCommitted = true
         }
-      }
-      if (context !== undefined && !contextAdmitted) {
-        this.session.append('user/message', context, { surfaceOp: 'append' })
-      }
-      firstAttempt = false
-      const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
-      const live = new AssistantStreamAttempt(
-        this.session.id,
-        ++this.assistantAttemptCounter,
-        () => ++this.assistantStreamRevision,
-        turn,
-        step,
-        (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
-      )
-      let started = false
-      try {
-        const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request)
-        signal.throwIfAborted()
-        live.start()
-        started = true
-        for await (const chunk of stream) {
-          signal.throwIfAborted()
-          live.push(chunk)
+        if (context !== undefined && !contextAdmitted) {
+          this.session.append('user/message', context, { surfaceOp: 'append' })
         }
-        signal.throwIfAborted()
-      } catch (error: unknown) {
-        if (!started) throw error
+        firstAttempt = false
+        const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+        const live = new AssistantStreamAttempt(
+          this.session.id,
+          ++this.assistantAttemptCounter,
+          () => ++this.assistantStreamRevision,
+          turn,
+          step,
+          (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
+        )
+        let started = false
         try {
-          if (signal.aborted) {
-            const content = live.interruptedBlocks()
-            if (content.length > 0) {
-              live.settle('assistant/message', () => this.session.append('assistant/message', {
-                turn,
-                step,
-                message: createAssistantMessage({
-                  content,
-                  source: {
-                    provider: request.provider,
-                    model: request.model,
-                    ...live.replayState === undefined ? {} : { replayState: live.replayState },
-                  },
-                }),
-                interrupted: true,
-                ...live.usage === undefined ? {} : { usage: live.usage },
-                stream: live.stream,
-              }, { surfaceOp: 'append' }).seq)
+          const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request)
+          signal.throwIfAborted()
+          live.start()
+          started = true
+          for await (const chunk of stream) {
+            signal.throwIfAborted()
+            live.push(chunk)
+          }
+          signal.throwIfAborted()
+        } catch (error: unknown) {
+          if (!started) throw error
+          try {
+            if (signal.aborted) {
+              const content = live.interruptedBlocks()
+              if (content.length > 0) {
+                live.settle('assistant/message', () => this.session.append('assistant/message', {
+                  turn,
+                  step,
+                  message: createAssistantMessage({
+                    content,
+                    source: {
+                      provider: request.provider,
+                      model: request.model,
+                      ...live.replayState === undefined ? {} : { replayState: live.replayState },
+                    },
+                  }),
+                  interrupted: true,
+                  ...live.usage === undefined ? {} : { usage: live.usage },
+                  stream: live.stream,
+                }, { surfaceOp: 'append' }).seq)
+              } else {
+                live.settle(
+                  'assistant/attempt',
+                  () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
+                )
+              }
             } else {
               live.settle(
                 'assistant/attempt',
                 () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
               )
             }
-          } else {
+          } catch (settlementError: unknown) {
+            throw new AggregateError(
+              [error, settlementError],
+              'Assistant stream failed and its durable settlement was rejected',
+              { cause: error },
+            )
+          }
+          throw error
+        }
+        try {
+          const finish = live.finish
+          if (finish.kind === 'error' || finish.kind === 'aborted') {
             live.settle(
               'assistant/attempt',
               () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
             )
+            const action = await this.dispatch.waterfall(
+              'agent/request-error', {
+                turn,
+                step,
+                provider: request.provider,
+                failure: finish.failure,
+                retryPolicy: preparedCall?.retryPolicy,
+                signal,
+              },
+              () => Promise.resolve<RequestErrorAction>(undefined),
+            )
+            signal.throwIfAborted()
+            if (action?.kind !== 'retry') {
+              throw LlmError.fromFailure(finish.failure)
+            }
+            continue
           }
-        } catch (settlementError: unknown) {
-          throw new AggregateError(
-            [error, settlementError],
-            'Assistant stream failed and its durable settlement was rejected',
-            { cause: error },
-          )
-        }
-        throw error
-      }
-      try {
-        const finish = live.finish
-        if (finish.kind === 'error' || finish.kind === 'aborted') {
+
+          const message = createAssistantMessage({
+            content: live.blocks(),
+            source: {
+              provider: request.provider,
+              model: request.model,
+              ...live.replayState !== undefined ? { replayState: live.replayState } : {},
+            },
+          })
           live.settle(
-            'assistant/attempt',
-            () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
-          )
-          const action = await this.dispatch.waterfall(
-            'agent/request-error', {
+            'assistant/message',
+            () => this.session.append('assistant/message', {
               turn,
               step,
-              provider: request.provider,
-              failure: finish.failure,
-              retryPolicy: preparedCall?.retryPolicy,
-              signal,
-            },
-            () => Promise.resolve<RequestErrorAction>(undefined),
+              message,
+              ...live.usage === undefined ? {} : { usage: live.usage },
+              stream: live.stream,
+            }, { surfaceOp: 'append' }).seq,
           )
-          signal.throwIfAborted()
-          if (action?.kind !== 'retry') {
-            throw LlmError.fromFailure(finish.failure)
-          }
-          continue
-        }
+          if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
 
-        const message = createAssistantMessage({
-          content: live.blocks(),
-          source: {
-            provider: request.provider,
-            model: request.model,
-            ...live.replayState !== undefined ? { replayState: live.replayState } : {},
-          },
-        })
-        live.settle(
-          'assistant/message',
-          () => this.session.append('assistant/message', {
-            turn,
-            step,
-            message,
-            ...live.usage === undefined ? {} : { usage: live.usage },
-            stream: live.stream,
-          }, { surfaceOp: 'append' }).seq,
-        )
-        if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
-
-        const toolCalls = message.content.filter(block => block.type === 'tool-call')
-        if (toolCalls.length === 0) return { kind: 'completed' }
-        const maxParallelToolCalls = this.loopCtx.agentLoop.config.maxParallelToolCalls.get()
-        try {
-          const result = await this.loopCtx.tools.execute({
-            calls: toolCalls, signal, agent: this, log: { turn, step },
-            maxParallelToolCalls, toolSet: decision.toolSet,
-          })
-          for (const context of result.additionalContexts) {
-            this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+          const toolCalls = message.content.filter(block => block.type === 'tool-call')
+          if (toolCalls.length === 0) return { kind: 'completed' }
+          const maxParallelToolCalls = this.loopCtx.agentLoop.config.maxParallelToolCalls.get()
+          try {
+            const result = await this.loopCtx.tools.execute({
+              calls: toolCalls, signal, agent: this, log: { turn, step },
+              maxParallelToolCalls, toolSet: decision.toolSet,
+            })
+            for (const context of result.additionalContexts) {
+              this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+            }
+            return result.concluded ? { kind: 'completed' } : null
+          } catch (error: unknown) {
+            if (!(error instanceof ToolBatchExecutionError)) throw error
+            for (const context of error.partial.additionalContexts) {
+              this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+            }
+            throw error.cause
           }
-          return result.concluded ? { kind: 'completed' } : null
         } catch (error: unknown) {
-          if (!(error instanceof ToolBatchExecutionError)) throw error
-          for (const context of error.partial.additionalContexts) {
-            this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
-          }
-          throw error.cause
+          if (!live.ended) live.abandon()
+          throw error
         }
-      } catch (error: unknown) {
-        if (!live.ended) live.abandon()
-        throw error
       }
+    } catch (error: unknown) {
+      if (!userMessagesCommitted && !phase.clearedInboxOnCancel) {
+        this.inbox.restore(enteredPrepareRequest ? decision.claimedBatch : nonUserBatch(decision.claimedBatch))
+      }
+      throw error
     }
   }
 

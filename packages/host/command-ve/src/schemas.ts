@@ -185,7 +185,6 @@ const DUAL_REVIEW_REQUIRED_STRINGS = [
 ] as const
 const DUAL_REVIEW_REQUIRED_BOOLEANS = [
   'swapped_focus_completed',
-  'is_fresh_pair',
   'cross_exam_completed',
 ] as const
 const DUAL_REVIEW_REQUIRED_COUNTS = ['p0_count', 'p1_count', 'p2_count'] as const
@@ -491,6 +490,19 @@ function validateDualReviewEntry(
   if (!isPositiveInt(item.round)) {
     errors.push(`${prefix}: field "round" must be a positive integer.`)
   }
+  if (item.rework_batch !== undefined) {
+    if (!isPositiveInt(item.rework_batch)) {
+      errors.push(`${prefix}: field "rework_batch" must be a positive integer when present.`)
+    } else if (
+      VALID_DUAL_REVIEW_PHASES.has(item.phase)
+      && item.phase !== 'stage_5_rework'
+      && item.phase !== 'post_finalize_rework'
+    ) {
+      errors.push(
+        `${prefix}: field "rework_batch" is only allowed for rework phases ("stage_5_rework" or "post_finalize_rework").`,
+      )
+    }
+  }
   if (!VALID_DUAL_REVIEW_MODES.has(item.mode)) {
     errors.push(`${prefix}: field "mode" is invalid. ${formatAllowedValues(DUAL_REVIEW_MODES)}`)
   }
@@ -524,6 +536,7 @@ function validateDualReviewEntry(
     review_round_id: item.review_round_id as string,
     phase: item.phase as DualReviewPhase,
     round: item.round as number,
+    ...(typeof item.rework_batch === 'number' ? { rework_batch: item.rework_batch } : {}),
     reviewer_a: item.reviewer_a as string,
     reviewer_b: item.reviewer_b as string,
     focus_a: item.focus_a as string,
@@ -531,7 +544,6 @@ function validateDualReviewEntry(
     mode: item.mode as DualReviewMode,
     swapped_focus_completed: item.swapped_focus_completed as boolean,
     small_scope_exemption: exemption,
-    is_fresh_pair: item.is_fresh_pair as boolean,
     p0_count: item.p0_count as number,
     p1_count: item.p1_count as number,
     p2_count: item.p2_count as number,
@@ -1557,12 +1569,6 @@ export function validateExternalReviewRecord(
       if (raw.round > raw.max_rounds) {
         errors.push(`${sourceLabel}: field "round" (${raw.round}) must not exceed "max_rounds" (${raw.max_rounds}). Set round <= max_rounds or start a new audit_batch_id.`)
       }
-      if (raw.round === 1 && raw.review_kind === 'fresh_pair') {
-        errors.push(`${sourceLabel}: round 1 cannot have review_kind "fresh_pair". Use "initial_dual" (revisable) or "read_only_dual" (read_only) for round 1.`)
-      }
-      if (raw.max_rounds === 1 && raw.review_kind === 'fresh_pair') {
-        errors.push(`${sourceLabel}: max_rounds=1 forbids review_kind "fresh_pair". Use "initial_dual" or "read_only_dual", or increase max_rounds >= 2.`)
-      }
       if (raw.stop_reason === 'max_rounds_reached' && raw.round !== raw.max_rounds) {
         errors.push(`${sourceLabel}: stop_reason "max_rounds_reached" requires round (${raw.round}) === max_rounds (${raw.max_rounds}). Use an early escalation stop_reason or continue until round === max_rounds.`)
       }
@@ -1599,7 +1605,7 @@ export function validateExternalReviewRecord(
 
     if (raw.audit_mode === 'revisable') {
       if (raw.review_kind === 'read_only_dual') {
-        errors.push(`${sourceLabel}: audit_mode "revisable" forbids review_kind "read_only_dual". Use "initial_dual", "rework_recheck", or "fresh_pair".`)
+        errors.push(`${sourceLabel}: audit_mode "revisable" forbids review_kind "read_only_dual". Use "dual_review" or "rework_recheck".`)
       }
       if (raw.stop_reason === 'read_only_report') {
         errors.push(`${sourceLabel}: audit_mode "revisable" forbids stop_reason "read_only_report". ${formatAllowedValues(REVISABLE_STOP_REASONS)}`)
@@ -1612,7 +1618,7 @@ export function validateExternalReviewRecord(
         }
         if (isPositiveInt(raw.round) && isPositiveInt(raw.max_rounds) && raw.round !== raw.max_rounds) {
           errors.push(
-            `${sourceLabel}: stop_reason "terminal_round_recheck_closed" requires round (${raw.round}) === max_rounds (${raw.max_rounds}). Continue to the next Fresh-Pair round while round < max_rounds.`,
+            `${sourceLabel}: stop_reason "terminal_round_recheck_closed" requires round (${raw.round}) === max_rounds (${raw.max_rounds}). Continue to the next independent blind recheck round while round < max_rounds.`,
           )
         }
       }
@@ -1760,7 +1766,7 @@ export function validateExternalReviewBatches(
     const sorted = [...items].sort((a, b) => (a.record.round ?? 0) - (b.record.round ?? 0))
 
     // Rule 3: Revisable mode with max_rounds >= 2: if any earlier round detected defects,
-    // any subsequent READY closure round MUST be review_kind === 'fresh_pair'.
+    // any subsequent READY closure round MUST be review_kind === 'dual_review'.
     if (expectedAuditMode === 'revisable' && expectedMaxRounds >= 2) {
       let earliestDefectRound: number | null = null
       for (const item of sorted) {
@@ -1775,20 +1781,20 @@ export function validateExternalReviewBatches(
       if (earliestDefectRound !== null) {
         for (const item of sorted) {
           const round = item.record.round ?? 0
-          if (round > earliestDefectRound && item.record.verdict === 'READY' && item.record.review_kind !== 'fresh_pair') {
+          if (round > earliestDefectRound && item.record.verdict === 'READY' && item.record.review_kind !== 'dual_review') {
             violations.push({
               sourceLabel: item.sourceLabel,
-              code: 'audit_fresh_pair_required',
-              message: `audit_batch_id "${batchId}" round ${round} closed READY after defects in round ${earliestDefectRound}, but review_kind is "${String(item.record.review_kind)}" instead of "fresh_pair". Dispatch a Fresh-Pair review (review_kind: "fresh_pair") to close after defects.`,
+              code: 'audit_next_round_required',
+              message: `audit_batch_id "${batchId}" round ${round} closed READY after defects in round ${earliestDefectRound}, but review_kind is "${String(item.record.review_kind)}" instead of "dual_review". Dispatch the next blind dual-review round (review_kind: "dual_review") with two new mutually disjoint reviewers to close after defects.`,
             })
           }
         }
       }
     }
 
-    // Rule 4: Early convergence interception — once a fresh_pair converges with 0 active P0/P1/P2 (verdict READY),
+    // Rule 4: Early convergence interception — once a dual_review round converges with 0 active P0/P1/P2 (verdict READY),
     // no higher round may be dispatched in the same batch.
-    let earliestConvergedFreshPairRound: number | null = null
+    let earliestConvergedRound: number | null = null
     for (const item of sorted) {
       const round = item.record.round ?? 0
       const activeDefectCount = item.record.findings.filter(
@@ -1797,23 +1803,23 @@ export function validateExternalReviewBatches(
           && f.status !== 'DEFERRED',
       ).length
       if (
-        item.record.review_kind === 'fresh_pair'
+        item.record.review_kind === 'dual_review'
         && item.record.verdict === 'READY'
         && activeDefectCount === 0
       ) {
-        if (earliestConvergedFreshPairRound === null || round < earliestConvergedFreshPairRound) {
-          earliestConvergedFreshPairRound = round
+        if (earliestConvergedRound === null || round < earliestConvergedRound) {
+          earliestConvergedRound = round
         }
       }
     }
-    if (earliestConvergedFreshPairRound !== null) {
+    if (earliestConvergedRound !== null) {
       for (const item of sorted) {
         const round = item.record.round ?? 0
-        if (round > earliestConvergedFreshPairRound) {
+        if (round > earliestConvergedRound) {
           violations.push({
             sourceLabel: item.sourceLabel,
             code: 'audit_post_convergence_round_forbidden',
-            message: `audit_batch_id "${batchId}" dispatched round ${round} after fresh_pair already converged with 0 P0/P1/P2 in round ${earliestConvergedFreshPairRound}. Remove the redundant post-convergence round or start a new audit_batch_id.`,
+            message: `audit_batch_id "${batchId}" dispatched round ${round} after dual_review already converged with 0 P0/P1/P2 in round ${earliestConvergedRound}. Remove the redundant post-convergence round or start a new audit_batch_id.`,
           })
         }
       }

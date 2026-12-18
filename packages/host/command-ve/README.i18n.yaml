@@ -24,14 +24,14 @@
   en: fa25201107155f7b
   zh: 5372dcff0968d241
 /deepseek-ai-dsh-command-ve/use-this-package/optional-ve-check-draft-and-ve-check-artifacts-tools:
-  en: 7d11eeb74b079fa0
-  zh: c73491708d151115
+  en: e8b3bae14a77b11f
+  zh: a20fdf4b1bfb8fdb
 /deepseek-ai-dsh-command-ve/understand-the-implementation:
   en: 42b15ac6321706aa
   zh: 4ed0861911abaf5d
 /deepseek-ai-dsh-command-ve/understand-the-implementation/source-map:
-  en: b639142ee6cd9ff9
-  zh: b0aed2d47586a19f
+  en: a3b7c485197bb002
+  zh: 0f43d5b391964c27
 /deepseek-ai-dsh-command-ve/further-exploration:
   en: eca0946fcf71f249
   zh: 84b79a7e1d11d175
@@ -42,8 +42,8 @@
   en: f178cd48257a8030
   zh: 3546d84c03d2bd9b
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/what-the-model-sees:
-  en: ce20fde753fcf060
-  zh: 82111caa8d096a86
+  en: 91128de0d09cab18
+  zh: faa766179073d29f
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/token-effect:
   en: 2065ae0b7b465a25
   zh: 9a35d455c6ba1ca0
@@ -87,8 +87,8 @@
   en: ef28bdb4d5505dc3
   zh: bc9dce2567b57fd4
 /deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-impl-lead-rework-reminder-via-agent-pre-step/what-the-model-sees:
-  en: bf3c602afb88313e
-  zh: ad050c5f7f6af0d5
+  en: 50abe309c9068a10
+  zh: f7d3b41eb2ddaf53
 /deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-impl-lead-rework-reminder-via-agent-pre-step/token-effect:
   en: 123de27201a625c4
   zh: f3f91db53c8bccc3

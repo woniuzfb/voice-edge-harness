@@ -291,7 +291,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         audit_mode: 'revisable',
         round: 1,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'read_only_dual',
       },
       'ext.json',
     )
@@ -302,7 +302,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       expect(joined).toContain('Allowed: READY | FIX_BEFORE_FREEZE | SUPERSEDE_AND_REVISE | PROMPT_HASH_MISMATCH.')
       expect(joined).toContain('Allowed: P0 | P1 | P2.')
       expect(joined).toContain('Allowed: OPEN | ACCEPTED | REJECTED | DEFERRED | FIXED | NEEDS_RECONFIRM.')
-      expect(joined).toContain('Use "initial_dual" (revisable) or "read_only_dual" (read_only) for round 1.')
+      expect(joined).toContain('Use "dual_review" or "rework_recheck".')
     }
 
     // State-machine concrete candidate error
@@ -363,7 +363,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
       {
         ...baseRecord,
         audit_mode: 'revisable',
-        review_kind: 'initial_dual',
+        review_kind: 'dual_review',
         stop_reason: 'read_only_report',
       },
       'revisable.json',
@@ -409,7 +409,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
           audit_mode: 'revisable',
           round: 1,
           max_rounds: 3,
-          review_kind: 'initial_dual',
+          review_kind: 'dual_review',
           is_final_handoff: true,
         },
       },
@@ -428,7 +428,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
           audit_mode: 'revisable',
           round: 1,
           max_rounds: 3,
-          review_kind: 'initial_dual',
+          review_kind: 'dual_review',
           is_final_handoff: true,
         },
       },

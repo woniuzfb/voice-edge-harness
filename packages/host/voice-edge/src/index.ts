@@ -204,29 +204,36 @@ function hasValidWaitAgentTimeout(rawArgs: JsonValue): boolean {
 }
 
 /**
- * Prune stale ids from `reportedNextTurnIds` against live `nextTurn` entries
- * and record any newly arrived `subagent-settled` messages. Returns `true`
- * when at least one unreported settlement message was found.
+ * Return ids of live `nextTurn` `subagent-settled` messages that have not yet
+ * been committed to `reportedNextTurnIds`. Purely read-only so aborted or
+ * disconnected `wait_agent` calls never advance the cursor.
  */
-function consumeUnreportedNextTurnSettlements(convo: Conversation): boolean {
-  const pending = convo.agent.inbox.nextTurn
-  if (convo.reportedNextTurnIds.size > 0) {
-    const liveIds = new Set(pending.map(msg => msg.id))
-    for (const id of convo.reportedNextTurnIds) {
-      if (!liveIds.has(id)) convo.reportedNextTurnIds.delete(id)
-    }
-  }
-  let found = false
-  for (const msg of pending) {
+function peekUnreportedNextTurnSettlements(convo: Conversation): MessageId[] {
+  const ids: MessageId[] = []
+  for (const msg of convo.agent.inbox.nextTurn) {
     if (
       (msg.source as { readonly kind?: string } | undefined)?.kind === 'subagent-settled'
       && !convo.reportedNextTurnIds.has(msg.id)
     ) {
-      convo.reportedNextTurnIds.add(msg.id)
-      found = true
+      ids.push(msg.id)
     }
   }
-  return found
+  return ids
+}
+
+/**
+ * Prune stale ids from `reportedNextTurnIds` against live `nextTurn` entries
+ * and commit only the exact `ids` snapshot observed by the waking call.
+ * Never rescans `nextTurn`, so settlements arriving after wake remain unreported.
+ */
+function commitReportedNextTurnIds(convo: Conversation, ids: readonly MessageId[]): void {
+  const liveIds = new Set(convo.agent.inbox.nextTurn.map(msg => msg.id))
+  for (const id of convo.reportedNextTurnIds) {
+    if (!liveIds.has(id)) convo.reportedNextTurnIds.delete(id)
+  }
+  for (const id of ids) {
+    if (liveIds.has(id)) convo.reportedNextTurnIds.add(id)
+  }
 }
 
 /**
@@ -656,14 +663,17 @@ export function apply(ctx: Context, config: Config): void {
     status: number,
     payload?: VoiceEdgeAck | VoiceEdgeError | object,
     extraHeaders?: Record<string, string>,
-  ): void {
-    if (res.headersSent || res.writableEnded || res.destroyed) return
+  ): boolean {
+    if (res.headersSent || res.writableEnded || res.destroyed || res.socket?.destroyed === true) {
+      return false
+    }
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...extraHeaders })
     if (payload === undefined) {
       res.end()
     } else {
       res.end(JSON.stringify(payload))
     }
+    return true
   }
 
   /** Read and parse a JSON request body under the configured cap. */
@@ -1142,7 +1152,7 @@ export function apply(ctx: Context, config: Config): void {
     toolName: string,
     rawArgs: JsonValue,
     res: ServerResponse,
-  ): Promise<VoiceEdgeToolResult> {
+  ): Promise<{ result: VoiceEdgeToolResult; observedSettlementIds: MessageId[] }> {
     assertSessionWriteAllowed(convo.sessionId)
     if (isConversationDisposed(convo)) {
       throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
@@ -1186,17 +1196,24 @@ export function apply(ctx: Context, config: Config): void {
       && ctx.tools.get(WAIT_AGENT_TOOL_NAME, convo.agent) !== undefined
       && hasValidWaitAgentTimeout(rawArgs)
     )
+    let observedSettlementIds: MessageId[] = []
     let offInbox: (() => void) | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
 
     try {
       if (watchNextTurnSettlement && !controller.signal.aborted) {
         offInbox = ctx.on('agent/inbox/inserted', ({ agent: recipient }) => {
-          if (recipient === convo.agent && !controller.signal.aborted && consumeUnreportedNextTurnSettlements(convo)) {
-            controller.abort(WAKE_ON_SETTLEMENT)
+          if (recipient === convo.agent && !controller.signal.aborted) {
+            const unreported = peekUnreportedNextTurnSettlements(convo)
+            if (unreported.length > 0) {
+              observedSettlementIds = unreported
+              controller.abort(WAKE_ON_SETTLEMENT)
+            }
           }
         })
-        if (consumeUnreportedNextTurnSettlements(convo)) {
+        const unreported = peekUnreportedNextTurnSettlements(convo)
+        if (unreported.length > 0) {
+          observedSettlementIds = unreported
           convo.agent.session.append('voice-edge/tool-result', {
             callId,
             name: toolName,
@@ -1204,7 +1221,7 @@ export function apply(ctx: Context, config: Config): void {
             text: WAIT_AGENT_WOKE_TEXT,
             durationMs: Date.now() - started,
           })
-          return { isError: false, text: WAIT_AGENT_WOKE_TEXT }
+          return { result: { isError: false, text: WAIT_AGENT_WOKE_TEXT }, observedSettlementIds }
         }
       }
 
@@ -1252,7 +1269,10 @@ export function apply(ctx: Context, config: Config): void {
         text,
         durationMs: Date.now() - started,
       })
-      return { isError, text }
+      return {
+        result: { isError, text },
+        observedSettlementIds: wokeOnSettlement ? observedSettlementIds : [],
+      }
     } catch (error) {
       if (isConversationDisposed(convo)) {
         throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
@@ -1265,7 +1285,7 @@ export function apply(ctx: Context, config: Config): void {
           text: WAIT_AGENT_WOKE_TEXT,
           durationMs: Date.now() - started,
         })
-        return { isError: false, text: WAIT_AGENT_WOKE_TEXT }
+        return { result: { isError: false, text: WAIT_AGENT_WOKE_TEXT }, observedSettlementIds }
       }
       convo.agent.session.append('voice-edge/tool-result', {
         callId,
@@ -1292,23 +1312,28 @@ export function apply(ctx: Context, config: Config): void {
     if (!callId || !toolName) throw new HttpError(400, 'call_id and name are required', 'missing_call')
     const rawArgs: JsonValue = body['arguments'] ?? {}
     convo.activeTools += 1
-    const run = convo.chain.then(() => executeTool(convo, callId, toolName, rawArgs, res))
-    // The chain must survive a failed execution: one tool's error result is
-    // still a settled link, not a poisoned queue.
-    convo.chain = run.catch(() => {})
-    try {
-      const result = await run
+    const run = convo.chain.then(async () => {
+      const { result, observedSettlementIds } = await executeTool(convo, callId, toolName, rawArgs, res)
       if (convo.disposed || pluginAbort.signal.aborted) {
         throw new HttpError(409, `conversation ${JSON.stringify(convo.key)} was disposed`, 'unknown_conversation')
       }
       convo.sequence += 1
-      send(res, 200, {
+      const sent = send(res, 200, {
         conversation_key: convo.key,
         harness_session_id: convo.sessionId,
         synced: true,
         sequence: convo.sequence,
         tool_result: result,
       } satisfies VoiceEdgeAck & { tool_result: VoiceEdgeToolResult })
+      if (sent && !res.destroyed && observedSettlementIds.length > 0) {
+        commitReportedNextTurnIds(convo, observedSettlementIds)
+      }
+    })
+    // The chain must survive a failed execution: one tool's error result is
+    // still a settled link, not a poisoned queue.
+    convo.chain = run.catch(() => {})
+    try {
+      await run
     } finally {
       convo.activeTools -= 1
     }

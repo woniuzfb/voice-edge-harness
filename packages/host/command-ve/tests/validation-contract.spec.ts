@@ -119,7 +119,7 @@ function makeValidExternalReview(overrides: Partial<ExternalReviewRecord> = {}):
     audit_mode: 'revisable',
     round: 1,
     max_rounds: 3,
-    review_kind: 'initial_dual',
+    review_kind: 'dual_review',
     ...overrides,
   }
 }
@@ -176,7 +176,6 @@ describe('validation-contract [BUG_REPRO]', () => {
             mode: 'swapped_focus',
             swapped_focus_completed: true,
             small_scope_exemption: null,
-            is_fresh_pair: false,
             p0_count: 0,
             p1_count: 0,
             p2_count: 0,
@@ -199,7 +198,7 @@ describe('validation-contract [BUG_REPRO]', () => {
     expect(manifestRes.ok).toBe(false)
     if (!manifestRes.ok) {
       const joined = manifestRes.errors.join('\n')
-      expect(joined).toContain('Allowed: milestone_a | stage_3_initial | stage_3_fresh_pair | stage_4_compare | stage_5_rework | post_finalize_rework.')
+      expect(joined).toContain('Allowed: milestone_a | stage_3 | stage_4_compare | stage_5_rework | post_finalize_rework.')
       expect(joined).toContain('Allowed: stage_0 | stage_1_milestone_a | stage_2_milestone_b | stage_3_pre_pass | stage_4_compare | stage_5_rework | stage_6_finalize.')
       expect(joined).toContain('Allowed: IN_PROGRESS | TEAM_MODE_REQUIRED | LOCAL_PASS | BLOCKED | HUMAN_DECISION_REQUIRED.')
       expect(joined).toContain('Allowed: NOT_RUN | VALID | BASE_MISMATCH | EVIDENCE_UNAVAILABLE | DEGRADED_FAILED | DEGRADED_PROTOCOL_VIOLATION.')
@@ -365,7 +364,7 @@ describe('validation-contract [BUG_REPRO]', () => {
       },
     ])
     expect(batchViolations).toHaveLength(1)
-    expect(batchViolations[0]?.message).toContain('Dispatch a Fresh-Pair review (review_kind: "fresh_pair")')
+    expect(batchViolations[0]?.message).toContain('Dispatch the next blind dual-review round (review_kind: "dual_review")')
 
     const pathCheck = validateRelativePath('../escape.md')
     expect(pathCheck.valid).toBe(false)
@@ -409,7 +408,6 @@ describe('validation-contract [BUG_REPRO]', () => {
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -427,7 +425,6 @@ describe('validation-contract [BUG_REPRO]', () => {
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -446,7 +443,7 @@ describe('validation-contract [BUG_REPRO]', () => {
     expect(report).toContain('Shared Fixes:')
     expect(report).toContain('[See Fix #1]')
     expect(report).toContain('Minimal Valid Example(s):')
-    expect(countOccurrences(report, 'Allowed: milestone_a | stage_3_initial | stage_3_fresh_pair | stage_4_compare | stage_5_rework | post_finalize_rework.')).toBe(1)
+    expect(countOccurrences(report, 'Allowed: milestone_a | stage_3 | stage_4_compare | stage_5_rework | post_finalize_rework.')).toBe(1)
     expect(countOccurrences(report, 'Allowed keys: schema_version, run_id, repo_root')).toBe(1)
     expect(countOccurrences(report, '- manifest.json (RunManifest Schema v2):')).toBe(1)
     expect(countOccurrences(report, 'Fix the reported RunManifest Schema v2 field types')).toBe(1)
@@ -522,7 +519,7 @@ describe('validation-contract [BUG_REPRO]', () => {
       owner: 'impl-lead',
       file: `.memory/DEGRADED_REVIEW/r${i + 1}/manifest.json`,
       code: 'schema_invalid',
-      message: 'field "phase" invalid. Allowed: milestone_a | stage_3_initial.',
+      message: 'field "phase" invalid. Allowed: milestone_a | stage_3.',
       hint: 'Shared remediation hint for manifest.',
     }))
     const prompt = buildForemanFollowupPrompt({
@@ -533,7 +530,7 @@ describe('validation-contract [BUG_REPRO]', () => {
       repoArtifactIssues: issues,
     })
     expect(countOccurrences(prompt, 'Shared remediation hint for manifest.')).toBe(1)
-    expect(countOccurrences(prompt, 'Allowed: milestone_a | stage_3_initial.')).toBe(1)
+    expect(countOccurrences(prompt, 'Allowed: milestone_a | stage_3.')).toBe(1)
     expect(prompt).toContain('  - ... and 1 more issue(s); call `ve_check_artifacts` to inspect the full list.')
   })
 })

@@ -282,4 +282,50 @@ describe('ReactLoopInbox', () => {
     agent.inbox.clear()
     expect(session.snapshotEvents()).toHaveLength(beforeClear + 2)
   })
+
+  it('claimBatch preserves queue ownership and restore prepends without duplicates with valid projection replay', async () => {
+    const { ctx, session, inbox } = await inboxAgent('claim-batch-restore')
+    const inserted: UserMessage[] = []
+    ctx.on('agent/inbox/inserted', ({ message }) => void inserted.push(message))
+
+    const step1 = createUserMessage({ content: [{ type: 'text', text: 'step-1' }], source: { kind: 'user' } })
+    const turn1 = createUserMessage({ content: [{ type: 'text', text: 'turn-1' }], source: { kind: 'user' } })
+    const stepLater = createUserMessage({ content: [{ type: 'text', text: 'step-later' }], source: { kind: 'user' } })
+    const turnLater = createUserMessage({ content: [{ type: 'text', text: 'turn-later' }], source: { kind: 'user' } })
+
+    inbox.append('next-step', step1)
+    inbox.append('next-turn', turn1)
+
+    const batch = inbox.claimBatch('next-turn', 1)
+    expect(batch.nextStep).toEqual([step1])
+    expect(batch.nextTurn).toEqual([turn1])
+    expect(batch.all).toEqual([step1, turn1])
+    expect(inbox.nextStep).toEqual([])
+    expect(inbox.nextTurn).toEqual([])
+
+    // Newer messages arrive while the claimed batch is uncommitted.
+    inbox.append('next-step', stepLater)
+    inbox.append('next-turn', turnLater)
+
+    const beforeRestoreCount = inserted.length
+    inbox.restore(batch)
+    expect(inbox.nextStep).toEqual([step1, stepLater])
+    expect(inbox.nextTurn).toEqual([turn1, turnLater])
+    expect(inserted.slice(beforeRestoreCount)).toEqual([step1, turn1])
+
+    // Calling restore again skips already-pending duplicate IDs without throwing.
+    inbox.restore(batch)
+    expect(inbox.nextStep).toEqual([step1, stepLater])
+    expect(inbox.nextTurn).toEqual([turn1, turnLater])
+
+    // Replay all session events through inboxProjectionDefinition from scratch.
+    let replayed = inboxProjectionDefinition.init()
+    for (const event of session.snapshotEvents()) {
+      replayed = inboxProjectionDefinition.apply(replayed, event)
+    }
+    expect(replayed).toEqual({
+      'next-step': [step1, stepLater],
+      'next-turn': [turn1, turnLater],
+    })
+  })
 })

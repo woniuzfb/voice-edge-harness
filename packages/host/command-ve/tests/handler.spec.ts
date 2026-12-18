@@ -17,6 +17,7 @@ import {
   resolveInvocationCwd,
 } from '../src/handler.ts'
 import { sha256Hex } from '../src/path-safety.ts'
+import { buildLegacyForbiddenTermsRegex } from '../src/review-protocol-ssot.ts'
 import {
   CONSTITUTION_FILE,
   ensureSeeds,
@@ -878,7 +879,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', runId), { recursive: true })
     await writeFile(
       join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'),
-      JSON.stringify({ schema_version: '2.0', run_id: runId, lifecycle_state: 'finalized' }),
+      JSON.stringify({ schema_version: '2.0', run_id: runId, lifecycle_state: 'active' }),
       'utf8',
     )
     const env: NodeJS.ProcessEnv = {
@@ -2378,10 +2379,16 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain(freshImplDraft.requirement_sha256)
     expect(runImplText).toContain('ARCHITECTURAL USER-INTENT DEVIATION VERIFICATION')
     expect(runImplText).toContain('append-only authorization')
-    expect(runImplText).toContain('STAGE 3 FRESH-PAIR CLEAN-ROUND CONVERGENCE GATE')
+    expect(runImplText).toContain('STAGE 3 & REWORK CLEAN-ROUND CONVERGENCE GATE')
+    expect(runImplText).toContain('stage_3')
+    expect(runImplText).not.toMatch(buildLegacyForbiddenTermsRegex())
+    expect(runImplText).toContain('Milestone A 3-Pass dual blind review')
     expect(runImplText).toContain('stage_5_rework')
     expect(runImplText).toContain('post_finalize_rework')
     expect(runImplText).toContain('`<= 3` rounds')
+    expect(runImplText).toContain('NO total cap on independent user rework batches')
+    expect(runImplText).toContain('increment `rework_batch` and reset `round` to `1`')
+    expect(runImplText).toContain('never run round 4 in the same batch')
   })
 
   it('executes /ve close <draft_id> end-to-end without role writes or followup, hides closed draft from /ve status, and rejects terminal/invalid/attachment calls', async () => {

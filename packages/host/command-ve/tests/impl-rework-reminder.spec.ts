@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import CommandRuntime from '@deepseek-ai/dsh-commands'
@@ -9,11 +12,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 import * as CommandVePlugin from '../src/index.ts'
 import {
   buildImplReworkReminderMessage,
+  hasFinalizedRunForDraft,
   installImplReworkReminder,
   isVeImplStartupPromptMessage,
+  resolveMemoryRepoRoot,
   VE_IMPL_REWORK_REMINDER_TEXT,
   VE_IMPL_STARTUP_PROMPT_MARKER,
 } from '../src/impl-rework-reminder.ts'
+import { buildLegacyForbiddenTermsRegex, REVIEW_PROTOCOL_INVARIANTS } from '../src/review-protocol-ssot.ts'
 import { assignVeSessionRole, recordFallbackVeSessionRoleEvent } from '../src/session-role.ts'
 import {
   installSubagentFailureReminder,
@@ -35,10 +41,55 @@ type PreStepHandler = (
 type DynamicEmitContext = Context & { emit(event: string, ...args: unknown[]): void }
 
 const contexts: Context[] = []
+const tempDirs: string[] = []
 
 afterEach(async () => {
   await Promise.all(contexts.splice(0).map(c => c.fiber.dispose()))
+  await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })))
 })
+
+async function createTempRepoWithManifest(options: {
+  readonly runId?: string
+  readonly draftId?: string
+  readonly lifecycleState?: 'active' | 'finalized'
+  readonly rawManifestContent?: string
+  readonly createDegradedReviewDir?: boolean
+  readonly createGitMarker?: boolean
+} = {}): Promise<string> {
+  const repoDir = await mkdtemp(join(tmpdir(), 've-rework-reminder-'))
+  tempDirs.push(repoDir)
+  if (options.createGitMarker) {
+    await mkdir(join(repoDir, '.git'), { recursive: true })
+  }
+  if (options.createDegradedReviewDir !== false) {
+    const runId = options.runId ?? '2026-12-18_1200_test_run'
+    const runDir = join(repoDir, '.memory', 'DEGRADED_REVIEW', runId)
+    await mkdir(runDir, { recursive: true })
+    if (options.rawManifestContent !== undefined) {
+      await writeFile(join(runDir, 'manifest.json'), options.rawManifestContent, 'utf8')
+    } else if (options.draftId !== undefined) {
+      await writeFile(
+        join(runDir, 'manifest.json'),
+        JSON.stringify({
+          schema_version: 2,
+          run_id: runId,
+          draft_id: options.draftId,
+          lifecycle_state: options.lifecycleState ?? 'finalized',
+        }),
+        'utf8',
+      )
+    }
+  }
+  return repoDir
+}
+
+function attachSessionCwd(session: Session, cwd: string): void {
+  Object.defineProperty(session, 'header', {
+    value: { ...session.header, cwd },
+    configurable: true,
+    writable: true,
+  })
+}
 
 async function createReminderHost() {
   const ctx = new Context()
@@ -134,8 +185,10 @@ function makeSubagentSettledMessage(stopReason: string, summary = 'done'): UserM
 }
 
 describe('impl-rework-reminder', () => {
-  it('keeps reminder text compact (<= 1228 UTF-8 bytes) with notice source metadata and never ve-role-redline', () => {
-    expect(Buffer.byteLength(VE_IMPL_REWORK_REMINDER_TEXT, 'utf8')).toBeLessThanOrEqual(1228)
+  it('keeps reminder text compact (<= 1228 UTF-8 bytes), removes legacy review jargon, and never uses ve-role-redline', () => {
+    expect(Buffer.byteLength(VE_IMPL_REWORK_REMINDER_TEXT, 'utf8')).toBeLessThanOrEqual(
+      REVIEW_PROTOCOL_INVARIANTS.reworkReminderMaxBytes,
+    )
     const msg = buildImplReworkReminderMessage()
     expect(msg.source.kind).toBe('ve-impl-rework-reminder')
     expect(msg.source.kind).not.toBe('ve-role-redline')
@@ -150,6 +203,19 @@ describe('impl-rework-reminder', () => {
     expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('<= 3 rounds')
     expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('5-step sequence')
     expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('ve_check_artifacts')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('NO total cap')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('rework_batch')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Per-batch cap <= 3 rounds')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('never round 4 in a batch')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('stage_3')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Milestone A')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('0/0/0')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Pass 1 single-Focus')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Pass 2 mandatory swapped Focus')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Pass 3 bidirectional')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('round+1')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('round === 3')
+    expect(VE_IMPL_REWORK_REMINDER_TEXT).not.toMatch(buildLegacyForbiddenTermsRegex())
   })
 
   it('detects startup prompt marker across all text content blocks', () => {
@@ -173,9 +239,18 @@ describe('impl-rework-reminder', () => {
     expect(isVeImplStartupPromptMessage(normalUser)).toBe(false)
   })
 
-  it('BUG_REPRO: injects reminder on subsequent user turn (turn > 1, step === 1) and mid-turn steer (step > 1) for top-level impl-lead', async () => {
+  it('BUG_REPRO: injects reminder on subsequent user turn (turn > 1, step === 1) and mid-turn steer (step > 1) when finalized run manifest matches draftId', async () => {
+    const repoDir = await createTempRepoWithManifest({
+      runId: '2026-12-18_1200_draft-rework-1',
+      draftId: 'draft-rework-1',
+      lifecycleState: 'finalized',
+    })
+    const nestedDir = join(repoDir, 'packages', 'sub')
+    await mkdir(nestedDir, { recursive: true })
+
     const { sessions, runPreStep } = await createReminderHost()
     const session = sessions.create(SessionId('sess-impl-rework-1'), { meta: { createdAt: 1 } })
+    attachSessionCwd(session, nestedDir)
     assignVeSessionRole(session, 'impl-lead', 'draft-rework-1')
 
     // Subsequent turn (turn = 2, step = 1)
@@ -194,9 +269,89 @@ describe('impl-rework-reminder', () => {
     expect(getReworkReminders(dSteer3)).toHaveLength(1)
   })
 
-  it('persists role binding across Session.fromRestore and still injects on subsequent turns', async () => {
+  it('BUG_REPRO (Bug 1 post-finalize gate): fails closed on missing draftId, missing cwd, missing .memory dir, active run, mismatched draft_id, malformed JSON, and symlinks', async () => {
+    const { sessions, runPreStep } = await createReminderHost()
+
+    // 1. Missing draftId on impl-lead session
+    const repoWithFinalized = await createTempRepoWithManifest({
+      draftId: 'draft-other',
+      lifecycleState: 'finalized',
+    })
+    const sNoDraft = sessions.create(SessionId('sess-no-draft'), { meta: { createdAt: 1 } })
+    attachSessionCwd(sNoDraft, repoWithFinalized)
+    assignVeSessionRole(sNoDraft, 'impl-lead')
+    expect(getReworkReminders(await runPreStep({ session: sNoDraft, turn: 2, step: 1 }))).toHaveLength(0)
+
+    // 2. Missing cwd (must NEVER fall back to process.cwd())
+    const sNoCwd = sessions.create(SessionId('sess-no-cwd'), { meta: { createdAt: 2 } })
+    assignVeSessionRole(sNoCwd, 'impl-lead', 'draft-other')
+    expect(getReworkReminders(await runPreStep({ session: sNoCwd, turn: 2, step: 1 }))).toHaveLength(0)
+
+    // 3. Missing .memory/DEGRADED_REVIEW directory (stops at .git boundary)
+    const repoNoMemory = await createTempRepoWithManifest({
+      createDegradedReviewDir: false,
+      createGitMarker: true,
+    })
+    expect(await resolveMemoryRepoRoot(repoNoMemory)).toBeUndefined()
+    const sNoMem = sessions.create(SessionId('sess-no-mem'), { meta: { createdAt: 3 } })
+    attachSessionCwd(sNoMem, repoNoMemory)
+    assignVeSessionRole(sNoMem, 'impl-lead', 'draft-no-mem')
+    expect(getReworkReminders(await runPreStep({ session: sNoMem, turn: 2, step: 1 }))).toHaveLength(0)
+
+    // 4. Matching draft_id but lifecycle_state === 'active'
+    const repoActive = await createTempRepoWithManifest({
+      draftId: 'draft-active-1',
+      lifecycleState: 'active',
+    })
+    expect(await hasFinalizedRunForDraft(repoActive, 'draft-active-1')).toBe(false)
+    const sActive = sessions.create(SessionId('sess-active'), { meta: { createdAt: 4 } })
+    attachSessionCwd(sActive, repoActive)
+    assignVeSessionRole(sActive, 'impl-lead', 'draft-active-1')
+    expect(getReworkReminders(await runPreStep({ session: sActive, turn: 2, step: 1 }))).toHaveLength(0)
+
+    // 5. Finalized manifest exists, but draft_id does not match
+    const sMismatch = sessions.create(SessionId('sess-mismatch'), { meta: { createdAt: 5 } })
+    attachSessionCwd(sMismatch, repoWithFinalized)
+    assignVeSessionRole(sMismatch, 'impl-lead', 'draft-different')
+    expect(getReworkReminders(await runPreStep({ session: sMismatch, turn: 2, step: 1 }))).toHaveLength(0)
+
+    // 6a. Malformed JSON manifest
+    const repoMalformed = await createTempRepoWithManifest({
+      rawManifestContent: '{ bad json',
+    })
+    const sMalformed = sessions.create(SessionId('sess-malformed'), { meta: { createdAt: 6 } })
+    attachSessionCwd(sMalformed, repoMalformed)
+    assignVeSessionRole(sMalformed, 'impl-lead', 'draft-malformed')
+    expect(getReworkReminders(await runPreStep({ session: sMalformed, turn: 2, step: 1 }))).toHaveLength(0)
+
+    // 6b. Symlinked manifest.json inside run dir
+    const repoSymlink = await createTempRepoWithManifest({
+      createDegradedReviewDir: false,
+    })
+    const realManifest = join(repoSymlink, 'external-manifest.json')
+    await writeFile(
+      realManifest,
+      JSON.stringify({ schema_version: 2, draft_id: 'draft-symlink', lifecycle_state: 'finalized' }),
+      'utf8',
+    )
+    const symRunDir = join(repoSymlink, '.memory', 'DEGRADED_REVIEW', '2026-12-18_1200_draft-symlink')
+    await mkdir(symRunDir, { recursive: true })
+    await symlink(realManifest, join(symRunDir, 'manifest.json'))
+    expect(await hasFinalizedRunForDraft(repoSymlink, 'draft-symlink')).toBe(false)
+    const sSymlink = sessions.create(SessionId('sess-symlink'), { meta: { createdAt: 7 } })
+    attachSessionCwd(sSymlink, repoSymlink)
+    assignVeSessionRole(sSymlink, 'impl-lead', 'draft-symlink')
+    expect(getReworkReminders(await runPreStep({ session: sSymlink, turn: 2, step: 1 }))).toHaveLength(0)
+  })
+
+  it('persists role binding across Session.fromRestore and still injects on subsequent turns for finalized runs', async () => {
+    const repoDir = await createTempRepoWithManifest({
+      draftId: 'draft-restore-1',
+      lifecycleState: 'finalized',
+    })
     const { sessions, runPreStep } = await createReminderHost()
     const session = sessions.create(SessionId('sess-impl-restore-1'), { meta: { createdAt: 1 } })
+    attachSessionCwd(session, repoDir)
     assignVeSessionRole(session, 'impl-lead', 'draft-restore-1')
 
     const persistedEvents = session.snapshotEvents()
@@ -216,8 +371,13 @@ describe('impl-rework-reminder', () => {
   })
 
   it('does NOT inject on turn=1 step=1, tool-loop steps without user messages, subagent-settled wakeups, or startup prompt messages', async () => {
+    const repoDir = await createTempRepoWithManifest({
+      draftId: 'draft-guards',
+      lifecycleState: 'finalized',
+    })
     const { sessions, runPreStep } = await createReminderHost()
     const session = sessions.create(SessionId('sess-impl-guards'), { meta: { createdAt: 1 } })
+    attachSessionCwd(session, repoDir)
     assignVeSessionRole(session, 'impl-lead', 'draft-guards')
 
     // 1. turn=1, step=1
@@ -250,20 +410,27 @@ describe('impl-rework-reminder', () => {
   })
 
   it('does NOT inject for subagent origin, non-impl-lead roles, unassigned sessions, reject decisions, or aborted signals', async () => {
+    const repoDir = await createTempRepoWithManifest({
+      draftId: 'draft-r',
+      lifecycleState: 'finalized',
+    })
     const { sessions, runPreStep } = await createReminderHost()
 
     // Unassigned
     const unassigned = sessions.create(SessionId('sess-unassigned'), { meta: { createdAt: 1 } })
+    attachSessionCwd(unassigned, repoDir)
     expect(getReworkReminders(await runPreStep({ session: unassigned, turn: 2, step: 1 }))).toHaveLength(0)
 
     // Foreman
     const foreman = sessions.create(SessionId('sess-foreman'), { meta: { createdAt: 2 } })
-    assignVeSessionRole(foreman, 'foreman', 'draft-f')
+    attachSessionCwd(foreman, repoDir)
+    assignVeSessionRole(foreman, 'foreman', 'draft-r')
     expect(getReworkReminders(await runPreStep({ session: foreman, turn: 2, step: 1 }))).toHaveLength(0)
 
     // Audit-lead
     const audit = sessions.create(SessionId('sess-audit'), { meta: { createdAt: 3 } })
-    assignVeSessionRole(audit, 'audit-lead', 'draft-a')
+    attachSessionCwd(audit, repoDir)
+    assignVeSessionRole(audit, 'audit-lead', 'draft-r')
     expect(getReworkReminders(await runPreStep({ session: audit, turn: 2, step: 1 }))).toHaveLength(0)
 
     // Subagent origin even if role event exists
@@ -275,11 +442,13 @@ describe('impl-rework-reminder', () => {
       SessionLogOffset(0),
       'shared-frozen',
     )
-    assignVeSessionRole(subagent, 'impl-lead', 'draft-sub')
+    attachSessionCwd(subagent, repoDir)
+    assignVeSessionRole(subagent, 'impl-lead', 'draft-r')
     expect(getReworkReminders(await runPreStep({ session: subagent, turn: 2, step: 1 }))).toHaveLength(0)
 
     // Reject decision
     const impl = sessions.create(SessionId('sess-impl-reject'), { meta: { createdAt: 5 } })
+    attachSessionCwd(impl, repoDir)
     assignVeSessionRole(impl, 'impl-lead', 'draft-r')
     const dReject = await runPreStep({
       session: impl,
@@ -297,8 +466,13 @@ describe('impl-rework-reminder', () => {
   })
 
   it('deduplicates idempotently and yields to ve-subagent-failure-reminder halt priority', async () => {
+    const repoDir = await createTempRepoWithManifest({
+      draftId: 'draft-prio',
+      lifecycleState: 'finalized',
+    })
     const { sessions, emitToolResult, runPreStep } = await createReminderHost()
     const session = sessions.create(SessionId('sess-impl-priority'), { meta: { createdAt: 1 } })
+    attachSessionCwd(session, repoDir)
     assignVeSessionRole(session, 'impl-lead', 'draft-prio')
 
     // Idempotent deduplication when reminder already present
@@ -333,7 +507,11 @@ describe('impl-rework-reminder', () => {
     }
   })
 
-  it('integrates via real CommandVePlugin registration: injects on turn > 1 and yields to ve-subagent-failure-reminder on sync/async errors', async () => {
+  it('integrates via real CommandVePlugin registration: injects on turn > 1 for finalized runs and yields to ve-subagent-failure-reminder on sync/async errors', async () => {
+    const repoDir = await createTempRepoWithManifest({
+      draftId: 'draft-real-plugin',
+      lifecycleState: 'finalized',
+    })
     const ctx = new Context()
     contexts.push(ctx)
     await ctx.plugin(SessionStore)
@@ -344,6 +522,7 @@ describe('impl-rework-reminder', () => {
 
     const sessions = ctx.get('sessions') as SessionStore
     const session = sessions.create(SessionId('sess-real-plugin-rework'), { meta: { createdAt: 1 } })
+    attachSessionCwd(session, repoDir)
     assignVeSessionRole(session, 'impl-lead', 'draft-real-plugin')
 
     const runWaterfall = async (

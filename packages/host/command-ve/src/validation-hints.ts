@@ -46,8 +46,7 @@ export const WORKFLOW_STAGE_IDS: readonly WorkflowStageId[] = [
 /** Allowed `dual_reviews[].phase` enum values. */
 export const DUAL_REVIEW_PHASES: readonly DualReviewPhase[] = [
   'milestone_a',
-  'stage_3_initial',
-  'stage_3_fresh_pair',
+  'stage_3',
   'stage_4_compare',
   'stage_5_rework',
   'post_finalize_rework',
@@ -251,9 +250,8 @@ export const AUDIT_MODES: readonly ExternalReviewAuditMode[] = [
 
 /** Allowed `ExternalReviewRecord.review_kind` enum values. */
 export const REVIEW_KINDS: readonly ExternalReviewKind[] = [
-  'initial_dual',
+  'dual_review',
   'rework_recheck',
-  'fresh_pair',
   'read_only_dual',
 ] as const
 
@@ -334,7 +332,6 @@ export const DUAL_REVIEW_ALLOWED_KEY_LIST: readonly string[] = [
   'mode',
   'swapped_focus_completed',
   'small_scope_exemption',
-  'is_fresh_pair',
   'p0_count',
   'p1_count',
   'p2_count',
@@ -344,6 +341,7 @@ export const DUAL_REVIEW_ALLOWED_KEY_LIST: readonly string[] = [
   'initial_p0_count',
   'initial_p1_count',
   'initial_p2_count',
+  'rework_batch',
 ] as const
 
 /** Allowed keys for `small_scope_exemption`. */
@@ -569,7 +567,7 @@ export const MINIMAL_ARTIFACT_EXAMPLES: Readonly<Record<MinimalExampleArtifactTy
         audit_mode: 'revisable',
         round: 1,
         max_rounds: 3,
-        review_kind: 'initial_dual',
+        review_kind: 'dual_review',
         is_final_handoff: true,
         findings: [],
       },
@@ -708,7 +706,7 @@ export const ARTIFACT_SHARED_HINTS = {
   externalReviewSchemaInvalid:
     'Update the review JSON to match ExternalReviewRecord (see Minimal Valid Example below) and re-run ve_check_artifacts.',
   externalReviewBatchInvalid:
-    'Fix the cross-round audit batch invariant violation (consistent audit_mode/max_rounds, unique rounds <= max_rounds, fresh_pair closure after defects, terminal round recheck closure READY via terminal_round_recheck_closed when all defects are closed, no post-convergence rounds, valid escalation stop_reason) and re-run ve_check_artifacts.',
+    'Fix the cross-round audit batch invariant violation (consistent audit_mode/max_rounds, unique rounds <= max_rounds, dual_review closure after defects, terminal round recheck closure READY via terminal_round_recheck_closed when all defects are closed, no post-convergence rounds, valid escalation stop_reason) and re-run ve_check_artifacts.',
 } as const
 
 /** Failure categories recognized by `formatDraftGateFailures`. */
@@ -755,7 +753,7 @@ export const DRAFT_GATE_FIXES: Readonly<Record<DraftGateFailureCategory, string>
   gate_3_review_schema:
     'Gate 3 (review JSON/schema): repair the invalid `reviews/*.json` file to match `ExternalReviewRecord` (see Minimal Valid Example below; do not overwrite completed historical rounds) and re-run `ve_check_draft`.',
   gate_3_review_batch:
-    'Gate 3 (audit batch invariants): fix the cross-round `audit_batch_id` violation (consistent `audit_mode`/`max_rounds`, unique rounds `<= max_rounds`, `fresh_pair` closure after defects, terminal round recheck closure `READY` via `terminal_round_recheck_closed` when all defects are closed, no post-convergence rounds, valid escalation `stop_reason`).',
+    'Gate 3 (audit batch invariants): fix the cross-round `audit_batch_id` violation (consistent `audit_mode`/`max_rounds`, unique rounds `<= max_rounds`, `dual_review` closure after defects, terminal round recheck closure `READY` via `terminal_round_recheck_closed` when all defects are closed, no post-convergence rounds, valid escalation `stop_reason`).',
   gate_3_review_hash:
     'Gate 3 (review hash verification): re-audit the current `versions/vNNN.md` and persist a new review JSON with matching `prompt_sha256`, `start_sha256_verified: true`, `end_sha256_verified: true`, and non-mismatch `verdict`.',
   gate_3_review_findings:

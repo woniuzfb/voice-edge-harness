@@ -229,8 +229,8 @@ export function getNextExecutableCommands(
           command: `/ve run audit ${draftId} --max-rounds ${effectiveMaxRounds}`,
           sessionScope: 'new',
           description: zh
-            ? `在独立新会话启动可修订外审（最多 ${effectiveMaxRounds} 轮），自动闭环修订并完成 Fresh-Pair 验收。`
-            : `Launch revisable external audit (up to ${effectiveMaxRounds} round(s)) in a separate new session to fix and close via Fresh-Pair.`,
+            ? `在独立新会话启动可修订外审（最多 ${effectiveMaxRounds} 轮），自动闭环修订并完成全新互斥审员独立复检验收。`
+            : `Launch revisable external audit (up to ${effectiveMaxRounds} round(s)) in a separate new session to fix and close via independent disjoint blind recheck.`,
         },
         {
           command: `/ve check ${draftId}`,

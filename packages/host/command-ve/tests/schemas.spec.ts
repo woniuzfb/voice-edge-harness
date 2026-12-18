@@ -671,7 +671,6 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
           mode: 'swapped_focus',
           swapped_focus_completed: true,
           small_scope_exemption: null,
-          is_fresh_pair: false,
           p0_count: 0,
           p1_count: 0,
           p2_count: 0,
@@ -750,15 +749,15 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable' as const,
       round: 1,
       max_rounds: 2,
-      review_kind: 'initial_dual' as const,
+      review_kind: 'dual_review' as const,
     }
     expect(validateExternalReviewRecord(baseNew, 'ok-new.json').ok).toBe(true)
 
     // Unknown key in new-protocol record is rejected (anti-typo bypass)
     expect(validateExternalReviewRecord({ ...baseNew, max_round: 2 }, 'typo.json').ok).toBe(false)
-    // N=1 forbids fresh_pair; round=1 forbids fresh_pair; round > max_rounds rejected
-    expect(validateExternalReviewRecord({ ...baseNew, max_rounds: 1, review_kind: 'fresh_pair' }, 'n1-fp.json').ok).toBe(false)
-    expect(validateExternalReviewRecord({ ...baseNew, round: 1, review_kind: 'fresh_pair' }, 'r1-fp.json').ok).toBe(false)
+    // Unified dual_review is valid on round=1 and max_rounds=1; round > max_rounds rejected
+    expect(validateExternalReviewRecord({ ...baseNew, max_rounds: 1, review_kind: 'dual_review' }, 'n1-dr.json').ok).toBe(true)
+    expect(validateExternalReviewRecord({ ...baseNew, round: 1, review_kind: 'dual_review' }, 'r1-dr.json').ok).toBe(true)
     expect(validateExternalReviewRecord({ ...baseNew, round: 3, max_rounds: 2 }, 'over.json').ok).toBe(false)
     // stop_reason max_rounds_reached requires round === max_rounds
     expect(validateExternalReviewRecord({
@@ -811,23 +810,23 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     const v1 = validateExternalReviewBatches([r1Defect, r2Inconsistent])
     expect(v1.filter(x => x.code === 'audit_batch_inconsistent').length).toBe(2)
 
-    // Rule 3: N>=2 defect in r1 then READY in r2 without fresh_pair -> blocked
+    // Rule 3: N>=2 defect in r1 then READY in r2 without next-round dual review -> blocked
     const r2NoFresh = {
       sourceLabel: 'r2-nofresh.json',
       record: { ...baseNew, review_id: 'rev-r2', prompt_sha256: shaV2, round: 2, max_rounds: 3, review_kind: 'rework_recheck' as const, verdict: 'READY' as const },
     }
     const v3 = validateExternalReviewBatches([r1Defect, r2NoFresh])
-    expect(v3.some(x => x.code === 'audit_fresh_pair_required')).toBe(true)
+    expect(v3.some(x => x.code === 'audit_next_round_required')).toBe(true)
 
-    // Rule 3 pass + Rule 4: N=3 round 2 fresh_pair converges, then round 3 dispatched -> blocked
+    // Rule 3 pass + Rule 4: N=3 round 2 next-round dual review converges, then round 3 dispatched -> blocked
     const r2Fresh = {
       sourceLabel: 'r2-fresh.json',
-      record: { ...baseNew, review_id: 'rev-r2', prompt_sha256: shaV2, round: 2, max_rounds: 3, review_kind: 'fresh_pair' as const, verdict: 'READY' as const },
+      record: { ...baseNew, review_id: 'rev-r2', prompt_sha256: shaV2, round: 2, max_rounds: 3, review_kind: 'dual_review' as const, verdict: 'READY' as const },
     }
     expect(validateExternalReviewBatches([r1Defect, r2Fresh])).toEqual([])
     const r3Extra = {
       sourceLabel: 'r3-extra.json',
-      record: { ...baseNew, review_id: 'rev-r3', prompt_sha256: shaV2, round: 3, max_rounds: 3, review_kind: 'fresh_pair' as const, verdict: 'READY' as const },
+      record: { ...baseNew, review_id: 'rev-r3', prompt_sha256: shaV2, round: 3, max_rounds: 3, review_kind: 'dual_review' as const, verdict: 'READY' as const },
     }
     const v4 = validateExternalReviewBatches([r1Defect, r2Fresh, r3Extra])
     expect(v4.some(x => x.code === 'audit_post_convergence_round_forbidden')).toBe(true)
@@ -842,11 +841,11 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     const v5 = validateExternalReviewBatches([r1OmittedFlag], { currentVersionSha256: shaV2 })
     expect(v5.some(x => x.code === 'audit_premature_fix_before_freeze')).toBe(true)
 
-    // Stage 3 Fresh-Pair P1: audit_mode <-> review_kind / stop_reason mutual exclusion
+    // Stage 3 next-round dual review P1: audit_mode <-> review_kind / stop_reason mutual exclusion
     expect(validateExternalReviewRecord({
       ...baseNew,
       audit_mode: 'read_only',
-      review_kind: 'initial_dual',
+      review_kind: 'dual_review',
     }, 'ro-bad-kind.json').ok).toBe(false)
     expect(validateExternalReviewRecord({
       ...baseNew,
@@ -862,7 +861,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     expect(validateExternalReviewRecord({
       ...baseNew,
       audit_mode: 'revisable',
-      review_kind: 'initial_dual',
+      review_kind: 'dual_review',
       stop_reason: 'read_only_report',
     }, 'rev-bad-stop.json').ok).toBe(false)
     expect(validateExternalReviewRecord({
@@ -874,7 +873,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       is_final_handoff: true,
     }, 'ro-valid.json').ok).toBe(true)
 
-    // Stage 3 Fresh-Pair P1: duplicate round in same audit_batch_id & record count > max_rounds
+    // Stage 3 next-round dual review P1: duplicate round in same audit_batch_id & record count > max_rounds
     const dupR1A = {
       sourceLabel: 'dup-a.json',
       record: { ...baseNew, review_id: 'rev-dup-a', audit_batch_id: 'batch-dup', round: 1, max_rounds: 1 },
@@ -912,7 +911,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     })
 
     // BUG_REPRO-1a: max_rounds=3 terminal round
-    // (r1 defect -> r2 fresh_pair defect -> r3 terminal fresh_pair READY + terminal_round_recheck_closed + FIXED)
+    // (r1 defect -> r2 next-round dual review defect -> r3 terminal next-round dual review READY + terminal_round_recheck_closed + FIXED)
     const r1 = validateExternalReviewRecord({
       review_id: 'rev-term-r1',
       draft_id: '2026-12-10_0300_term',
@@ -925,7 +924,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable',
       round: 1,
       max_rounds: 3,
-      review_kind: 'initial_dual',
+      review_kind: 'dual_review',
       is_final_handoff: false,
       findings: [makeFinding('F-01', 'OPEN')],
     }, 'term-r1.json')
@@ -943,7 +942,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable',
       round: 2,
       max_rounds: 3,
-      review_kind: 'fresh_pair',
+      review_kind: 'dual_review',
       is_final_handoff: false,
       findings: [makeFinding('F-02', 'OPEN')],
     }, 'term-r2.json')
@@ -961,7 +960,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable',
       round: 3,
       max_rounds: 3,
-      review_kind: 'fresh_pair',
+      review_kind: 'dual_review',
       stop_reason: 'terminal_round_recheck_closed',
       is_final_handoff: true,
       findings: [
@@ -985,7 +984,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       expect(batchViolations).toEqual([])
     }
 
-    // BUG_REPRO-1b: max_rounds=1 terminal round initial_dual READY + terminal_round_recheck_closed
+    // BUG_REPRO-1b: max_rounds=1 terminal round dual_review READY + terminal_round_recheck_closed
     const maxOne = validateExternalReviewRecord({
       review_id: 'rev-max1-r1',
       draft_id: '2026-12-10_0300_max1',
@@ -998,7 +997,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable',
       round: 1,
       max_rounds: 1,
-      review_kind: 'initial_dual',
+      review_kind: 'dual_review',
       stop_reason: 'terminal_round_recheck_closed',
       is_final_handoff: true,
       findings: [makeFinding('F-01', 'FIXED', 'P1', 'versions/v002.md')],
@@ -1022,7 +1021,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
         audit_mode: 'revisable',
         round: 3,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: badStop,
         is_final_handoff: true,
         findings: [],
@@ -1044,7 +1043,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
         audit_mode: 'revisable',
         round: 3,
         max_rounds: 3,
-        review_kind: 'fresh_pair',
+        review_kind: 'dual_review',
         stop_reason: 'terminal_round_recheck_closed',
         is_final_handoff: true,
         findings: [makeFinding('F-ACT', activeStatus)],
@@ -1065,7 +1064,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable',
       round: 2,
       max_rounds: 3,
-      review_kind: 'fresh_pair',
+      review_kind: 'dual_review',
       stop_reason: 'terminal_round_recheck_closed',
       is_final_handoff: true,
       findings: [],
@@ -1108,14 +1107,14 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable',
       round: 3,
       max_rounds: 3,
-      review_kind: 'fresh_pair',
+      review_kind: 'dual_review',
       stop_reason: 'terminal_round_recheck_closed',
       is_final_handoff: true,
       findings: [makeFinding('F-01', 'OPEN')],
     }, 'fbf-term.json')
     expect(fixBeforeFreezeTerminal.ok).toBe(false)
 
-    // PRESERVATION: round < max_rounds non-fresh_pair closure, premature FIX_BEFORE_FREEZE, round > max_rounds, max_rounds=1 fresh_pair
+    // PRESERVATION: round < max_rounds non-dual_review closure, premature FIX_BEFORE_FREEZE, round > max_rounds
     const nonFpR2 = validateExternalReviewRecord({
       review_id: 'rev-nonfp-r2',
       draft_id: '2026-12-10_0300_term',
@@ -1138,7 +1137,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
         { sourceLabel: 'term-r1.json', record: r1.record },
         { sourceLabel: 'nonfp-r2.json', record: nonFpR2.record },
       ])
-      expect(vNonFp.some(x => x.code === 'audit_fresh_pair_required')).toBe(true)
+      expect(vNonFp.some(x => x.code === 'audit_next_round_required')).toBe(true)
     }
 
     expect(validateExternalReviewRecord({
@@ -1153,7 +1152,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       audit_mode: 'revisable',
       round: 4,
       max_rounds: 3,
-      review_kind: 'fresh_pair',
+      review_kind: 'dual_review',
       is_final_handoff: true,
       findings: [],
     }, 'over.json').ok).toBe(false)
@@ -1166,14 +1165,14 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       start_sha256_verified: true,
       end_sha256_verified: true,
       verdict: 'READY',
-      audit_batch_id: 'batch-max1-fp',
+      audit_batch_id: 'batch-max1-dr',
       audit_mode: 'revisable',
       round: 1,
       max_rounds: 1,
-      review_kind: 'fresh_pair',
+      review_kind: 'dual_review',
       is_final_handoff: true,
       findings: [],
-    }, 'max1-fp.json').ok).toBe(false)
+    }, 'max1-dr.json').ok).toBe(true)
   })
 
   it('VE 2.26.0 Problem C: enforces user_intent_deviation requires FIX_BEFORE_FREEZE + >=1 OPEN P0/P1 across both modes and allows early escalation at round < max_rounds', () => {
@@ -1191,7 +1190,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
     }
 
     for (const mode of ['revisable', 'read_only'] as const) {
-      const reviewKind = mode === 'revisable' ? 'initial_dual' : 'read_only_dual'
+      const reviewKind = mode === 'revisable' ? 'dual_review' : 'read_only_dual'
       // Valid: FIX_BEFORE_FREEZE + OPEN P1
       const valid = validateExternalReviewRecord({
         review_id: `rev-intent-ok-${mode}`,
@@ -1269,7 +1268,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
           audit_mode: 'revisable',
           round: 1,
           max_rounds: 3,
-          review_kind: 'initial_dual',
+          review_kind: 'dual_review',
           stop_reason: 'user_intent_deviation',
           is_final_handoff: true,
           findings: [openP1Finding],
@@ -1330,7 +1329,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
         audit_mode: auditMode,
         round: 1,
         max_rounds: 3,
-        review_kind: auditMode === 'revisable' ? 'initial_dual' : 'read_only_dual',
+        review_kind: auditMode === 'revisable' ? 'dual_review' : 'read_only_dual',
         stop_reason: 'human_architecture_decision',
         is_final_handoff: true,
         findings: [],
@@ -1441,6 +1440,140 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       if (!rejected.ok) {
         expect(rejected.errors.some(e => e.includes('"tool_name"') && e.includes('Allowed: subagent | subagent_fork | send_message.'))).toBe(true)
       }
+    }
+  })
+
+  it('BUG_REPRO & PRESERVATION (2.31.0): validates optional dual_reviews[].rework_batch (rework phases only, positive integer, omits when absent, preserves additionalProperties: false)', () => {
+    const makeBaseManifest = (dualReviews: readonly Record<string, unknown>[]) => ({
+      schema_version: 2,
+      run_id: '2026-12-18_1547_rework_batch_schema',
+      repo_root: '/tmp/repo',
+      draft_id: '2026-12-18_1547_rework_batch_schema',
+      task_prompt: '.memory/prompt/draft.md',
+      task_prompt_sha256: SHA,
+      lifecycle_state: 'active',
+      status: {
+        implementation_status: 'IN_PROGRESS',
+        runtime_verification: 'NOT_REQUESTED',
+        ci_verification: 'NOT_REQUESTED',
+        comparison_status: 'NOT_RUN',
+      },
+      final_outcome: 'LOCAL_PASS_ONLY',
+      selected_candidate: 'PENDING',
+      selected_attempt_id: null,
+      base_head: 'abc1234',
+      stage0_tmp_dir: '/tmp/ve_stage0',
+      base_tree_hash_algorithm: 'sha256-sorted-relpath-type-mode-hash',
+      base_a_tree_manifest_sha256: SHA,
+      base_b_tree_manifest_sha256: null,
+      frozen_contracts: {},
+      runtime_meta: { agents: [] },
+      attempts: [],
+      comparisons: [],
+      verifications: [],
+      applied_lessons: [],
+      new_proposal_ids: [],
+      dual_reviews: dualReviews,
+    })
+
+    const makeDualReview = (overrides: Record<string, unknown> = {}) => ({
+      review_round_id: 'dr-1',
+      phase: 'post_finalize_rework',
+      round: 1,
+      reviewer_a: 'rev-a',
+      reviewer_b: 'rev-b',
+      focus_a: 'arch',
+      focus_b: 'security',
+      mode: 'swapped_focus',
+      swapped_focus_completed: true,
+      small_scope_exemption: null,
+      p0_count: 0,
+      p1_count: 0,
+      p2_count: 0,
+      cross_exam_completed: false,
+      report_ref: '.memory/report/2026-12-18_1547_rework_batch_schema/07_post_finalize_rework_r1.md',
+      ...overrides,
+    })
+
+    // 1. Valid rework_batch on stage_5_rework and post_finalize_rework (preserved on output)
+    const validRework = validateRunManifest(
+      makeBaseManifest([
+        makeDualReview({ review_round_id: 'dr-s5-b1', phase: 'stage_5_rework', rework_batch: 1 }),
+        makeDualReview({ review_round_id: 'dr-pfr-b2', phase: 'post_finalize_rework', rework_batch: 2 }),
+      ]),
+      'manifest.json',
+    )
+    expect(validRework.ok).toBe(true)
+    if (validRework.ok) {
+      expect(validRework.value.dual_reviews?.[0]?.rework_batch).toBe(1)
+      expect(validRework.value.dual_reviews?.[1]?.rework_batch).toBe(2)
+    }
+
+    // 2. Omitted rework_batch stays absent on validated output (backward compatible)
+    const omittedBatch = validateRunManifest(
+      makeBaseManifest([makeDualReview({ review_round_id: 'dr-pfr-legacy', phase: 'post_finalize_rework' })]),
+      'manifest.json',
+    )
+    expect(omittedBatch.ok).toBe(true)
+    if (omittedBatch.ok) {
+      expect(omittedBatch.value.dual_reviews?.[0]).toBeDefined()
+      expect('rework_batch' in (omittedBatch.value.dual_reviews?.[0] ?? {})).toBe(false)
+    }
+
+    // 3. Invalid rework_batch values (0, -1, 1.5, '2') rejected
+    for (const badValue of [0, -1, 1.5, '2', null] as const) {
+      const badRes = validateRunManifest(
+        makeBaseManifest([makeDualReview({ rework_batch: badValue })]),
+        'manifest.json',
+      )
+      expect(badRes.ok, `rework_batch=${String(badValue)} must be rejected`).toBe(false)
+      if (!badRes.ok) {
+        expect(badRes.errors.some(e => e.includes('"rework_batch"') && e.includes('positive integer'))).toBe(true)
+      }
+    }
+
+    // 4. Non-rework phases carrying rework_batch are rejected Fail-Closed
+    for (const nonReworkPhase of ['milestone_a', 'stage_3', 'stage_4_compare'] as const) {
+      const badPhase = validateRunManifest(
+        makeBaseManifest([makeDualReview({ phase: nonReworkPhase, rework_batch: 1 })]),
+        'manifest.json',
+      )
+      expect(badPhase.ok, `${nonReworkPhase} with rework_batch must be rejected`).toBe(false)
+      if (!badPhase.ok) {
+        expect(badPhase.errors.some(e => e.includes('"rework_batch"') && e.includes('only allowed for rework phases'))).toBe(true)
+      }
+    }
+
+    // 5. Unknown property still rejected (additionalProperties: false preserved)
+    const unknownKey = validateRunManifest(
+      makeBaseManifest([makeDualReview({ rework_batch: 1, attempt_batch_extra: 1 })]),
+      'manifest.json',
+    )
+    expect(unknownKey.ok).toBe(false)
+    if (!unknownKey.ok) {
+      expect(unknownKey.errors.some(e => e.includes('unexpected property "attempt_batch_extra"'))).toBe(true)
+    }
+
+    // 6. Unified stage_3 phase accepted; legacy removed phase/flag keys rejected via additionalProperties: false
+    const unifiedRound = makeDualReview({
+      review_round_id: 'dr-s3-r1',
+      phase: 'stage_3',
+      round: 1,
+    })
+    const validUnified = validateRunManifest(makeBaseManifest([unifiedRound]), 'manifest.json')
+    expect(validUnified.ok).toBe(true)
+    if (validUnified.ok) {
+      expect(validUnified.value.dual_reviews?.[0]?.phase).toBe('stage_3')
+    }
+
+    const legacyFlagKey = ['is', 'fresh', 'pair'].join('_')
+    const badLegacyFlag = validateRunManifest(
+      makeBaseManifest([makeDualReview({ phase: 'stage_3', [legacyFlagKey]: true })]),
+      'manifest.json',
+    )
+    expect(badLegacyFlag.ok).toBe(false)
+    if (!badLegacyFlag.ok) {
+      expect(badLegacyFlag.errors.some(e => e.includes(`unexpected property "${legacyFlagKey}"`))).toBe(true)
     }
   })
 })
