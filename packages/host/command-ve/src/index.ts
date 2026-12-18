@@ -20,6 +20,7 @@ import { checkRepoArtifacts, formatRepoArtifactsReport } from './artifacts.ts'
 import { resolveRepoRoot } from './broker.ts'
 import { checkDraftGates } from './drafts.ts'
 import { executeVeCommand, formatDraftGateCheckResult } from './handler.ts'
+import { installImplReworkReminder } from './impl-rework-reminder.ts'
 import { WORKFLOW_STAGE_IDS } from './schemas.ts'
 import { promoteAgreedRoleLessons } from './seeds.ts'
 import {
@@ -214,6 +215,11 @@ export async function apply(ctx: Context): Promise<void> {
 
   // Stateless runtime subagent failure reminder for top-level impl-lead and audit-lead sessions.
   installSubagentFailureReminder(ctx)
+
+  // Stateless runtime rework reminder for subsequent user/steer turns in top-level impl-lead sessions.
+  // Registered AFTER installSubagentFailureReminder with { prepend: true } so it wraps the outer onion
+  // layer and yields whenever a subagent failure halt notice is present.
+  installImplReworkReminder(ctx)
 
   // Isolated private fallback projections initialized before optional `tools` mount so
   // minimal hosts without `sessionProjections` / `agentPresets` fold restored and

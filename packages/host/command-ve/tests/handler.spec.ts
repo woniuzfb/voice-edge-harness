@@ -2379,6 +2379,9 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain('ARCHITECTURAL USER-INTENT DEVIATION VERIFICATION')
     expect(runImplText).toContain('append-only authorization')
     expect(runImplText).toContain('STAGE 3 FRESH-PAIR CLEAN-ROUND CONVERGENCE GATE')
+    expect(runImplText).toContain('stage_5_rework')
+    expect(runImplText).toContain('post_finalize_rework')
+    expect(runImplText).toContain('`<= 3` rounds')
   })
 
   it('executes /ve close <draft_id> end-to-end without role writes or followup, hides closed draft from /ve status, and rejects terminal/invalid/attachment calls', async () => {

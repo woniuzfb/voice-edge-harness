@@ -257,8 +257,11 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     const implPrompt = await assembleSystemPromptText(context, implSession)
     expect(implPrompt).toContain('[VE Implementation Team Lead Runtime Redlines]')
     expect(implPrompt).toContain('Permanently read-only')
+    expect(implPrompt).toContain('Strict post-finalize rework sequence')
+    expect(implPrompt).toContain('`stage_3_fresh_pair`, `stage_5_rework`, and `post_finalize_rework`')
+    expect(implPrompt).toContain('`<= 3` round cap')
 
-    // Zero user-message pollution via agent/pre-step
+    // Zero user-message pollution via agent/pre-step on turn=1 step=1
     const preStepDecision = await runPreStep(context, implSession, [userTurn1])
     expect(preStepDecision.kind).toBe('enter')
     if (preStepDecision.kind === 'enter') {

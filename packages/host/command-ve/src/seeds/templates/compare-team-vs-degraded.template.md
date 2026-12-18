@@ -64,7 +64,7 @@
    - **`ADOPT_A`**：采纳 `a_attempt_id`（维度 2–7 为 0 未决 P0/P1；若 `evidence_gap: true` 则阶段 5 须补证据或人工豁免），阶段 5 保留其 `pre_pass_report` 签核进入授权终验；**若经双审确认存在未修复 `P2` 问题，必须逐条显式写入 `04_compare_team_vs_degraded.md`（位置、影响面、未修复理由）并由阶段 6B 同步带入 `06_finalize.md`、`/tmp/ve-report-<run_id>.md` 及最终回复正文明确汇报给用户，由用户决定是否发起返工**；
    - **`ADOPT_B`**（**`BASE_MISMATCH` 时禁用**）：明确指定采纳 `b_attempt_id`（0 未决 P0/P1），阶段 5 由 Worker 按四层路径安全规则重放 **`attempts[attempt_id == b_attempt_id].changes[]`** 导入并登记新 `attempt_id`，原签核失效并重跑双审与本地门禁后再终验；**若经双审确认存在未修复 `P2` 问题，必须同样逐条显式写入 `04_compare_team_vs_degraded.md`（位置、影响面、未修复理由）并透传阶段 6B（`06_finalize.md`、`/tmp/ve-report-<run_id>.md` 及最终回复正文）明确汇报给用户，由用户决定是否发起返工**；
    - **`FUSE_BASE_A` / `FUSE_BASE_B`**（**`BASE_MISMATCH` 时禁用**）：基于 `a_attempt_id` 与 `b_attempt_id` 生成新产物 C（登记独立 `attempt_id`）按**融合零继承铁律**全量重验；
-   - **`REWORK_REQUIRED`**：双方均有 P0/P1 阻断项（或 `BASE_MISMATCH` 下需移植 `b_attempt_id`），明确建议返工基线是 `A'`、`B'` 还是融合 `C`，交阶段 5 在 2 轮预算内返工重验。
+   - **`REWORK_REQUIRED`**：双方均有 P0/P1 阻断项（或 `BASE_MISMATCH` 下需移植 `b_attempt_id`），明确建议返工基线是 `A'`、`B'` 还是融合 `C`，交阶段 5 在 3 轮预算内返工重验。
 
 ---
 
