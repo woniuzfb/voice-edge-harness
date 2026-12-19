@@ -43,7 +43,11 @@ const MAX_MANIFEST_BYTES = 1_048_576
 export const VE_IMPL_STARTUP_PROMPT_MARKER =
   '[VE Implementation Team Lead Startup & Final Report Requirements]'
 
-/** Compact reminder text injected on subsequent user/steer turns for `impl-lead` (<= 1.2 KiB). */
+/**
+ * Static 4-section rework protocol reminder injected on subsequent user/steer
+ * turns in finalized top-level `impl-lead` sessions via `prompt_context`
+ * (protected by the 45% tail window and last-wins slot replacement).
+ */
 export const VE_IMPL_REWORK_REMINDER_TEXT = buildImplReworkReminderText()
 
 const VE_IMPL_REWORK_REMINDER_SUMMARY = buildImplReworkReminderSummary()

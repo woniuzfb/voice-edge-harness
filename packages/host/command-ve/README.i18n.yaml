@@ -30,8 +30,8 @@
   en: 42b15ac6321706aa
   zh: 4ed0861911abaf5d
 /deepseek-ai-dsh-command-ve/understand-the-implementation/source-map:
-  en: a3b7c485197bb002
-  zh: 0f43d5b391964c27
+  en: 831ba92a7151a071
+  zh: d957ba1112feddce
 /deepseek-ai-dsh-command-ve/further-exploration:
   en: eca0946fcf71f249
   zh: 84b79a7e1d11d175
@@ -42,8 +42,8 @@
   en: f178cd48257a8030
   zh: 3546d84c03d2bd9b
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/what-the-model-sees:
-  en: 91128de0d09cab18
-  zh: faa766179073d29f
+  en: 3065ca0916e6c6c5
+  zh: a797ed718b160e8e
 /deepseek-ai-dsh-command-ve/model-experience/foreman-wake-up-followups-from-ve-task-and-ve-resume/token-effect:
   en: 2065ae0b7b465a25
   zh: 9a35d455c6ba1ca0
@@ -87,11 +87,11 @@
   en: ef28bdb4d5505dc3
   zh: bc9dce2567b57fd4
 /deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-impl-lead-rework-reminder-via-agent-pre-step/what-the-model-sees:
-  en: 50abe309c9068a10
-  zh: f7d3b41eb2ddaf53
+  en: 82357eae50aa9cda
+  zh: ba9428e6412ba990
 /deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-impl-lead-rework-reminder-via-agent-pre-step/token-effect:
-  en: 123de27201a625c4
-  zh: f3f91db53c8bccc3
+  en: ad0658daf403a035
+  zh: 2b9c5d9bac416146
 /deepseek-ai-dsh-command-ve/model-experience/stateless-runtime-impl-lead-rework-reminder-via-agent-pre-step/kv-cache-effect:
   en: 4a56994c07f24a93
   zh: 9ed27b8779050922

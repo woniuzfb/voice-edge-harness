@@ -35,8 +35,6 @@ export const REVIEW_PROTOCOL_INVARIANTS = {
   waitAgentMaxTimeoutMs: 45_000,
   /** Recommended single-call `wait_agent` timeout in milliseconds. */
   waitAgentRecommendedTimeoutMs: 30_000,
-  /** Maximum UTF-8 byte budget for the compact `ve-impl-rework-reminder` notice. */
-  reworkReminderMaxBytes: 1228,
   /** Ordered 3-Pass single-round blind dual-review sequence. */
   dualReviewPasses: ['Pass 1', 'Pass 2', 'Pass 3'] as const,
   /** Implementation-side dual-review phases enforcing the per-batch <= 3 round cap. */
@@ -79,16 +77,78 @@ export function buildLegacyForbiddenTermsRegex(): RegExp {
 }
 
 /**
- * Build the compact `<system-reminder>` text injected on subsequent user/steer
- * turns in finalized top-level `impl-lead` sessions (strictly `<= 1228` UTF-8 bytes).
+ * Build the shared SSOT write-scope boundary redline for `impl-lead`.
+ *
+ * - `lifecycle`: full-lifecycle VE control-plane paths for `session-role.ts` and `handler.ts`.
+ * - `rework`: incremental post-finalize rework control-plane paths for `impl-rework-reminder.ts`.
+ *
+ * Both scopes share the exact same `STRICTLY FORBIDDEN` deliverable and frozen-original boundary.
+ */
+export function buildImplLeadWriteScopeRedline(scope: 'lifecycle' | 'rework'): string {
+  const leadWrite = scope === 'lifecycle'
+    ? 'Lead MUST directly write (full-lifecycle VE control-plane artifacts ONLY): '
+      + '`.memory/DEGRADED_REVIEW/<run_id>/{manifest.json,task_contract.frozen.md,compare_protocol.frozen.md,'
+      + 'task_contract_rework_r<k>.md,lesson_candidates.md}`, '
+      + '`.memory/report/<run_id>/{00..06*.md,01_milestone_a_design_rework_r<k>.md,'
+      + `${REVIEW_PROTOCOL_INVARIANTS.reworkReportPattern}}\`, `
+      + '`.memory/foreman/drafts/<draft_id>/decisions.jsonl` (append-only `intent_clarification`), '
+      + '`.memory/ve/roles/impl-lead/{lessons.md,ARCHIVE.md}`, '
+      + '`.memory/ve/{03-lessons.md,03-lessons.stats.json,history/}` (always back up shared `03-lessons.md` before editing), '
+      + 'and `/tmp/ve-report-<run_id>.md`.'
+    : 'Lead MUST directly write (post-finalize rework incremental control-plane artifacts ONLY): '
+      + '`.memory/DEGRADED_REVIEW/<run_id>/{task_contract_rework_r<k>.md,manifest.json,lesson_candidates.md}`, '
+      + '`.memory/report/<run_id>/{01_milestone_a_design_rework_r<k>.md,'
+      + `${REVIEW_PROTOCOL_INVARIANTS.reworkReportPattern}}\`, `
+      + '`.memory/foreman/drafts/<draft_id>/decisions.jsonl` (append-only `intent_clarification`), '
+      + '`.memory/ve/roles/impl-lead/{lessons.md,ARCHIVE.md}`, '
+      + '`.memory/ve/{03-lessons.md,03-lessons.stats.json,history/}` (always back up shared `03-lessons.md` before editing), '
+      + 'and `/tmp/ve-report-<run_id>.md`.'
+
+  const forbidden = 'STRICTLY FORBIDDEN (Permanently read-only — no authorization exception): '
+    + 'NEVER directly edit any repository production source, test, snapshot, config, product documentation, '
+    + 'or task `write_scopes` deliverable (including `.memory/architecture/*.md`, any user-provided initial plan, '
+    + 'or any revised copy of a user-provided plan), and NEVER overwrite frozen originals '
+    + '(`task_contract.frozen.md`, `01_milestone_a_design.md`, `02_team_pre_pass.md`, `03_team_final_pass.md`, '
+    + '`05_fusion_c_pass.md`, `06_finalize.md`, or any user-provided initial plan). '
+    + 'All task `write_scopes` deliverables and revised copies of user-provided plans '
+    + 'MUST be written exclusively by scoped Worker subagents.'
+
+  return scope === 'lifecycle'
+    ? `- Write scope boundary — ${leadWrite} ${forbidden}`
+    : `- ${leadWrite}\n- ${forbidden}`
+}
+
+/**
+ * Build the static 4-section `<system-reminder>` protocol template injected on
+ * subsequent user/steer turns in finalized top-level `impl-lead` sessions.
  */
 export function buildImplReworkReminderText(): string {
   return [
     '<system-reminder>',
-    '[VE impl-lead Rework Redline Reminder]',
-    '- Read-only on source/tests; NEVER self-investigate root causes or spawn blind reviewers early.',
-    `- 3-Pass dual review (Milestone A, ${PHASE_STAGE_3}, ${PHASE_STAGE_5_REWORK}, ${PHASE_POST_FINALIZE_REWORK}; Per-batch cap <= ${MAX_ROUNDS} rounds): ${PASS_1} single-Focus reviewers (no ${PASS_2} preview) -> wait_agent <= ${WAIT_MAX_TOKEN} ms -> ${PASS_2} mandatory swapped Focus (concurrent send_message) -> ${PASS_3} bidirectional cross-exam on findings/disagreement. Round < ${MAX_ROUNDS} converges ONLY on initial 0/0/0 + triggered_code_change: false; any edit/fix -> original-2 re-review 0/0/0 -> MUST run round+1 with 2 new disjoint no-history reviewers; round === ${MAX_ROUNDS} closes on original-2 re-review 0/0/0 (never round ${MAX_ROUNDS + 1} in a batch).`,
-    `- Rework batches: NO total cap (${REVIEW_PROTOCOL_INVARIANTS.reworkBatchField}++, round=1); 5-step sequence: (1) Confirmed/FP (all FP: no edits, keep finalized, ${REVIEW_PROTOCOL_INVARIANTS.reworkReportPattern}); (2) interrogate Stage 3 reviewers for omission lessons; (3) upstream defects -> Milestone A copies (no overwrite) & 3-Pass dual review (<= ${MAX_ROUNDS} rounds) before owning Worker fixes & gates; (4) Stage 3 reviewers re-review; (5) 100% unguided blind 3-Pass dual review (no history, <= ${MAX_ROUNDS} rounds). Update manifest.json & ve_check_artifacts.`,
+    '[VE impl-lead Post-Finalize Rework Protocol]',
+    '',
+    '## 1. Write Scope',
+    buildImplLeadWriteScopeRedline('rework'),
+    '- Anti-bypass discipline: NEVER self-investigate root causes, self-edit deliverables, or skip any step.',
+    '',
+    '## 2. Mandatory 5-Step Rework Sequence',
+    `- NO total cap on rework batches (\`${REVIEW_PROTOCOL_INVARIANTS.reworkBatchField}\`++, \`round\` = \`1\`; zero exemptions):`,
+    `- (1) Verify feedback (\`Confirmed\` vs \`False Positive\`). If all \`False Positive\`, keep finalized and write only \`${REVIEW_PROTOCOL_INVARIANTS.reworkReportPattern}\`.`,
+    '- (2) Interrogate pre-rework Stage 3 dual reviewers first for root causes and omission lessons (never spawn new reviewers early).',
+    `- (3) For contract, design, blueprint, or user-plan defects, reconvene Milestone A to write incremental rework files (\`task_contract_rework_r<k>.md\`, \`.memory/report/<run_id>/01_milestone_a_design_rework_r<k>.md\`) and pass Milestone A 3-Pass dual blind review (\`0/0/0\`, \`<= ${MAX_ROUNDS}\` rounds).`,
+    '- [HARD GATE — STOP] Do NOT dispatch any Worker until Milestone A dual blind review passes `0/0/0`. Then let the owning (or fresh scoped) Worker save a separate revised user-plan copy (never overwriting the original), fix within `write_scopes`, and re-run gates.',
+    '- (4) Have pre-rework Stage 3 dual reviewers re-review all fixes and confirm closure.',
+    '- [HARD GATE — STOP] Do NOT launch Step (5) new blind reviewers until Step (4) confirms closure.',
+    `- (5) Launch a 100% unguided 3-Pass dual blind review with two new disjoint reviewers and zero history (\`<= ${MAX_ROUNDS}\` rounds/batch).`,
+    '',
+    '## 3. 3-Pass Dual Blind Review & Per-Batch Convergence Rules',
+    `- Across Milestone A, \`${PHASE_STAGE_3}\`, \`${PHASE_STAGE_5_REWORK}\`, \`${PHASE_POST_FINALIZE_REWORK}\`: cap \`<= ${MAX_ROUNDS}\` rounds/batch (never round ${MAX_ROUNDS + 1}).`,
+    `- Separation: \`${PASS_1}\` single Focus via concurrent \`subagent\` (no \`${PASS_2}\` preview) -> \`wait_agent\` (\`<= ${WAIT_MAX_TOKEN}\` ms, recommended \`${WAIT_REC_TOKEN}\` ms) -> concurrent \`send_message\` swapped \`${PASS_2}\` -> bidirectional concurrent \`send_message\` \`${PASS_3}\` on any finding or disagreement.`,
+    `- Convergence: \`round < ${MAX_ROUNDS}\` converges ONLY on initial \`0/0/0\` (\`triggered_code_change: false\`); any fix requires original-2 re-review \`0/0/0\` plus \`round + 1\` with two new disjoint reviewers. \`round === ${MAX_ROUNDS}\` closes on original-2 re-review \`0/0/0\`.`,
+    '',
+    '## 4. Closure & Verification',
+    `- Set \`manifest.json\` \`"active"\`, chain \`attempt_id\`, record \`dual_reviews[]\`, re-validate \`verifications[]\` if requested, restore \`"finalized"\`, write \`${REVIEW_PROTOCOL_INVARIANTS.reworkReportPattern}\`, and pass \`ve_check_artifacts(run_id)\`.`,
+    '- Record Layer 2 `impl-lead/lessons.md` (`[待同行判定]` only) and Layer 1 `03-lessons.md` (back up first); write final report to `/tmp/ve-report-<run_id>.md` (clickable path, never `file://`).',
     '</system-reminder>',
   ].join('\n')
 }
@@ -98,7 +158,7 @@ export function buildImplReworkReminderText(): string {
  */
 export function buildImplReworkReminderSummary(): string {
   return boundContextSummary(
-    `VE impl-lead rework redline reminder (5-step sequence, 3-Pass dual review, per-batch <= ${MAX_ROUNDS} rounds, ve_check_artifacts)`,
+    `VE impl-lead rework protocol reminder (write scope, 5-step sequence, 3-Pass dual review, per-batch <= ${MAX_ROUNDS} rounds, ve_check_artifacts)`,
   )
 }
 
@@ -134,7 +194,7 @@ export function buildImplRolePass3Redline(): string {
  * Build the `impl-lead` System Prompt 5-step post-finalize rework sequence redline with explicit `(1)`–`(5)` numbering.
  */
 export function buildImplRolePostFinalizeReworkRedline(): string {
-  return `- Strict post-finalize rework sequence (no total cap on independent user rework batches — increment \`${REVIEW_PROTOCOL_INVARIANTS.reworkBatchField}\` and reset \`round\` to \`1\` per batch; repeated identically across every rework batch, with per-batch blind dual-review cap \`<= ${MAX_ROUNDS}\` rounds): (1) independently verify external feedback (\`Confirmed\` vs \`False Positive\`; if all \`False Positive\`, NEVER edit code, NEVER switch \`manifest.json\` back to \`"active"\` or append a meaningless \`attempt_id\`, and close with only \`.memory/report/<run_id>/${REVIEW_PROTOCOL_INVARIANTS.reworkReportPattern}\`); (2) NEVER self-investigate root causes and NEVER spawn new blind reviewers prematurely — first have the pre-rework Stage 3 dual reviewers diagnose root causes and record omission/error lessons (if unrecoverable, Fail-Closed fallback with recorded rationale plus full blueprint & context); (3) if root causes stem from defects in the task contract, design ledger/finalized design, engineering blueprint, or user-provided initial plan, reconvene Milestone A subagents to produce new rework contract/design/blueprint (never overwriting frozen docs) and save a separate revised copy of the user-provided plan (NEVER overwrite the original) AND MUST pass Milestone A 3-Pass dual blind review (${PASS_1} + mandatory swapped-Focus ${PASS_2} + ${PASS_3} cross-exam; \`<= ${MAX_ROUNDS}\` rounds — R1–R2 converge ONLY on initial \`0 P0 / 0 P1 / 0 P2\` with zero edits, any edit -> original-2 re-review -> next disjoint round; R3 closes on original-2 re-review \`0/0/0\`; NEVER dispatch Workers before Milestone A dual review passes), then route fixes to the pre-rework owning Worker and re-run local gates (or fresh Worker with full blueprint, context, and recorded rationale if unavailable); (4) have the pre-rework Stage 3 dual reviewers re-review and confirm closure; (5) ONLY AFTER step (4) confirms closure, launch a 100% unguided blind 3-Pass dual review with two new mutually disjoint reviewers and zero prior-findings/edit-history context (NEVER disclose fix checklists, change focus, or edit history; run ${PASS_1} + Swapped-Focus ${PASS_2} + ${PASS_3} cross-examination on findings/disagreements, identical to pre-rework, with ${PASS_1}/${PASS_2} physical separation, ${PASS_3} bidirectional concurrent cross-examination, and \`wait_agent <= ${WAIT_MAX_TOKEN}\` ms, capped at \`<= ${MAX_ROUNDS}\` rounds per batch under the R1–R2 clean-round convergence, R3 original-2 re-review closure, and cross-batch reviewer disjointness rules above). During rework, set \`manifest.json\` \`lifecycle_state: "active"\`, chain a new \`attempt_id\` (\`parent_attempt_id\` + \`tree_sha256\`), update \`dual_reviews[]\` (with \`${REVIEW_PROTOCOL_INVARIANTS.reworkBatchField}\`, \`triggered_code_change\`, and \`initial_p{0,1,2}_count\`), re-validate \`verifications[]\` if runtime/CI was requested, restore \`lifecycle_state: "finalized"\`, and pass \`ve_check_artifacts\`; record root-cause lessons in Layer 2 \`.memory/ve/roles/impl-lead/lessons.md\` and cross-role draft/contract lessons in Layer 1 \`.memory/ve/03-lessons.md\`.`
+  return `- Strict post-finalize rework sequence (no total cap on independent user rework batches — increment \`${REVIEW_PROTOCOL_INVARIANTS.reworkBatchField}\` and reset \`round\` to \`1\` per batch; repeated identically across every rework batch, with per-batch blind dual-review cap \`<= ${MAX_ROUNDS}\` rounds): (1) independently verify external feedback (\`Confirmed\` vs \`False Positive\`; if all \`False Positive\`, NEVER edit code, NEVER switch \`manifest.json\` back to \`"active"\` or append a meaningless \`attempt_id\`, and close with only \`.memory/report/<run_id>/${REVIEW_PROTOCOL_INVARIANTS.reworkReportPattern}\`); (2) NEVER self-investigate root causes and NEVER spawn new blind reviewers prematurely — first have the pre-rework Stage 3 dual reviewers diagnose root causes and record omission/error lessons (if unrecoverable, Fail-Closed fallback with recorded rationale plus full blueprint & context); (3) if root causes stem from defects in the task contract, design ledger/finalized design, engineering blueprint, or user-provided initial plan, reconvene Milestone A subagents to produce new rework contract/design/blueprint (never overwriting frozen docs) AND MUST pass Milestone A 3-Pass dual blind review (${PASS_1} + mandatory swapped-Focus ${PASS_2} + ${PASS_3} cross-exam; \`<= ${MAX_ROUNDS}\` rounds — R1–R2 converge ONLY on initial \`0 P0 / 0 P1 / 0 P2\` with zero edits, any edit -> original-2 re-review -> next disjoint round; R3 closes on original-2 re-review \`0/0/0\`; NEVER dispatch Workers before Milestone A dual review passes); ONLY AFTER Milestone A dual blind review passes, route fixes to the pre-rework owning Worker (or fresh scoped Worker with full blueprint, context, and recorded rationale if unavailable) to save a separate revised copy of the user-provided plan (NEVER overwrite the original) when needed, implement all fixes within \`write_scopes\`, and re-run local gates; (4) have the pre-rework Stage 3 dual reviewers re-review and confirm closure; (5) ONLY AFTER step (4) confirms closure, launch a 100% unguided blind 3-Pass dual review with two new mutually disjoint reviewers and zero prior-findings/edit-history context (NEVER disclose fix checklists, change focus, or edit history; run ${PASS_1} + Swapped-Focus ${PASS_2} + ${PASS_3} cross-examination on findings/disagreements, identical to pre-rework, with ${PASS_1}/${PASS_2} physical separation, ${PASS_3} bidirectional concurrent cross-examination, and \`wait_agent <= ${WAIT_MAX_TOKEN}\` ms, capped at \`<= ${MAX_ROUNDS}\` rounds per batch under the R1–R2 clean-round convergence, R3 original-2 re-review closure, and cross-batch reviewer disjointness rules above). During rework, set \`manifest.json\` \`lifecycle_state: "active"\`, chain a new \`attempt_id\` (\`parent_attempt_id\` + \`tree_sha256\`), update \`dual_reviews[]\` (with \`${REVIEW_PROTOCOL_INVARIANTS.reworkBatchField}\`, \`triggered_code_change\`, and \`initial_p{0,1,2}_count\`), re-validate \`verifications[]\` if runtime/CI was requested, restore \`lifecycle_state: "finalized"\`, and pass \`ve_check_artifacts\`; record root-cause lessons in Layer 2 \`.memory/ve/roles/impl-lead/lessons.md\` and cross-role draft/contract lessons in Layer 1 \`.memory/ve/03-lessons.md\`.`
 }
 
 /**

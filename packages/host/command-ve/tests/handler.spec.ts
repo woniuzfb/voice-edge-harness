@@ -2378,6 +2378,8 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain(freshImplDraft.requirement)
     expect(runImplText).toContain(freshImplDraft.requirement_sha256)
     expect(runImplText).toContain('ARCHITECTURAL USER-INTENT DEVIATION VERIFICATION')
+    expect(runImplText).toContain('Write scope boundary — Lead MUST directly write (full-lifecycle VE control-plane artifacts ONLY)')
+    expect(runImplText).toContain('.memory/architecture/*.md')
     expect(runImplText).toContain('append-only authorization')
     expect(runImplText).toContain('STAGE 3 & REWORK CLEAN-ROUND CONVERGENCE GATE')
     expect(runImplText).toContain('stage_3')

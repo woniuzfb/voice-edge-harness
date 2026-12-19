@@ -2791,8 +2791,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     expect(scopedRes.ok).toBe(true)
   })
 
-  it('ADV-11: SEED_VERSION is 2.34.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
-    expect(SEED_VERSION).toBe('2.34.0')
+  it('ADV-11: SEED_VERSION is 2.35.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
+    expect(SEED_VERSION).toBe('2.35.0')
     for (const role of ['foreman', 'impl-lead', 'audit-lead'] as const) {
       const content = await readFile(join(process.cwd(), 'packages/host/command-ve/src/seeds/roles', role, 'lessons.md'))
       expect(content.byteLength).toBeLessThan(9216)

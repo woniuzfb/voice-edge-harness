@@ -508,10 +508,12 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).toContain('NEVER disclose fix checklists, change focus, or edit history')
     expect(implLead).toContain('Pass 1 + Swapped-Focus Pass 2 + Pass 3 cross-examination on findings/disagreements, identical to pre-rework')
 
-    // Oracle 3 (2.2): strict pre-gate forbidding premature new blind reviewers
+    // Oracle 3 (2.2): strict pre-gate forbidding premature new blind reviewers + lifecycle write-scope boundary
+    expect(implLead).toContain('Write scope boundary — Lead MUST directly write (full-lifecycle VE control-plane artifacts ONLY)')
+    expect(implLead).toContain('.memory/architecture/*.md')
     expect(implLead).toContain('NEVER spawn new blind reviewers prematurely')
     expect(implLead).toContain('pre-rework Stage 3 dual reviewers diagnose root causes and record omission/error lessons')
-    expect(implLead).toContain('route fixes to the pre-rework owning Worker and re-run local gates')
+    expect(implLead).toContain('ONLY AFTER Milestone A dual blind review passes, route fixes to the pre-rework owning Worker')
     expect(implLead).toContain('have the pre-rework Stage 3 dual reviewers re-review and confirm closure; (5) ONLY AFTER step (4) confirms closure, launch a 100% unguided blind 3-Pass dual review')
 
     // Oracle 4 (2.3): upstream defects reconvene Milestone A + separate user-plan copy without overwriting original

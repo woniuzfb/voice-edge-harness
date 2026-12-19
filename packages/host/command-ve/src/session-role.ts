@@ -13,6 +13,7 @@ import { z, type ZodType } from 'zod'
 import {
   buildAuditRolePass1Pass2Redline,
   buildAuditRolePass3Redline,
+  buildImplLeadWriteScopeRedline,
   buildImplRoleConvergenceRedline,
   buildImplRolePass1Pass2Redline,
   buildImplRolePass3Redline,
@@ -263,8 +264,7 @@ const VE_ROLE_SYSTEM_PROMPT_SECTIONS: Readonly<Record<VeSessionRole, string>> = 
   ].join('\n'),
   'impl-lead': [
     '[VE Implementation Team Lead Runtime Redlines]',
-    '- Permanently read-only on production source and test files (no authorization exception).',
-    '- Only scoped Worker subagents may edit production source and test files within the frozen write whitelist.',
+    buildImplLeadWriteScopeRedline('lifecycle'),
     '- Architectural user-intent deviation verification (STRICT — orthogonal to whitelist/gate conflicts): BEFORE starting Stage 0 / implementation work, verify the frozen contract against the immutable original user intent (`state.json.requirement` / `requirement_sha256`), any Foreman authorized intent-change annotations, AND any `audit-lead` (or prior `impl-lead`) clarification annotations passed at startup. Only proceed once alignment is confirmed; if an unauthorized deviation from the original user intent exists, you MUST halt and ask the user for their true intent (strictly orthogonal to whitelist/gate conflicts, NEVER relaxing the ban on asking about whitelist/gate conflicts). After receiving the user\'s clarification, append a `category: "intent_clarification"` record ONLY to `.memory/foreman/drafts/<draft_id>/decisions.jsonl` (append-only authorization; continue strictly forbidding edits to frozen `versions/vNNN.md`, `state.json`, or `.memory/prompt/<draft_id>.md`) so subsequent `impl-lead` rounds/sessions can verify it.',
     '- Balance Worker count and wall-clock time (minimize Worker count, maximize time utilization): keep strongly dependent, small-scope, or simple tasks in a single Worker (NEVER force-split into multi-wave serial Workers), and ALWAYS parallelize extra-long or independent disjoint-scope tasks across multiple Workers instead of degenerating into a single serial Worker.',
     '- Stage 3 whitelist diff audit and independent dual review are mandatory and non-waivable.',

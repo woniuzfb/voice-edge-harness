@@ -19,7 +19,7 @@ import {
   VE_IMPL_REWORK_REMINDER_TEXT,
   VE_IMPL_STARTUP_PROMPT_MARKER,
 } from '../src/impl-rework-reminder.ts'
-import { buildLegacyForbiddenTermsRegex, REVIEW_PROTOCOL_INVARIANTS } from '../src/review-protocol-ssot.ts'
+import { buildLegacyForbiddenTermsRegex } from '../src/review-protocol-ssot.ts'
 import { assignVeSessionRole, recordFallbackVeSessionRoleEvent } from '../src/session-role.ts'
 import {
   installSubagentFailureReminder,
@@ -185,10 +185,7 @@ function makeSubagentSettledMessage(stopReason: string, summary = 'done'): UserM
 }
 
 describe('impl-rework-reminder', () => {
-  it('keeps reminder text compact (<= 1228 UTF-8 bytes), removes legacy review jargon, and never uses ve-role-redline', () => {
-    expect(Buffer.byteLength(VE_IMPL_REWORK_REMINDER_TEXT, 'utf8')).toBeLessThanOrEqual(
-      REVIEW_PROTOCOL_INVARIANTS.reworkReminderMaxBytes,
-    )
+  it('builds a static 4-section protocol reminder with bidirectional write scope, hard gates, zero nested tags, and zero legacy jargon', () => {
     const msg = buildImplReworkReminderMessage()
     expect(msg.source.kind).toBe('ve-impl-rework-reminder')
     expect(msg.source.kind).not.toBe('ve-role-redline')
@@ -198,23 +195,47 @@ describe('impl-rework-reminder', () => {
       expect(msg.source.summary.length).toBeLessThanOrEqual(CONTEXT_SUMMARY_MAX_CHARS)
       expect(msg.source.summary).not.toMatch(/[\r\n]/)
     }
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('<system-reminder>')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('</system-reminder>')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('<= 3 rounds')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('5-step sequence')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('ve_check_artifacts')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('NO total cap')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('rework_batch')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Per-batch cap <= 3 rounds')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('never round 4 in a batch')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('stage_3')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Milestone A')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('0/0/0')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Pass 1 single-Focus')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Pass 2 mandatory swapped Focus')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('Pass 3 bidirectional')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('round+1')
-    expect(VE_IMPL_REWORK_REMINDER_TEXT).toContain('round === 3')
+
+    // Single outer <system-reminder> wrapper with zero nested <system-reminder> or </system-reminder> inside body
+    const outerMatch = /^<system-reminder>\n([\s\S]*)\n<\/system-reminder>$/u.exec(VE_IMPL_REWORK_REMINDER_TEXT)
+    expect(outerMatch).not.toBeNull()
+    const body = outerMatch?.[1] ?? ''
+    expect(body.toLowerCase()).not.toContain('<system-reminder>')
+    expect(body.toLowerCase()).not.toContain('</system-reminder>')
+
+    // Header and all 4 structured sections
+    expect(body).toContain('[VE impl-lead Post-Finalize Rework Protocol]')
+    expect(body).toContain('## 1. Write Scope')
+    expect(body).toContain('## 2. Mandatory 5-Step Rework Sequence')
+    expect(body).toContain('## 3. 3-Pass Dual Blind Review & Per-Batch Convergence Rules')
+    expect(body).toContain('## 4. Closure & Verification')
+
+    // Bidirectional write-scope boundary (positive control-plane paths + negative deliverable/frozen-original boundary)
+    expect(body).toContain('Lead MUST directly write')
+    expect(body).toContain('.memory/report/<run_id>/01_milestone_a_design_rework_r<k>.md')
+    expect(body).toContain('.memory/foreman/drafts/<draft_id>/decisions.jsonl')
+    expect(body).toContain('STRICTLY FORBIDDEN (Permanently read-only — no authorization exception)')
+    expect(body).toContain('.memory/architecture/*.md')
+    expect(body).toContain('scoped Worker')
+
+    // Anti-bypass, 5-step zero-exemption, and two explicit [HARD GATE — STOP] stops
+    expect(body).toContain('Anti-bypass discipline')
+    expect(body).toContain('zero exemptions')
+    expect(body.match(/\[HARD GATE — STOP\]/gu)).toHaveLength(2)
+
+    // 3-Pass physical separation, per-batch convergence, and zero legacy terms
+    expect(body).toContain('<= 3` rounds')
+    expect(body).toContain('NO total cap')
+    expect(body).toContain('rework_batch')
+    expect(body).toContain('stage_3')
+    expect(body).toContain('Milestone A')
+    expect(body).toContain('0/0/0')
+    expect(body).toContain('`Pass 1`')
+    expect(body).toContain('`Pass 2`')
+    expect(body).toContain('`Pass 3`')
+    expect(body).toContain('round + 1')
+    expect(body).toContain('round === 3')
+    expect(body).toContain('ve_check_artifacts')
     expect(VE_IMPL_REWORK_REMINDER_TEXT).not.toMatch(buildLegacyForbiddenTermsRegex())
   })
 

@@ -36,7 +36,11 @@ import {
 import { VE_IMPL_STARTUP_PROMPT_MARKER } from './impl-rework-reminder.ts'
 import { formatNextExecutableCommands } from './next-commands.ts'
 import { sha256Hex } from './path-safety.ts'
-import { buildImplStartupConvergenceRedline, buildImplStartupWaitAgentRedline } from './review-protocol-ssot.ts'
+import {
+  buildImplLeadWriteScopeRedline,
+  buildImplStartupConvergenceRedline,
+  buildImplStartupWaitAgentRedline,
+} from './review-protocol-ssot.ts'
 import {
   ensureSeeds,
   formatLayer2BudgetWarning,
@@ -556,6 +560,7 @@ export async function executeVeCommand(
           ...intentChainLines,
           '',
           VE_IMPL_STARTUP_PROMPT_MARKER,
+          buildImplLeadWriteScopeRedline('lifecycle'),
           '- STARTUP MANDATORY GATE (Layer 2 Lessons): right after Stage 0.0 Preflight and BEFORE entering Stage 0 / implementation work, inspect and curate your role-exclusive Layer 2 `.memory/ve/roles/impl-lead/lessons.md` first (two-stage cross-session lifecycle; authority precedence: `CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md`; read the full file if truncated; back up to `.memory/ve/history/` before deleting/archiving any unreviewed, rejected, conflicting, or obsolete entries and keep it <= 10 KiB via `.memory/ve/roles/impl-lead/ARCHIVE.md`; personally adjudicate any `[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]` entries from prior sessions in STARTUP GATE by marking valid ones `[同行同意: <reviewer> @ YYYY-MM-DD]` — NEVER jump directly to `[同行判定通过]`, as `ve_check_artifacts` auto-promotes agreed entries when `stage_6_finalize` passes — and do NOT apply pending or peer-agreed entries during this run; for any NEW/EDITED entries written in THIS session, mark ONLY `[待同行判定]` — NEVER self-sign `[同行同意]` or `[同行判定通过]` and NEVER spawn a same-session peer-review subagent; report every agreed/deleted Layer 2 lesson with rationale to the user at session end). NEVER touch other roles\' Layer 2 lessons (`.memory/ve/roles/foreman/`, `.memory/ve/roles/audit-lead/`) or archive/prune Layer 1 `.memory/ve/03-lessons.md`.',
           `- ARCHITECTURAL USER-INTENT DEVIATION VERIFICATION (STRICT — MUST run BEFORE Stage 0 / implementation): verify the frozen contract against \`original_user_requirement\` (\`state.json.requirement\` / \`requirement_sha256\`), any Foreman authorized intent-change annotations, AND any \`audit-lead\` (or prior \`impl-lead\`) clarification annotations above. Only proceed once alignment is confirmed; if an unauthorized deviation from the original user intent exists, you MUST halt and ask the user for their true intent (strictly orthogonal to whitelist/gate conflicts). After receiving the user's clarification, append a \`category: "intent_clarification"\` record ONLY to \`.memory/foreman/drafts/${loaded.state.draft_id}/decisions.jsonl\` (append-only authorization; continue strictly forbidding edits to frozen \`versions/vNNN.md\`, \`state.json\`, or \`.memory/prompt/${loaded.state.draft_id}.md\`) so subsequent \`impl-lead\` rounds/sessions can verify it.`,
           buildImplStartupConvergenceRedline(),
