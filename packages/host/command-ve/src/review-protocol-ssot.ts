@@ -43,6 +43,8 @@ export const REVIEW_PROTOCOL_INVARIANTS = {
   reworkBatchField: 'rework_batch',
   /** Incremental report filename template for post-finalize rework records. */
   reworkReportPattern: '07_post_finalize_rework_r<k>.md',
+  /** Escalation signal Workers MUST report when hitting coupled out-of-scope or `no-touch` files. */
+  scopeConflictSignal: 'SCOPE_CONFLICT',
   /** Dynamically assembled legacy terms forbidden across all runtime, seed, doc, and snapshot carriers. */
   legacyForbiddenTerms: LEGACY_FORBIDDEN_TERMS,
 } as const
@@ -58,11 +60,14 @@ const WAIT_REC_TOKEN = formatMsToken(REVIEW_PROTOCOL_INVARIANTS.waitAgentRecomme
 const [PASS_1, PASS_2, PASS_3] = REVIEW_PROTOCOL_INVARIANTS.dualReviewPasses
 const [PHASE_STAGE_3, PHASE_STAGE_5_REWORK, PHASE_POST_FINALIZE_REWORK] =
   REVIEW_PROTOCOL_INVARIANTS.implDualReviewPhases
+const SCOPE_CONFLICT_SIGNAL = REVIEW_PROTOCOL_INVARIANTS.scopeConflictSignal
 
 /** Escape a literal string for safe embedding inside a `RegExp` pattern. */
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
 }
+
+const SCOPE_CONFLICT_PATTERN = escapeRegExp(SCOPE_CONFLICT_SIGNAL)
 
 /**
  * Build a case-insensitive RegExp matching every forbidden legacy term from `REVIEW_PROTOCOL_INVARIANTS`.
@@ -119,6 +124,28 @@ export function buildImplLeadWriteScopeRedline(scope: 'lifecycle' | 'rework'): s
 }
 
 /**
+ * Build the shared SSOT scope-governance redline distinguishing unbreakable safety/discipline
+ * hard redlines from historical temporary `no-touch` guardrails, establishing `impl-lead` scope
+ * adjudication (`Override`), mandatory `SCOPE_CONFLICT` escalation, and pre-contract SSOT
+ * dependency back-scan.
+ *
+ * Orthogonal to the existing full-repo gate/test baseline conflict rule.
+ */
+export function buildImplScopeGovernanceRedline(variant: 'role' | 'startup' | 'rework'): string {
+  if (variant === 'rework') {
+    return `- Scope governance (orthogonal to gate/test baseline conflicts): hard redlines (\`CONSTITUTION.md\`, Lead read-only, external repos) are unbreakable; temporary \`no-touch\` constrains Workers only (\`impl-lead\` adjudicates scope; complete fixes beat outdated \`no-touch\`). Workers hitting coupled out-of-scope/\`no-touch\` files MUST report \`${SCOPE_CONFLICT_SIGNAL}\` (NEVER silently skip or ship half-fixes); before incremental contracts, \`impl-lead\` runs an SSOT dependency back-scan on shared sources/fixtures and explicitly Overrides to expand \`write_scopes\`, or halts to ask the user only for extreme high-risk boundaries.`
+  }
+  const prefix = variant === 'startup'
+    ? `- SCOPE GOVERNANCE — HARD REDLINES VS. TEMPORARY \`no-touch\` & \`${SCOPE_CONFLICT_SIGNAL}\` ESCALATION (STRICT — orthogonal to full-repo gate/test baseline conflicts): `
+    : `- Scope governance — hard redlines vs. temporary \`no-touch\` & \`${SCOPE_CONFLICT_SIGNAL}\` escalation (STRICT — orthogonal to full-repo gate/test baseline conflicts): `
+  return prefix
+    + 'clearly separate unbreakable safety/discipline hard redlines (Lead permanently read-only on source/tests/deliverables, no user-message injection, no claiming pass without verification, no modifying `CONSTITUTION.md`, global `~/.veh/ve/`, or external repos) from historical/temporary scope guardrails (`no-touch` / inherited old `write_scopes`). '
+    + 'Temporary `no-touch` constrains Workers from overreaching, NOT `impl-lead` from correcting outdated boundaries in an incremental contract: complete fixes supersede inherited temporary `no-touch` (NEVER deliver half-fixes blaming an outdated `no-touch`). '
+    + `Workers encountering strongly coupled files outside \`write_scopes\` or inside \`no-touch\` MUST escalate \`${SCOPE_CONFLICT_SIGNAL}\` and NEVER silently skip; upon \`${SCOPE_CONFLICT_SIGNAL}\`, \`impl-lead\` has ONLY two legal actions: (1) issue an explicit Override in an incremental contract to lift outdated \`no-touch\` and expand \`write_scopes\` to finish the fix, or (2) halt and ask the user ONLY when touching extreme high-risk boundaries that cannot be unilaterally overridden (\`CONSTITUTION.md\`, external repos, or security/permission boundaries). `
+    + 'Before authoring any incremental contract (Milestone A or `task_contract_rework_r<k>.md`) that touches a shared source (`src/seeds/`, `review-protocol-ssot.ts`, schemas, or protocol templates), ALWAYS run a repo-wide SSOT dependency back-scan of all derived copies and snapshot fixtures to reconcile old `no-touch` conflicts up front.'
+}
+
+/**
  * Build the static 4-section `<system-reminder>` protocol template injected on
  * subsequent user/steer turns in finalized top-level `impl-lead` sessions.
  */
@@ -129,6 +156,7 @@ export function buildImplReworkReminderText(): string {
     '',
     '## 1. Write Scope',
     buildImplLeadWriteScopeRedline('rework'),
+    buildImplScopeGovernanceRedline('rework'),
     '- Anti-bypass discipline: NEVER self-investigate root causes, self-edit deliverables, or skip any step.',
     '',
     '## 2. Mandatory 5-Step Rework Sequence',
@@ -158,7 +186,7 @@ export function buildImplReworkReminderText(): string {
  */
 export function buildImplReworkReminderSummary(): string {
   return boundContextSummary(
-    `VE impl-lead rework protocol reminder (write scope, 5-step sequence, 3-Pass dual review, per-batch <= ${MAX_ROUNDS} rounds, ve_check_artifacts)`,
+    `VE impl-lead rework reminder (write scope, ${SCOPE_CONFLICT_SIGNAL}, 5-step, 3-Pass, <= ${MAX_ROUNDS} rounds/batch, ve_check_artifacts)`,
   )
 }
 
@@ -321,6 +349,26 @@ export const REVIEW_PROTOCOL_DOC_CHECKS = {
     },
   ] as readonly ReviewProtocolDocCheck[],
 
+  /** Bilingual scope-governance checks enforced across all Group B carriers. */
+  scopeGovernanceChecks: [
+    {
+      label: 'hard redlines vs. temporary no-touch and explicit Override',
+      pattern: /(?:硬红线[\s\S]{0,160}no-touch[\s\S]{0,360}Override|hard[\s\S]{0,80}redlines[\s\S]{0,160}no-touch[\s\S]{0,360}Override)/iu,
+    },
+    {
+      label: `${SCOPE_CONFLICT_SIGNAL} mandatory escalation and ban on silent skip / half-fixes`,
+      pattern: new RegExp(
+        `(?:${SCOPE_CONFLICT_PATTERN}[\\s\\S]{0,200}(?:静默跳过|半成品|silently skip|half-?fix)`
+        + `|(?:静默跳过|半成品|silently skip|half-?fix)[\\s\\S]{0,200}${SCOPE_CONFLICT_PATTERN})`,
+        'iu',
+      ),
+    },
+    {
+      label: 'pre-contract SSOT dependency back-scan on shared sources',
+      pattern: /(?:SSOT\s*依赖反查|SSOT\s+dependency\s+back-?scan)/iu,
+    },
+  ] as readonly ReviewProtocolDocCheck[],
+
   /** Group C: Repository root README carriers (high-level alignment + zero legacy terms). */
   groupCFiles: [
     'README.md',
@@ -338,6 +386,18 @@ export const REVIEW_PROTOCOL_DOC_CHECKS = {
     { label: 'unified external dual_review', pattern: /dual_review/u },
     { label: 'Milestone A dual blind review pre-gate', pattern: /(?:里程碑\s*A[\s\S]{0,30}双盲审|Milestone A[\s\S]{0,30}dual blind review)/u },
     { label: 've-impl-rework-reminder finalized gate', pattern: /ve-impl-rework-reminder/u },
+    {
+      label: `${SCOPE_CONFLICT_SIGNAL} escalation and temporary no-touch Override`,
+      pattern: new RegExp(
+        `(?:${SCOPE_CONFLICT_PATTERN}[\\s\\S]{0,240}(?:no-touch|Override)`
+        + `|(?:no-touch|Override)[\\s\\S]{0,240}${SCOPE_CONFLICT_PATTERN})`,
+        'iu',
+      ),
+    },
+    {
+      label: 'SSOT dependency back-scan',
+      pattern: /(?:SSOT\s*依赖反查|SSOT\s+dependency\s+back-?scan)/iu,
+    },
   ] as readonly ReviewProtocolDocCheck[],
 
   /** Core source files guarded against any regression of removed legacy terminology. */

@@ -237,6 +237,18 @@ describe('impl-rework-reminder', () => {
     expect(body).toContain('round === 3')
     expect(body).toContain('ve_check_artifacts')
     expect(VE_IMPL_REWORK_REMINDER_TEXT).not.toMatch(buildLegacyForbiddenTermsRegex())
+
+    // BUG_REPRO (2.36.0): scope governance, SCOPE_CONFLICT, SSOT dependency back-scan, and non-truncated summary <= 120 chars
+    expect(body).toContain('Scope governance (orthogonal to gate/test baseline conflicts)')
+    expect(body).toContain('temporary `no-touch` constrains Workers only')
+    expect(body).toContain('MUST report `SCOPE_CONFLICT` (NEVER silently skip or ship half-fixes)')
+    expect(body).toContain('SSOT dependency back-scan')
+    expect(body).toContain('explicitly Overrides to expand `write_scopes`')
+    if (msg.source.kind === 've-impl-rework-reminder') {
+      expect(msg.source.summary).toContain('SCOPE_CONFLICT')
+      expect(msg.source.summary.length).toBeLessThanOrEqual(120)
+      expect(msg.source.summary.endsWith('...')).toBe(false)
+    }
   })
 
   it('detects startup prompt marker across all text content blocks', () => {

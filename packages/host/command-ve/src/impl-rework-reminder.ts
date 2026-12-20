@@ -46,7 +46,7 @@ export const VE_IMPL_STARTUP_PROMPT_MARKER =
 /**
  * Static 4-section rework protocol reminder injected on subsequent user/steer
  * turns in finalized top-level `impl-lead` sessions via `prompt_context`
- * (protected by the 45% tail window and last-wins slot replacement).
+ * (with last-wins slot replacement).
  */
 export const VE_IMPL_REWORK_REMINDER_TEXT = buildImplReworkReminderText()
 

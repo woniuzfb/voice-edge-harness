@@ -38,6 +38,7 @@ import { formatNextExecutableCommands } from './next-commands.ts'
 import { sha256Hex } from './path-safety.ts'
 import {
   buildImplLeadWriteScopeRedline,
+  buildImplScopeGovernanceRedline,
   buildImplStartupConvergenceRedline,
   buildImplStartupWaitAgentRedline,
 } from './review-protocol-ssot.ts'
@@ -566,6 +567,7 @@ export async function executeVeCommand(
           buildImplStartupConvergenceRedline(),
           buildImplStartupWaitAgentRedline(),
           '- WRITE-WHITELIST VS. GATE/TEST SCOPE CONFLICT (NO USER ESCALATION): NEVER halt to ask the user, emit `HUMAN_DECISION_REQUIRED`, or present multiple-choice questions when a gate/test conflicts with the frozen write whitelist; resolve on the spot with targeted gates + baseline-delta verification + full in-whitelist closure and dual-review documentation of out-of-whitelist baseline status.',
+          buildImplScopeGovernanceRedline('startup'),
           '- SUBAGENT FAILURE REDLINE REMINDER (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION): whenever a monitored subagent call (`subagent`, `subagent_fork`, or `send_message`; `wait_agent` and `workflow` are excluded) fails synchronously or settles asynchronously with an error, the runtime injects a one-shot `<system-reminder>` at `agent/pre-step` without intercepting tools or counting thresholds; IMMEDIATELY halt in place, report current progress, completed stages, and the exact error details to the user, and NEVER retry, advance stages, forge downstream reports, or finalize.',
           '- STAGE 4 `ADOPT_A` / `ADOPT_B` CONFIRMED UNFIXED P2 MANDATORY RECORD & USER REPORT: whenever Stage 4 resolves as `ADOPT_A` or `ADOPT_B` with dual-review confirmed unfixed P2 findings, record every unfixed P2 (location, impact, unfixed rationale) in `04_compare_team_vs_degraded.md` and propagate them to Stage 6B (`06_finalize.md`, `/tmp/ve-report-<run_id>.md`, and your final user reply) so the user can decide whether to rework.',
           '- Final response work report `/tmp/` delivery (Stage 6B & post-finalize rework): whenever delivering your final response work report to the user, in addition to chat text and `.memory/` report artifacts, write the complete final response work report to a local `/tmp/` `.md` file (e.g., `/tmp/ve-report-<run_id>.md`) and include a clickable local file path link in your final reply (NEVER use `file://`).',

@@ -7,7 +7,7 @@ import SessionStore, { Session, SessionId, SessionLogOffset, SessionSeq } from '
 import SessionProjectionRegistry, { type ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as CommandVePlugin from '../src/index.ts'
-import { buildLegacyForbiddenTermsRegex } from '../src/review-protocol-ssot.ts'
+import { buildLegacyForbiddenTermsRegex, REVIEW_PROTOCOL_INVARIANTS } from '../src/review-protocol-ssot.ts'
 import {
   applyVeSessionRoleEvent,
   assignVeSessionRole,
@@ -532,5 +532,25 @@ describe('VE session-role projection & System Prompt runtime redline guard (Orac
     expect(implLead).not.toMatch(/without explicit human authorization/iu)
     expect(implLead).not.toMatch(/除非[^\n]{0,20}(?:人类|用户)[^\n]{0,12}授权/u)
     expect(implLead).not.toMatch(/即使获得人类[^\n]{0,12}授权/u)
+  })
+
+  it('BUG_REPRO (2.36.0): enforces hard redlines vs. temporary no-touch stratification, SCOPE_CONFLICT escalation, and pre-contract SSOT dependency back-scan in impl-lead redlines', () => {
+    expect(REVIEW_PROTOCOL_INVARIANTS.scopeConflictSignal).toBe('SCOPE_CONFLICT')
+
+    const implLead = buildVeRoleSystemPromptSection('impl-lead')
+    expect(implLead).toContain('Scope governance — hard redlines vs. temporary `no-touch` & `SCOPE_CONFLICT` escalation')
+    expect(implLead).toContain('orthogonal to full-repo gate/test baseline conflicts')
+    expect(implLead).toContain('complete fixes supersede inherited temporary `no-touch`')
+    expect(implLead).toContain('MUST escalate `SCOPE_CONFLICT` and NEVER silently skip')
+    expect(implLead).toContain('issue an explicit Override in an incremental contract to lift outdated `no-touch` and expand `write_scopes`')
+    expect(implLead).toContain('halt and ask the user ONLY when touching extreme high-risk boundaries that cannot be unilaterally overridden')
+    expect(implLead).toContain('repo-wide SSOT dependency back-scan')
+    expect(implLead).not.toMatch(buildLegacyForbiddenTermsRegex())
+
+    // Cross-role negative isolation: foreman and audit-lead MUST NOT inherit impl-lead's SCOPE_CONFLICT redline
+    const foreman = buildVeRoleSystemPromptSection('foreman')
+    const auditLead = buildVeRoleSystemPromptSection('audit-lead')
+    expect(foreman).not.toContain(REVIEW_PROTOCOL_INVARIANTS.scopeConflictSignal)
+    expect(auditLead).not.toContain(REVIEW_PROTOCOL_INVARIANTS.scopeConflictSignal)
   })
 })

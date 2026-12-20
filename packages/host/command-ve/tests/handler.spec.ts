@@ -2391,6 +2391,14 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain('NO total cap on independent user rework batches')
     expect(runImplText).toContain('increment `rework_batch` and reset `round` to `1`')
     expect(runImplText).toContain('never run round 4 in the same batch')
+
+    // 7. BUG_REPRO (2.36.0): /ve run impl injects scope governance redline
+    //    (hard redlines vs. temporary no-touch, SCOPE_CONFLICT, SSOT dependency back-scan)
+    expect(runImplText).toContain('SCOPE GOVERNANCE — HARD REDLINES VS. TEMPORARY `no-touch` & `SCOPE_CONFLICT` ESCALATION')
+    expect(runImplText).toContain('complete fixes supersede inherited temporary `no-touch`')
+    expect(runImplText).toContain('MUST escalate `SCOPE_CONFLICT` and NEVER silently skip')
+    expect(runImplText).toContain('issue an explicit Override in an incremental contract')
+    expect(runImplText).toContain('repo-wide SSOT dependency back-scan')
   })
 
   it('executes /ve close <draft_id> end-to-end without role writes or followup, hides closed draft from /ve status, and rejects terminal/invalid/attachment calls', async () => {

@@ -18,6 +18,7 @@ import {
   buildImplRolePass1Pass2Redline,
   buildImplRolePass3Redline,
   buildImplRolePostFinalizeReworkRedline,
+  buildImplScopeGovernanceRedline,
   buildRoleWaitAgentRedline,
   REVIEW_PROTOCOL_INVARIANTS,
 } from './review-protocol-ssot.ts'
@@ -275,6 +276,7 @@ const VE_ROLE_SYSTEM_PROMPT_SECTIONS: Readonly<Record<VeSessionRole, string>> = 
     buildImplRolePostFinalizeReworkRedline(),
     buildRoleWaitAgentRedline('Worker/reviewer/subagent'),
     '- Write-whitelist vs. gate/test scope conflict (STRICT — NO USER ESCALATION): NEVER halt to ask the user, write `HUMAN_DECISION_REQUIRED`, or present multiple-choice options because a test, lint, typecheck, or gate touches files outside the frozen write whitelist; resolve on the spot within protocol mechanisms via targeted gates + baseline-delta verification (confirming zero regressions inside the whitelist), closing all whitelisted defects to zero and recording out-of-whitelist pre-existing baseline status in dual-review and final reports.',
+    buildImplScopeGovernanceRedline('role'),
     '- Subagent failure redline reminder (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION): whenever a monitored subagent call (`subagent`, `subagent_fork`, or `send_message`; `wait_agent` and `workflow` are excluded) fails synchronously or settles asynchronously with an error, the runtime injects a one-shot `<system-reminder>` at `agent/pre-step` without intercepting tools or counting thresholds; IMMEDIATELY halt in place, report current progress, completed stages, and the exact error details to the user, and STRICTLY FORBID retrying, advancing stages, writing downstream reports, or finalizing.',
     '- NEVER modify global `~/.veh/ve/`, `CONSTITUTION.md`, or run unauthorized Git write operations.',
     '- Before advancing past each workflow stage, update `manifest.json` (`stage_gates` and `dual_reviews` with swapped-focus or verified Fail-Closed small-scope evidence) and pass read-only `ve_check_artifacts(run_id, stage)`; NEVER fabricate small-scope exemptions or skip swapped-focus blind review.',
