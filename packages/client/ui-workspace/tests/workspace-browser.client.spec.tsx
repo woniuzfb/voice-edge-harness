@@ -1694,7 +1694,7 @@ describe('WorkspaceBrowser', () => {
       summary('newest-5', 2),
       summary('target', 1, { displayTitle: 'Needle session' }),
     ])
-    const pending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
+    const pending = { ...workspaceState([]), phase: 'ready' as const, state: 'loading' as const }
     const b = mount({ useSessions: hook(sessions), useWorkspaces: hook(pending) })
     const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'needle' } })
@@ -1811,7 +1811,7 @@ describe('WorkspaceBrowser', () => {
 
   it('cancels a pending row reveal when a new search begins', () => {
     const sessions = sessionState([summary('target', 1, { displayTitle: 'Needle session' })])
-    const pending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
+    const pending = { ...workspaceState([]), phase: 'ready' as const, state: 'loading' as const }
     const b = mount({ useSessions: hook(sessions), useWorkspaces: hook(pending) })
     const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
     fireEvent.change(input, { target: { value: 'needle' } })
@@ -2984,5 +2984,121 @@ describe('Workspace tree grouping', () => {
     fireEvent.dragEnd(alpha)
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledOnce()
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledWith(wid('alpha'), wid('gamma'))
+  })
+
+  it('suppresses archived session leaks and Load more during cold-start workspace loading', async () => {
+    const sessions = sessionState([
+      summary('active-1', 4, { displayTitle: 'Needle active 1' }),
+      summary('active-2', 3, { displayTitle: 'Needle active 2' }),
+      summary('archived-1', 2, { displayTitle: 'Needle archived 1' }),
+      summary('archived-2', 1, { displayTitle: 'Needle archived 2' }),
+    ])
+    const coldPending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
+    const searchSessions = vi.fn(async () => ({
+      items: [
+        { sessionId: sid('active-1'), matchCount: 1, snippet: 'Needle active 1', matchRanges: [{ start: 0, end: 6 }] },
+        { sessionId: sid('active-2'), matchCount: 1, snippet: 'Needle active 2', matchRanges: [{ start: 0, end: 6 }] },
+      ],
+      hasMore: true,
+      nextCursor: 'cursor-page-2',
+    }))
+
+    const b = mount({
+      useSessions: hook(sessions),
+      useWorkspaces: hook(coldPending),
+      searchSessions,
+    })
+
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
+    fireEvent.change(input, { target: { value: 'needle' } })
+
+    // Remote search RPC still fires concurrently during cold-start workspace loading.
+    await waitFor(() => {
+      expect(searchSessions).toHaveBeenCalledTimes(1)
+    })
+
+    // While workspace metadata is cold-loading, archived sessions and Load more must NOT leak.
+    expect(screen.queryAllByRole('treeitem')).toHaveLength(0)
+    expect(screen.queryByText('Needle archived 1')).toBeNull()
+    expect(screen.queryByText('Needle archived 2')).toBeNull()
+    expect(screen.queryByRole('button', { name: '加载更多结果' })).toBeNull()
+    expect(screen.queryByText('无匹配会话')).toBeNull()
+    expect(screen.getByRole('status', { name: '正在搜索会话历史…' })).toBeTruthy()
+
+    // Once workspaces finish loading with authoritative archivedSessionIds, only the 2 active sessions render.
+    rerender(b, {
+      useWorkspaces: hook(workspaceState(
+        [workspace('alpha', ['active-1', 'active-2', 'archived-1', 'archived-2'])],
+        [sid('archived-1'), sid('archived-2')],
+      )),
+    })
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('treeitem')).toHaveLength(2)
+    })
+    expect(screen.getByText('Needle active 1')).toBeTruthy()
+    expect(screen.getByText('Needle active 2')).toBeTruthy()
+    expect(screen.queryByText('Needle archived 1')).toBeNull()
+    expect(screen.queryByText('Needle archived 2')).toBeNull()
+    expect(screen.getByRole('button', { name: '加载更多结果' })).toBeTruthy()
+  })
+
+  it('suppresses search.hasMore during cold-start loading and unblocks search on workspace error state', async () => {
+    const sessions = sessionState([
+      summary('active-1', 4, { displayTitle: 'Needle active 1' }),
+      summary('active-2', 3, { displayTitle: 'Needle active 2' }),
+    ])
+    const coldPending = { ...workspaceState([]), phase: 'pending' as const, state: 'loading' as const }
+    const searchSessions = vi.fn(async () => ({
+      items: [
+        { sessionId: sid('active-1'), matchCount: 1, snippet: 'Needle active 1', matchRanges: [{ start: 0, end: 6 }] },
+        { sessionId: sid('active-2'), matchCount: 1, snippet: 'Needle active 2', matchRanges: [{ start: 0, end: 6 }] },
+      ],
+      hasMore: true,
+    }))
+
+    const b = mount({
+      useSessions: hook(sessions),
+      useWorkspaces: hook(coldPending),
+      searchSessions,
+    })
+
+    const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话')
+    fireEvent.change(input, { target: { value: 'needle' } })
+
+    await waitFor(() => {
+      expect(searchSessions).toHaveBeenCalledTimes(1)
+    })
+
+    // (a) Cold-start loading suppresses the search.hasMore banner when nextCursor is undefined.
+    expect(screen.queryAllByRole('treeitem')).toHaveLength(0)
+    expect(screen.queryByText(/仅显示前 .* 条结果/)).toBeNull()
+    expect(screen.getByRole('status', { name: '正在搜索会话历史…' })).toBeTruthy()
+
+    // (b) Non-loading error state (phase: 'pending', state: 'error') must NOT block search on the loading skeleton.
+    rerender(b, {
+      useWorkspaces: hook({
+        ...workspaceState([]),
+        phase: 'pending' as const,
+        state: 'error' as const,
+      }),
+    })
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('treeitem')).toHaveLength(2)
+    })
+    expect(screen.queryByRole('status', { name: '正在搜索会话历史…' })).toBeNull()
+    expect(screen.getByText('Needle active 1')).toBeTruthy()
+    expect(screen.getByText('Needle active 2')).toBeTruthy()
+
+    // Once workspaces transition to ready, the search.hasMore banner renders alongside results.
+    rerender(b, {
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['active-1', 'active-2'])])),
+    })
+
+    await waitFor(() => {
+      expect(screen.getByText(/仅显示前 .* 条结果/)).toBeTruthy()
+    })
+    expect(screen.getAllByRole('treeitem')).toHaveLength(2)
   })
 })

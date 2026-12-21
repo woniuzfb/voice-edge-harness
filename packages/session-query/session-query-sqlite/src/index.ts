@@ -181,6 +181,7 @@ interface PersistenceBinding {
 interface ReconcileResult {
   persistenceBinding: PersistenceBinding
   indexing?: SessionSearchIndexingProgress
+  stalePersistedIds?: readonly SessionId[]
 }
 
 interface IndexedPersistedRow {
@@ -359,7 +360,13 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
         ? 0
         : decodeCursor(normalized.cursor, this._instance, 'sessions', fingerprint, generation)
       const compiled = normalized.queryMode === 'terms' ? compileTermsQuery(normalized.query) : undefined
-      const rows = this._querySessions(normalized, compiled, offset, reconciled.persistenceBinding)
+      const rows = this._querySessions(
+        normalized,
+        compiled,
+        offset,
+        reconciled.persistenceBinding,
+        reconciled.stalePersistedIds,
+      )
       if (reconciled.indexing !== undefined) {
         return {
           items: rows.slice(0, normalized.limit).map(row => this._sessionHit(row, compiled)),
@@ -605,10 +612,12 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       )
       let persisted = new Map<SessionId, ObservedPersistedSession>()
       let pausedIndexing: SessionSearchIndexingProgress | undefined
+      let canReuseIndexed = true
+      const committedPersistedIds = new Set<SessionId>()
 
       if (persistence !== undefined) {
         try {
-          const canReuseIndexed = this._lastPersistenceIdentity === undefined
+          canReuseIndexed = this._lastPersistenceIdentity === undefined
             || this._lastPersistenceIdentity === persistenceBinding.identity
           const listOptions = signal === undefined ? undefined : { signal }
           const before = await persistence.list(listOptions)
@@ -666,6 +675,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
                 this._commitPersistedBatch(loadedBatch, nextMainGeneration)
                 incrementalWrites = true
                 for (const entry of loadedBatch) {
+                  committedPersistedIds.add(entry.header.id)
                   persistedById.set(entry.header.id, {
                     id: entry.header.id,
                     revision: entry.revision,
@@ -737,6 +747,23 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
         liveChanges.push(this._observeLive(session, fingerprint))
       }
       if (pausedIndexing === undefined && !sameSessionIds(initiallyLive, liveIds)) continue
+
+      let stalePersistedIds: SessionId[] | undefined
+      if (pausedIndexing !== undefined) {
+        const stale: SessionId[] = []
+        for (const [id, row] of persistedById) {
+          if (liveIds.has(id)) continue
+          const current = persisted.get(id)
+          if (
+            current === undefined
+            || (!canReuseIndexed && !committedPersistedIds.has(id))
+            || current.revision !== row.revision
+          ) {
+            stale.push(id)
+          }
+        }
+        if (stale.length > 0) stalePersistedIds = stale
+      }
 
       // Never run persistentDeletes when an incremental cold build paused mid-pass.
       const persistentChanges = persistenceBinding.service === undefined
@@ -825,6 +852,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       return {
         persistenceBinding,
         ...(pausedIndexing === undefined ? {} : { indexing: pausedIndexing }),
+        ...(stalePersistedIds === undefined ? {} : { stalePersistedIds }),
       }
     }
 
@@ -1026,12 +1054,14 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     compiled: CompiledTermsQuery | undefined,
     offset: number,
     persistenceBinding: PersistenceBinding,
+    stalePersistedIds?: readonly SessionId[],
   ): SearchRow[] {
     const db = this._requireDb()
     const { allowedIds, remainingFilters } = splitAllowedIdFilters(request.sessionFilters)
     if (allowedIds !== undefined && allowedIds.length === 0) return []
 
     const useAllowedTable = allowedIds !== undefined
+    const useStaleTable = stalePersistedIds !== undefined && stalePersistedIds.length > 0
     const effectiveSessionFilters = useAllowedTable ? remainingFilters : request.sessionFilters
     const sessionWhere = buildSessionWhere(effectiveSessionFilters)
     const eventWhere = buildEventWhere(request.eventFilters)
@@ -1047,7 +1077,7 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
     const where = [sessionWhere.sql, eventWhere.sql, phrasePredicateSql].filter(Boolean).join(' AND ')
     const isTerms = compiled !== undefined
     const deferText = isTerms && compiled.phrases.length === 0
-    const selected = selectedDocumentsSql(isTerms, useAllowedTable, deferText)
+    const selected = selectedDocumentsSql(isTerms, useAllowedTable, deferText, useStaleTable)
     const orderKey = isTerms
       ? 'bm25_score ASC, document_length ASC, time DESC'
       : 'match_count DESC, document_length ASC, time DESC'
@@ -1117,20 +1147,36 @@ export class SqliteSessionQueryEngine extends SessionQueryEngine {
       LIMIT ? OFFSET ?
     `
 
-    if (!useAllowedTable) {
+    if (!useAllowedTable && !useStaleTable) {
       return db.prepare(sql).all(...bindings).map(toSearchRow)
     }
 
-    db.exec('DROP TABLE IF EXISTS temp.allowed_sessions')
+    if (useAllowedTable) db.exec('DROP TABLE IF EXISTS temp.allowed_sessions')
+    if (useStaleTable) db.exec('DROP TABLE IF EXISTS temp.stale_persisted_sessions')
     try {
-      db.exec('CREATE TEMP TABLE allowed_sessions (session_id TEXT PRIMARY KEY) WITHOUT ROWID')
-      populateAllowedSessions(db, allowedIds)
+      if (useAllowedTable) {
+        db.exec('CREATE TEMP TABLE allowed_sessions (session_id TEXT PRIMARY KEY) WITHOUT ROWID')
+        populateSessionIdTable(db, 'temp.allowed_sessions', allowedIds)
+      }
+      if (useStaleTable) {
+        db.exec('CREATE TEMP TABLE stale_persisted_sessions (session_id TEXT PRIMARY KEY) WITHOUT ROWID')
+        populateSessionIdTable(db, 'temp.stale_persisted_sessions', stalePersistedIds)
+      }
       return db.prepare(sql).all(...bindings).map(toSearchRow)
     } finally {
-      try {
-        db.exec('DROP TABLE IF EXISTS temp.allowed_sessions')
-      } catch {
-        // Best-effort temp table cleanup.
+      if (useAllowedTable) {
+        try {
+          db.exec('DROP TABLE IF EXISTS temp.allowed_sessions')
+        } catch {
+          // Best-effort temp table cleanup.
+        }
+      }
+      if (useStaleTable) {
+        try {
+          db.exec('DROP TABLE IF EXISTS temp.stale_persisted_sessions')
+        } catch {
+          // Best-effort temp table cleanup.
+        }
       }
     }
   }
@@ -1311,16 +1357,20 @@ function splitAllowedIdFilters(
   }
 }
 
-function populateAllowedSessions(db: DatabaseSync, allowedIds: readonly string[]): void {
-  const insert = db.prepare('INSERT OR IGNORE INTO temp.allowed_sessions (session_id) VALUES (?)')
+function populateSessionIdTable(
+  db: DatabaseSync,
+  table: 'temp.allowed_sessions' | 'temp.stale_persisted_sessions',
+  sessionIds: readonly string[],
+): void {
+  const insert = db.prepare(`INSERT OR IGNORE INTO ${table} (session_id) VALUES (?)`)
   let began = false
   try {
     db.exec('BEGIN')
     began = true
-    for (let i = 0; i < allowedIds.length; i += ALLOWED_SESSIONS_BATCH_SIZE) {
-      const end = Math.min(allowedIds.length, i + ALLOWED_SESSIONS_BATCH_SIZE)
+    for (let i = 0; i < sessionIds.length; i += ALLOWED_SESSIONS_BATCH_SIZE) {
+      const end = Math.min(sessionIds.length, i + ALLOWED_SESSIONS_BATCH_SIZE)
       for (let j = i; j < end; j += 1) {
-        insert.run(allowedIds[j] ?? '')
+        insert.run(sessionIds[j] ?? '')
       }
     }
     db.exec('COMMIT')
@@ -1379,12 +1429,16 @@ function selectedDocumentsSql(
   isTerms: boolean,
   joinAllowedSessions: boolean,
   deferText = false,
+  excludeStalePersisted = false,
 ): { sql: string } {
   const persistedAllowedJoin = joinAllowedSessions
     ? 'INNER JOIN temp.allowed_sessions AS allowed_p ON allowed_p.session_id = pd.session_id'
     : ''
   const liveAllowedJoin = joinAllowedSessions
     ? 'INNER JOIN temp.allowed_sessions AS allowed_l ON allowed_l.session_id = ld.session_id'
+    : ''
+  const stalePersistedPredicate = excludeStalePersisted
+    ? 'AND NOT EXISTS (SELECT 1 FROM temp.stale_persisted_sessions AS sp WHERE sp.session_id = pd.session_id)'
     : ''
 
   if (isTerms) {
@@ -1418,6 +1472,7 @@ function selectedDocumentsSql(
         WHERE persisted_docs MATCH ?
           AND ? = 1
           AND NOT EXISTS (SELECT 1 FROM temp.live_sessions AS ls WHERE ls.id = pd.session_id)
+          ${stalePersistedPredicate}
         UNION ALL
         SELECT
           ld.session_id AS session_id,
@@ -1478,6 +1533,7 @@ function selectedDocumentsSql(
       WHERE persisted_docs MATCH ?
         AND ? = 1
         AND NOT EXISTS (SELECT 1 FROM temp.live_sessions AS ls WHERE ls.id = pd.session_id)
+        ${stalePersistedPredicate}
       UNION ALL
       SELECT
         ld.session_id AS session_id,

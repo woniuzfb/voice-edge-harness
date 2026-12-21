@@ -2513,4 +2513,133 @@ describe('SQLite Schema v10, CJK terms, locking, tombstones, and incremental col
     await assertPagedOrder('terms', 'persisted')
     await assertPagedOrder('phrase', 'persisted')
   })
+
+  it('excludes stale persisted revisions during cold-start budget pause across terms, phrase, and allowedIds', async () => {
+    const dbPath = await temporaryPath('cold-stale-revisions.sqlite')
+    const staleA = header('stale-a', 100)
+    const staleB = header('stale-b', 101)
+    const freshC = header('fresh-c', 102)
+    const freshD = header('fresh-d', 103)
+    const deletedE = header('deleted-e', 99)
+
+    TestPersistence.reset([
+      { meta: staleA, events: messageEvents('alpha-needle old-a', 100) },
+      { meta: staleB, events: messageEvents('alpha-needle old-b', 101) },
+      { meta: freshC, events: messageEvents('alpha-needle keep-c', 102) },
+      { meta: freshD, events: messageEvents('alpha-needle keep-d', 103) },
+      { meta: deletedE, events: messageEvents('alpha-needle deleted-e', 99) },
+    ])
+
+    // Step 1: Build an on-disk SQLite index containing all 5 initial matches.
+    const ctx1 = await liveContext({ path: dbPath, openAt: 'startup', defaultLimit: 20, maxLimit: 100 })
+    await ctx1.plugin(TestPersistence)
+    const initial = await ctx1.sessionQuery.searchSessions({ query: 'alpha-needle', queryMode: 'terms', limit: 20 })
+    expect(initial.items.map(item => item.header.id).sort()).toEqual(
+      [deletedE.id, freshC.id, freshD.id, staleA.id, staleB.id].sort(),
+    )
+    await ctx1.fiber.dispose()
+
+    // Step 2: Update staleA/staleB to remove `alpha-needle` (keeping their older createdAt),
+    // delete deletedE from persistence, and add 56 newer filler sessions so staleA/staleB sort
+    // past the first 1.5s budget pause.
+    TestPersistence.set({ meta: staleA, events: messageEvents('replaced-content-a', 100) })
+    TestPersistence.set({ meta: staleB, events: messageEvents('replaced-content-b', 101) })
+    TestPersistence.entries.delete(deletedE.id)
+    TestPersistence.revisions.delete(deletedE.id)
+    for (let i = 0; i < 56; i += 1) {
+      TestPersistence.set({
+        meta: header(`filler-${String(i).padStart(3, '0')}`, 1_000 + i),
+        events: messageEvents(`unrelated-body-${i}`, 1_000 + i),
+      })
+    }
+
+    // Step 3: Cold start with openAt: 'first-search' and trigger 1.5s budget pause.
+    const ctx2 = await liveContext({ path: dbPath, openAt: 'first-search', defaultLimit: 20, maxLimit: 100 })
+    const firstPersistence = await ctx2.plugin(TestPersistence)
+
+    const largeAllowedIds: SessionIdType[] = [
+      staleA.id,
+      staleB.id,
+      freshC.id,
+      freshD.id,
+      ...Array.from({ length: 505 }, (_, i) => SessionId(`extra-allowed-${i}`)),
+    ]
+
+    const runPausedSearch = async (request: SessionSearchRequest) => {
+      let nowCalls = 0
+      const baseNow = Date.now()
+      const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
+        nowCalls += 1
+        return nowCalls <= 5 ? baseNow : baseNow + 2_000
+      })
+      try {
+        return await ctx2.sessionQuery.searchSessions(request)
+      } finally {
+        nowSpy.mockRestore()
+      }
+    }
+
+    const expectedFresh = [freshC.id, freshD.id].sort()
+
+    // Terms mode (Web UI production path) without allowedIds
+    const pausedTerms = await runPausedSearch({ query: 'alpha-needle', queryMode: 'terms', limit: 20 })
+    expect(pausedTerms.indexing).toBeDefined()
+    expect(pausedTerms.items.map(item => item.header.id).sort()).toEqual(expectedFresh)
+
+    // Phrase mode without allowedIds
+    const pausedPhrase = await runPausedSearch({ query: 'alpha-needle', queryMode: 'phrase', limit: 20 })
+    expect(pausedPhrase.indexing).toBeDefined()
+    expect(pausedPhrase.items.map(item => item.header.id).sort()).toEqual(expectedFresh)
+
+    // Terms mode WITH large allowedIds (> 500, exercising both temp.allowed_sessions and temp.stale_persisted_sessions)
+    const pausedTermsAllowed = await runPausedSearch({
+      query: 'alpha-needle',
+      queryMode: 'terms',
+      limit: 20,
+      sessionFilters: [{ kind: 'id', values: largeAllowedIds }],
+    })
+    expect(pausedTermsAllowed.indexing).toBeDefined()
+    expect(pausedTermsAllowed.items.map(item => item.header.id).sort()).toEqual(expectedFresh)
+
+    // Phrase mode WITH large allowedIds
+    const pausedPhraseAllowed = await runPausedSearch({
+      query: 'alpha-needle',
+      queryMode: 'phrase',
+      limit: 20,
+      sessionFilters: [{ kind: 'id', values: largeAllowedIds }],
+    })
+    expect(pausedPhraseAllowed.indexing).toBeDefined()
+    expect(pausedPhraseAllowed.items.map(item => item.header.id).sort()).toEqual(expectedFresh)
+
+    // Step 4: Finish full indexing and confirm exact same 2 results (zero 4 -> 2 shrink).
+    const complete = await ctx2.sessionQuery.searchSessions({ query: 'alpha-needle', queryMode: 'terms', limit: 20 })
+    expect(complete.indexing).toBeUndefined()
+    expect(complete.items.map(item => item.header.id).sort()).toEqual(expectedFresh)
+
+    // Step 5: Verify live-session guard (liveIds.has(id)) and persistence-replacement (!canReuseIndexed)
+    // during a budget pause: a live session sharing an indexed id is preserved, a high-createdAt
+    // persisted session re-committed in the first batch (!committedPersistedIds.has(id) false) is
+    // kept, and un-reindexed rows from the replaced persistence instance (freshD) are excluded.
+    const freshNewest = header('fresh-newest', 2_000)
+    TestPersistence.set({ meta: freshNewest, events: messageEvents('alpha-needle fresh-newest', 2_000) })
+    const seededBeforeReplace = await ctx2.sessionQuery.searchSessions({
+      query: 'alpha-needle',
+      queryMode: 'terms',
+      limit: 20,
+    })
+    expect(seededBeforeReplace.indexing).toBeUndefined()
+    expect(seededBeforeReplace.items.map(item => item.header.id)).toEqual([freshNewest.id, freshD.id, freshC.id])
+
+    ctx2.sessions.create(freshC.id, { seed: messageEvents('alpha-needle live-override-c', 102), meta: { createdAt: 102 } })
+    await firstPersistence.dispose()
+    const replacementPersistence = await ctx2.plugin(TestPersistence)
+    const pausedReplacement = await runPausedSearch({ query: 'alpha-needle', queryMode: 'terms', limit: 20 })
+    expect(pausedReplacement.indexing).toBeDefined()
+    // freshNewest (createdAt 2000) is re-committed in the first batch before the 1.5s budget pause;
+    // freshC is live (kept via temp.live_docs); freshD has not yet been re-indexed under the new
+    // persistence binding (!canReuseIndexed && !committedPersistedIds.has(freshD.id)) so it is excluded.
+    expect(pausedReplacement.items.map(item => item.header.id)).toEqual([freshNewest.id, freshC.id])
+    await replacementPersistence.dispose()
+    await ctx2.fiber.dispose()
+  })
 })

@@ -852,6 +852,7 @@ function SearchResults({
   query,
   remote,
   resultLimit,
+  workspaceLoading = false,
   usePanelInfo,
   useSessionAccess,
   t,
@@ -876,6 +877,8 @@ function SearchResults({
   query: string
   remote: RemoteSearchState
   resultLimit: number
+  /** True during cold-start workspace loading before authoritative archived/workspace membership arrives. */
+  workspaceLoading?: boolean
 }) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const list = useSessions(s => s)
@@ -901,7 +904,8 @@ function SearchResults({
     ),
     [list, workspaces, query, archivedSessionIds, archivedFilter, statuses, currentRemote, effectiveLimit, workspaceId, sourceKind],
   )
-  const pending = currentRemote.status === 'loading'
+  const pending = workspaceLoading || currentRemote.status === 'loading'
+  const visibleItems = workspaceLoading ? [] : results.items
   const loadingMore = currentRemote.status === 'loadingMore'
   const indexing = currentRemote.indexing
   const currentId = panelActive
@@ -944,7 +948,7 @@ function SearchResults({
       </div>
       <div className={css.list}>
         <div className={css.searchTree} role="tree" aria-label={t('search.results.aria')}>
-          {results.items.map(result => (
+          {visibleItems.map(result => (
             <SearchResultItem
               key={result.id}
               result={result}
@@ -961,7 +965,7 @@ function SearchResults({
           /* Two skeleton rows on an empty list, one when local matches already
              show and only the content hits are outstanding. */
           <div role="status" aria-label={t('search.pending')}>
-            {(results.items.length === 0 ? [0, 1] : [0]).map(i => (
+            {(visibleItems.length === 0 ? [0, 1] : [0]).map(i => (
               <div key={i} className={css.skeletonRow} aria-hidden="true">
                 <span className={css.skeletonDot} />
                 <span className={css.skeletonBars}>
@@ -980,10 +984,10 @@ function SearchResults({
             })}
           </div>
         )}
-        {!pending && indexing === undefined && results.items.length === 0 && (
+        {!pending && indexing === undefined && visibleItems.length === 0 && (
           <div className={css.empty}>{t('search.noMatches')}</div>
         )}
-        {indexing === undefined && currentRemote.nextCursor !== undefined && (
+        {!workspaceLoading && indexing === undefined && currentRemote.nextCursor !== undefined && (
           <button
             type="button"
             className={css.searchLoadMore}
@@ -993,7 +997,7 @@ function SearchResults({
             {loadingMore ? t('search.loadingMore') : t('search.loadMore')}
           </button>
         )}
-        {indexing === undefined && currentRemote.nextCursor === undefined && results.hasMore && (
+        {!workspaceLoading && indexing === undefined && currentRemote.nextCursor === undefined && results.hasMore && (
           <div className={css.searchStatus}>
             {t('search.hasMore', { n: resultLimit })}
           </div>
@@ -1089,6 +1093,7 @@ export function WorkspaceBrowser({
   }
   const leaveArchivedOnly = (): void => { actions.setArchivedFilter('default') }
   const workspaceReady = workspacePhase === 'ready' && workspaceStreamState !== 'loading'
+  const workspaceColdLoading = workspacePhase !== 'ready' && workspaceStreamState === 'loading'
   const mainSessionId = Object.values(list.byId)
     .find(session => (session.retainedBy.mainView ?? 0) > 0)?.id
   const currentBlank = mainSessionId !== undefined && list.byId[mainSessionId]?.blank === true
@@ -1589,6 +1594,7 @@ export function WorkspaceBrowser({
               query={normalizedQuery}
               remote={remoteSearch}
               resultLimit={searchResultLimit}
+              workspaceLoading={workspaceColdLoading}
               t={t}
             />
           )
