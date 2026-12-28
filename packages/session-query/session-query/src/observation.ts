@@ -89,6 +89,7 @@ interface PreparedEntry {
  */
 export class SessionObservationReader {
   private readonly cache = new Map<SessionId, PreparedEntry>()
+  private readonly ephemeralObservations = new Map<SessionId, Session>()
 
   /**
    * @param ctx - context carrying Session and optional persistence/projection services.
@@ -98,6 +99,28 @@ export class SessionObservationReader {
     private readonly ctx: Context,
     private readonly cacheCapacity: number = SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE,
   ) {}
+
+  /**
+   * Register a detached read-only Session for in-memory point observation.
+   * @param session - detached read-only Session snapshot.
+   * @returns idempotent disposer that unregisters this Session when still active.
+   */
+  registerEphemeralObservation(session: Session): () => void {
+    this.ephemeralObservations.set(session.id, session)
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      if (this.ephemeralObservations.get(session.id) === session) {
+        this.ephemeralObservations.delete(session.id)
+      }
+    }
+  }
+
+  /** Clear all registered in-memory ephemeral observations. */
+  dispose(): void {
+    this.ephemeralObservations.clear()
+  }
 
   /**
    * Read domain-owned state from a live or prepared Session without publishing it.
@@ -142,6 +165,10 @@ export class SessionObservationReader {
       if (allowLive) {
         const live = this.ctx.sessions.get(sessionId)
         if (live !== undefined) return { observation: this.live(live, projectionMode), session: live }
+      }
+      const ephemeral = this.ephemeralObservations.get(sessionId)
+      if (ephemeral !== undefined) {
+        return { observation: this.ephemeral(ephemeral, projectionMode), session: ephemeral }
       }
       const persistence = this.ctx.get('sessionPersistence')
       if (persistence === undefined) throw notFound(sessionId)
@@ -357,6 +384,45 @@ export class SessionObservationReader {
           return materialized
         },
         cursor: seq === 0 ? -1 : SessionSeq(seq - 1),
+        ...projections === undefined ? {} : { projections },
+        retain: () => {
+          if (disposed) throw new Error(`session observation "${session.id}" is disposed`)
+          return lease()
+        },
+        [Symbol.dispose]: () => { disposed = true },
+      }
+    }
+    return lease()
+  }
+
+  private ephemeral(
+    session: Session,
+    projectionMode: NonNullable<SessionObservationOptions['projectionMode']>,
+  ): SessionObservation {
+    const seq = session.seq
+    // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+    const events = Object.freeze(session.snapshotEvents(SessionLogOffset(0), seq))
+    let projections: ProjectionSnapshot | undefined
+    try {
+      projections = projectionMode === 'none'
+        ? undefined
+        : this.ctx.get('sessionProjections')?.hydrate(session, {}, events, SessionLogOffset(0))
+    } catch (error: unknown) {
+      throw new SessionQueryError(
+        `failed to project session "${session.id}": ${errorMessage(error)}`,
+        'SESSION_QUERY_CORRUPT_SESSION',
+        { cause: error },
+      )
+    }
+    const cursor = events.at(-1)?.seq ?? -1
+    const lease = (): SessionObservation => {
+      let disposed = false
+      return {
+        source: 'prepared',
+        header: session.header,
+        inheritedEventCount: session.inheritedEventCount,
+        events,
+        cursor,
         ...projections === undefined ? {} : { projections },
         retain: () => {
           if (disposed) throw new Error(`session observation "${session.id}" is disposed`)

@@ -148,6 +148,8 @@ function mount(
     entryActions?: boolean
     /** Isolate header capability checks from the composer's required layout observers. */
     headerOnly?: boolean
+    /** Forwarded into `ConversationContent` to hide the composer toolbar model selector. */
+    hideModelSelector?: boolean
   } = {},
 ) {
   const sessionId = 'sessionId' in options ? options.sessionId : SID
@@ -201,6 +203,7 @@ function mount(
   const useConversationViews: SessionSlotProps['useConversationViews'] = selector => selector(viewTabs)
   /** Owner share handed to the two composer tool-row seats, per render. */
   const seatOwners: { key: string; owner: unknown }[] = []
+  const composerBarOwners: ComposerBarOwnerProps[] = []
   let pickerOwner: unknown
   const frameOwners: HeroFrameOwnerProps[] = []
   let actionsOwner: ConversationViewActionsOwnerProps | undefined
@@ -294,6 +297,7 @@ function mount(
       // The real entry, mounted the way the outlet composes it: standard kit
       // (shared with the root's props below) + this entry's inject + owner.
       const bar = owner as ComposerBarOwnerProps
+      composerBarOwners.push(bar)
       return (
         <InputBar
           sessionId={SID}
@@ -385,7 +389,15 @@ function mount(
     )) as ConversationContentProps['useFactorySlot']
     return (
       <FactoryViewsTestContext.Provider value={common}>
-        <ConversationContent {...({ ...common, ...runtimeProps, ...input, useFactorySlot })} />
+        <ConversationContent
+          {...({
+            ...common,
+            ...runtimeProps,
+            ...input,
+            ...(options.hideModelSelector === true ? { hideModelSelector: true } : {}),
+            useFactorySlot,
+          })}
+        />
       </FactoryViewsTestContext.Provider>
     )
   }) as ConversationSlotProps['renderFactorySlot']
@@ -409,7 +421,8 @@ function mount(
   const props: ConversationSlotProps = { ...runtimeProps, renderSlot, renderFactorySlot }
   const view = render(<ConversationMainPanel {...props} />)
   return {
-    view, store, wiring, sink, retargetWorkspace, session, conversation, slotCalls, headerFactory, lineageOwners, seatOwners, open,
+    view, store, wiring, sink, retargetWorkspace, session, conversation, slotCalls, headerFactory,
+    lineageOwners, seatOwners, composerBarOwners, open,
     pickerOwner: () => pickerOwner,
     frameOwner: () => frameOwners.at(-1),
     setPinned,
@@ -1096,5 +1109,19 @@ describe('ConversationRoot resident composer', () => {
     expect(b.view.getByTestId('view-chat')).toBeTruthy()
     expect(b.view.container.querySelector('header')).not.toBeNull()
     expect(b.slotCalls).toContain('conversation.session.header')
+  })
+
+  it('forwards hideModelSelector to conversation.composer.bar only when true and omits conversation.input.model', () => {
+    const shown = mount(sessionSnapshotOf())
+    const shownBarOwner = shown.composerBarOwners.at(-1)
+    expect(shownBarOwner).toBeDefined()
+    expect('hideModelSelector' in (shownBarOwner ?? {})).toBe(false)
+    expect(shown.seatOwners.some(entry => entry.key === 'conversation.input.model')).toBe(true)
+    cleanup()
+
+    const hidden = mount(sessionSnapshotOf(), undefined, undefined, { hideModelSelector: true })
+    const hiddenBarOwner = hidden.composerBarOwners.at(-1)
+    expect(hiddenBarOwner?.hideModelSelector).toBe(true)
+    expect(hidden.seatOwners.some(entry => entry.key === 'conversation.input.model')).toBe(false)
   })
 })

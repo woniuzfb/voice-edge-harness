@@ -116,6 +116,7 @@ interface BenchOptions {
   commandMenuOpen?: boolean
   busyEnter?: 'queue' | 'steer'
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
+  hideModelSelector?: boolean
 }
 
 /** One pending queue row (the runtime snapshot shape, as the dock tests build it). */
@@ -241,6 +242,7 @@ function bench(over?: BenchOptions) {
     ...(over?.onRequestWorkspace !== undefined ? { onRequestWorkspace: over.onRequestWorkspace } : {}),
     ...(over?.placeholder !== undefined ? { placeholder: over.placeholder } : {}),
     ...(over?.accessory !== undefined ? { accessory: over.accessory } : {}),
+    ...(over?.hideModelSelector !== undefined ? { hideModelSelector: over.hideModelSelector } : {}),
   }
   const view = render(<InputBar {...props} />)
   const textarea = view.container.querySelector<HTMLDivElement>('[data-composer-input]')!
@@ -2253,4 +2255,17 @@ it('places context usage below the composer and hides it until the activity clos
   fireEvent.click(view.getByRole('button', { name: '上下文已用 25%' }))
   expect(view.getByRole('dialog', { name: '上下文已用' })).toBeTruthy()
   expect(view.getByRole('button', { name: '发送消息' })).toBeTruthy()
+})
+
+it('renders conversation.input.model by default and omits it when hideModelSelector is true', () => {
+  const shown = bench({ modelEntry: <button type="button">model choice</button> })
+  expect(shown.slotCalls.map(call => call.key)).toContain('conversation.input.model')
+  expect(shown.view.getByRole('button', { name: 'model choice' })).toBeTruthy()
+  cleanup()
+
+  const hidden = bench({ hideModelSelector: true, modelEntry: <button type="button">model choice</button> })
+  expect(hidden.slotCalls.map(call => call.key)).not.toContain('conversation.input.model')
+  expect(hidden.view.queryByRole('button', { name: 'model choice' })).toBeNull()
+  expect(hidden.view.getByRole('textbox')).toBeTruthy()
+  expect(hidden.view.getByRole('button', { name: '发送消息' })).toBeTruthy()
 })

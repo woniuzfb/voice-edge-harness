@@ -43,6 +43,8 @@ export interface SessionReference extends Disposable {
 export interface SessionRetainOptions {
   readonly source: SessionReferenceSource
   readonly signal?: AbortSignal | undefined
+  /** When true, permit retaining a known SessionId that is not listed in the Host catalog. */
+  readonly allowUnlisted?: boolean | undefined
 }
 
 /** Local ownership counts, independent of catalog membership and never persisted. */

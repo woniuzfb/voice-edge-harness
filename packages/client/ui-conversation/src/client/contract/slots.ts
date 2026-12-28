@@ -558,6 +558,8 @@ export interface ComposerBarOwnerProps {
   placeholder?: string
   /** Optional content rendered above the composer surface. */
   accessory?: ReactNode
+  /** Omit the composer toolbar model selector slot when the host owns a fixed route. */
+  readonly hideModelSelector?: boolean
 }
 
 /** One composer's entry in the document-level paste route. */
@@ -683,6 +685,8 @@ export interface ConversationContentInputProps {
   variant: 'main' | 'embedded'
   phase: 'settling' | 'hero' | 'active'
   hero: boolean
+  /** Omit the composer toolbar model selector slot when the host owns a fixed route. */
+  readonly hideModelSelector?: boolean
 }
 
 /** Values passed from shared content to its occurrence-selected width controls. */

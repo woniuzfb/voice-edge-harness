@@ -233,6 +233,7 @@ export class ApiSessionList implements ListActivityEvaluator {
    * @returns true when the header carries a cwd or a search-scope contributor admits it.
    */
   isSearchVisible(header: SessionHeader): boolean {
+    if (this.ctx.sessions.isEphemeral(header)) return false
     if (header.cwd !== undefined) return true
     for (const contributor of this.searchScopeContributors) {
       if (contributor.isVisibleInSearch?.(header) === true) return true
@@ -313,6 +314,7 @@ export class ApiSessionList implements ListActivityEvaluator {
     let yieldDeadline = performance.now() + this.workSliceMs
     for (const record of records) {
       signal?.throwIfAborted()
+      if (this.ctx.sessions.isEphemeral(record.header)) continue
       const live = this.ctx.sessions.get(record.header.id)
       if (live !== undefined) {
         items.push(this.summaryFor(live))

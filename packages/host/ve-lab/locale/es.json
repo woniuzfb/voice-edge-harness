@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Servidor de VE Lab",
+    "description": "Servidor determinista de laboratorio de flujos VoiceEdge con proveedor guionizado, herramientas VE acotadas, auditoría de invariantes y estado sidecar."
+  }
+}

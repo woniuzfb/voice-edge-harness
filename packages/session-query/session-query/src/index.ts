@@ -137,6 +137,9 @@ export abstract class SessionQueryEngine extends Service {
     }
     this._corpus = new SessionCorpus(ctx, persistedReadConcurrency)
     this._observations = new SessionObservationReader(ctx, preparedSessionCacheSize)
+    ctx.effect(() => () => {
+      this._observations.dispose()
+    })
   }
 
   /**
@@ -150,6 +153,21 @@ export abstract class SessionQueryEngine extends Service {
     options: SessionObservationOptions = {},
   ): Promise<SessionObservation> {
     return this._observations.read(sessionId, options)
+  }
+
+  /**
+   * Register a detached read-only Session for in-memory point observation.
+   *
+   * Observations served from this table return `source: 'prepared'` with no
+   * durable `revision`, bypass persistence and the projection cache, and are
+   * not skipped when `allowLive` is `false`. Registered sessions stay out of
+   * corpus listings and search indexes and are intended strictly for read-only
+   * observation of ephemeral sessions that cannot be promoted from disk.
+   * @param session - detached read-only Session snapshot to expose to `observeSession` and `inspectSession`.
+   * @returns idempotent disposer that unregisters this Session instance when still active.
+   */
+  registerEphemeralObservation(session: Session): () => void {
+    return this._observations.registerEphemeralObservation(session)
   }
 
   /**

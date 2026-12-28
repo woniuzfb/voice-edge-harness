@@ -1143,8 +1143,40 @@ export class SessionForkError extends Error {
  */
 export class SessionStore extends Service {
   private store = new Map<SessionId, SessionEntry>()
+  private readonly ephemeralIds = new Set<SessionId>()
   private counter = 0
   private readonly projections: SessionMessageProjection[] = []
+
+  /**
+   * Mark a session id as runtime-ephemeral so persistence, projection cache,
+   * and public session lists exclude it and its descendants.
+   * Re-entrant calls are idempotent: only the caller that inserted `id` removes
+   * it when its disposer runs.
+   * @param id - session id to mark as ephemeral.
+   * @returns idempotent disposer that clears the mark if this call added it.
+   */
+  markEphemeral(id: SessionId): () => void {
+    const added = !this.ephemeralIds.has(id)
+    if (added) this.ephemeralIds.add(id)
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      if (added) this.ephemeralIds.delete(id)
+    }
+  }
+
+  /**
+   * Check whether a session id or session header belongs to an ephemeral
+   * lifecycle (either directly marked or inheriting from an ephemeral parent).
+   * @param target - session id or header carrying `id` and optional `parentSession`.
+   * @returns true when the target is ephemeral.
+   */
+  isEphemeral(target: SessionId | Pick<SessionHeader, 'id' | 'parentSession'>): boolean {
+    if (typeof target === 'string') return this.ephemeralIds.has(target)
+    return this.ephemeralIds.has(target.id)
+      || (target.parentSession !== undefined && this.ephemeralIds.has(target.parentSession))
+  }
 
   /** Borrowed definitions for detached replay; contributions live until their registering fibers unload. */
   get messageProjections(): readonly SessionMessageProjection[] {
@@ -1327,6 +1359,9 @@ export class SessionStore extends Service {
     }
     this.store.set(id, entry)
     attachments.set(session, entry)
+    if (this.isEphemeral(session.header)) {
+      this.ephemeralIds.add(id)
+    }
     let entered = true
     const detach = (): void => {
       if (!entered) return
@@ -1352,7 +1387,11 @@ export class SessionStore extends Service {
     if (this.store.get(entry.id) !== entry) return
     this.store.delete(entry.id)
     attachments.set(entry.session, null)
-    if (entry.announcement !== 'pending') this.emitDisposed(entry)
+    try {
+      if (entry.announcement !== 'pending') this.emitDisposed(entry)
+    } finally {
+      this.ephemeralIds.delete(entry.id)
+    }
   }
 
   /** Emit `session/created` exactly once for an {@link enter}ed session (with
@@ -1489,14 +1528,31 @@ export class SessionStore extends Service {
     const events = liveSource.snapshotEvents()
     const resolved = this._forkBoundary(liveSource.id, events, boundary)
     const seed = resolved === undefined ? [] : buildForkSeed(events, resolved)
-    return this.create(childSessionId, {
+    const options: CreateSessionOptions = {
       seed,
       inheritedEventCount: SessionLogOffset(resolved === undefined ? 0 : resolved + 1),
       meta: {
         ...liveSource.header.cwd !== undefined ? { cwd: liveSource.header.cwd } : {},
         isSeeded: true,
       },
-    })
+    }
+    if (this.isEphemeral(liveSource.id)) {
+      let resolvedChildId: SessionId
+      if (childSessionId === undefined) {
+        do resolvedChildId = brandString<SessionId>(`session-${++this.counter}`)
+        while (this.store.has(resolvedChildId))
+      } else {
+        resolvedChildId = brandString<SessionId>(childSessionId)
+      }
+      const unmark = this.markEphemeral(resolvedChildId)
+      try {
+        return this.create(resolvedChildId, options)
+      } catch (error) {
+        unmark()
+        throw error
+      }
+    }
+    return this.create(childSessionId, options)
   }
 
   private _forkBoundary(

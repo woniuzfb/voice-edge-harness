@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "VE Lab",
+    "description": "Standalone VE Lab workflow simulator page with embedded native conversation, multi-role perspectives, fault injection, and live invariant diagnostics."
+  }
+}

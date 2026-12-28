@@ -110,6 +110,7 @@ export class SessionManager {
    * holder, because it can arrive from a replaced or already-dropped Session.
    */
   private readonly engagedSessions = new Set<SessionId>()
+  private readonly unlistedSessions = new Set<SessionId>()
   private disposed = false
   /** Per-session projection value stores, retained independently of instance arrival (the
    *  title-snapshot precedent, generalized): push frames land here whether or not the Session
@@ -147,16 +148,26 @@ export class SessionManager {
   /**
    * Resolve an acquisition target without materializing a Session.
    * @param target - known identity or durable direct-parent address.
+   * @param options - optional target-resolution flags such as `allowUnlisted`.
    * @returns the resolved identity with its explicit or catalog-derived history route installed.
    */
-  resolveTarget(target: SessionTarget): SessionId {
+  resolveTarget(
+    target: SessionTarget,
+    options?: { readonly allowUnlisted?: boolean | undefined },
+  ): SessionId {
     const id = typeof target === 'string' ? target : target.childSessionId
     const address = typeof target === 'string' ? this.subagentAddress(id) : target
+    const listed = this.summaries.some(summary => summary.sessionId === id)
     if (typeof target === 'string'
       && !this.sessions.has(id)
-      && !this.summaries.some(summary => summary.sessionId === id)
+      && !listed
       && address === undefined) {
-      throw new Error(`sessions.retain: unknown session ${id}`)
+      if (options?.allowUnlisted !== true) {
+        throw new Error(`sessions.retain: unknown session ${id}`)
+      }
+      this.unlistedSessions.add(id)
+    } else if (typeof target === 'string' && options?.allowUnlisted === true && !listed) {
+      this.unlistedSessions.add(id)
     }
     if (address !== undefined) this.addresses.set(id, address)
     this.sessions.get(id)?.configureSubagent(address)
@@ -205,6 +216,7 @@ export class SessionManager {
     if (session !== expected) return Promise.resolve()
     this.sessions.delete(sessionId)
     this.addresses.delete(sessionId)
+    this.unlistedSessions.delete(sessionId)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     return this.startSessionDisposal(session)
   }
@@ -218,6 +230,7 @@ export class SessionManager {
     this.listMutations = null
     this.listInflight = null
     this.engagedSessions.clear()
+    this.unlistedSessions.clear()
     const reads = [...this.projectionInflight.values()]
     for (const { controller } of reads) controller.abort()
     this.projectionInflight.clear()
@@ -689,6 +702,7 @@ export class SessionManager {
    * @param summary - current Host summary for the added Session.
    */
   handleSessionAdded(summary: SessionSummary): void {
+    this.unlistedSessions.delete(summary.sessionId)
     this.mergeSummary(summary)
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId)
     this.sessions.get(summary.sessionId)?.handleBlank(this.effectiveBlank(summary))
@@ -747,8 +761,10 @@ export class SessionManager {
    * @param running - current Agent running state.
    */
   handleSessionStatus(sessionId: SessionId, running: boolean): void {
-    if (!this.disposed && running) this.engagedSessions.add(sessionId)
-    this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true })
+    if (!this.unlistedSessions.has(sessionId)) {
+      if (!this.disposed && running) this.engagedSessions.add(sessionId)
+      this.recordMutation({ kind: 'status', sessionId, running, agentAvailable: true })
+    }
     this.sessions.get(sessionId)?.handleRunning(running)
   }
 

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Host do VE Lab",
+    "description": "Host determinístico de laboratório de fluxos VoiceEdge com provedor roteirizado, ferramentas VE isoladas, auditoria de invariantes e estado sidecar."
+  }
+}

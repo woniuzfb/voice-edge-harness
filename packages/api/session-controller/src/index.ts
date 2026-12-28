@@ -231,15 +231,18 @@ export class SessionController extends TypertRemoteService {
     ctx.plugin(ArchivedSessionGate)
 
     ctx.on('session/created', (session) => {
+      if (ctx.sessions.isEphemeral(session.header)) return
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
+      if (ctx.sessions.isEphemeral(session.header)) return
       ctx.emit('api-session/removed', session.id)
     })
     ctx.on('workspace/session-deleted', (sessionId) => {
       ctx.emit('api-session/removed', sessionId)
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
+      if (ctx.sessions.isEphemeral(agent.session.header)) return
       if (ctx.sessions.get(agent.id) === agent.session) {
         ctx.emit('api-session/added', this.listState.summaryFor(agent.session))
       }
@@ -253,6 +256,7 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/error', agent.id, errorChain(error))
     })
     ctx.on('session/event', (session, event) => {
+      if (ctx.sessions.isEphemeral(session.header)) return
       if (event.type === 'user/message' && event.data.source.kind === 'user') {
         ctx.emit('api-session/activity', session.id, event.time)
         return

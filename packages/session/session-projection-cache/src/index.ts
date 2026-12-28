@@ -258,6 +258,7 @@ export class SessionProjectionCache extends Service {
    * @returns resolution after durability and event emission.
    */
   async write(session: Session): Promise<void> {
+    if (this.ctx.sessions.isEphemeral(session.header)) return
     const rows = this.ctx.sessionProjections.checkpoint(session)
     this.markClean(session)
     // Durability barrier: the checkpoint cut was taken above, so flushing
@@ -317,6 +318,7 @@ export class SessionProjectionCache extends Service {
     // mandatory point (the durable value most reads want is the turn-final
     // one), count/interval throttle the in-turn stream.
     this.ctx.on('session/event', (session: Session, event: SessionEvent) => {
+      if (this.ctx.sessions.isEphemeral(session.header)) return
       if (event.type === 'turn/end') {
         void this.flushSoft(session, 'turn/end')
         return
@@ -339,6 +341,7 @@ export class SessionProjectionCache extends Service {
     // the store, would leave the seed-derived values (the title) unreadable
     // on the cold list. The creation write captures the seed-derived cut.
     this.ctx.on('session/created', (session: Session) => {
+      if (this.ctx.sessions.isEphemeral(session.header)) return
       void this.flushSoft(session, 'create')
     })
 
@@ -347,6 +350,7 @@ export class SessionProjectionCache extends Service {
     // flushSoft's synchronous prefix reads and resets the dirty state, so
     // dropping it (timer already cleared by markClean) right after is safe.
     this.ctx.on('session/disposed', (session: Session) => {
+      if (this.ctx.sessions.isEphemeral(session.header)) return
       void this.flushSoft(session, 'detach')
       this.markClean(session)
       this.dirty.delete(session)
@@ -422,7 +426,7 @@ export class SessionProjectionCache extends Service {
    * the counter) and the mandatory points write unconditionally.
    */
   private async flushSoft(session: Session, trigger: string): Promise<void> {
-    if (this.isTombstoned(session.id)) return
+    if (this.ctx.sessions.isEphemeral(session.header) || this.isTombstoned(session.id)) return
     try {
       await this.write(session)
     } catch (error) {
@@ -443,7 +447,7 @@ export class SessionProjectionCache extends Service {
 
   /** Replace one session's stored record with its log identity and a detached snapshot of `rows`. */
   private async put(id: SessionId, identity: CheckpointIdentity, rows: ProjectionCheckpoint): Promise<void> {
-    if (this.isTombstoned(id)) return
+    if (this.ctx.sessions.isEphemeral(id) || this.isTombstoned(id)) return
     const detached = snapshotJsonValue(rows)
     if (detached === undefined) {
       throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')

@@ -425,6 +425,10 @@
       "@deepseek-ai/dsh-native-command/types": ["./packages/util/native-command/src/types.ts"],
       "@deepseek-ai/dsh-message-quotes/client": ["./packages/session/message-quotes/src/client/index.ts"],
       "@deepseek-ai/dsh-ptc-runtime-node/configuration": ["./packages/ptc-runtime/ptc-runtime-node/src/configuration.ts"],
+      "@deepseek-ai/dsh-host-ve-lab": ["./packages/host/ve-lab/src/index.ts"],
+      "@deepseek-ai/dsh-host-ve-lab/headless": ["./packages/host/ve-lab/src/headless-runner.ts"],
+      "@deepseek-ai/dsh-client-ui-ve-lab": ["./packages/client/ui-ve-lab/src/index.ts"],
+      "@deepseek-ai/dsh-client-ui-ve-lab/client": ["./packages/client/ui-ve-lab/src/client/index.ts"],
       // BEGIN generated package aliases — pnpm run gen-tsconfig-paths
       "@deepseek-ai/dsh-acp": ["./packages/acp/acp/src"],
       "@deepseek-ai/dsh-acp-app": ["./packages/bundle/acp-app/src"],

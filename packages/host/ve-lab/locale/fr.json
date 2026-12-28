@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Hôte VE Lab",
+    "description": "Hôte déterministe de laboratoire de workflows VoiceEdge avec fournisseur scripté, outils VE cloisonnés, audit d'invariants et journal sidecar."
+  }
+}

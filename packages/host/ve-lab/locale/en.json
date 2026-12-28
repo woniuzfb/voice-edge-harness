@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "VE Lab host",
+    "description": "Deterministic VoiceEdge workflow lab host with scripted provider, scoped VE tools, invariant auditing, and sidecar state."
+  }
+}

@@ -22,11 +22,12 @@ import { createHash, randomBytes } from 'node:crypto'
 import pLimit, { type LimitFunction } from 'p-limit'
 import {
   SessionPersistence, SessionPersistenceRevision, SessionFormatUnsupportedError,
-  SessionPersistenceCorruptionError,
+  SessionPersistenceCorruptionError, SessionHandleClosedError,
   SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionPersistenceNotFoundError,
   assertStoredId, materializeCreateHeader, sessionFormatVersionRefusal, validateStoredEvents,
   type SessionAccess, type SessionHandle,
-  type SessionHandleReadResult,
+  type SessionHandleAppendOptions, type SessionHandleFlushOptions,
+  type SessionHandleReadOptions, type SessionHandleReadResult,
   type SessionLocation, type SessionPersistenceCreateOptions,
   type SessionPersistenceListOptions, type SessionPersistenceOpenOptions,
   type SessionPersistenceSnapshot, type SessionPersistenceStatOptions,
@@ -73,6 +74,65 @@ const DEFAULT_COMPRESSION: JsonlCompression = 'zstd'
  * remains an indivisible synchronous decode.
  */
 const ZSTD_DECODE_YIELD_INTERVAL_MS = 500
+
+/** In-memory no-op write handle returned for runtime-ephemeral sessions so zero files hit disk. */
+class NoopEphemeralSessionHandle implements SessionHandle {
+  readonly access = 'write' as const
+  private closed = false
+
+  constructor(
+    readonly id: SessionId,
+    readonly header: SessionHeader,
+    readonly inheritedEventCount: SessionLogOffsetType,
+  ) {}
+
+  private assertOpen(operation: 'read' | 'append' | 'flush'): void {
+    if (this.closed) throw new SessionHandleClosedError(this.id, operation)
+  }
+
+  read(
+    _offset?: number,
+    _length?: number,
+    options?: SessionHandleReadOptions,
+  ): Promise<SessionHandleReadResult> {
+    try {
+      this.assertOpen('read')
+      options?.signal?.throwIfAborted()
+      return Promise.resolve({ eventState: 'detached', events: [] })
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  append(_events: readonly SessionEvent[], options?: SessionHandleAppendOptions): Promise<void> {
+    try {
+      this.assertOpen('append')
+      options?.signal?.throwIfAborted()
+      return Promise.resolve()
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  flush(options?: SessionHandleFlushOptions): Promise<void> {
+    try {
+      this.assertOpen('flush')
+      options?.signal?.throwIfAborted()
+      return Promise.resolve()
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)))
+    }
+  }
+
+  close(): Promise<void> {
+    this.closed = true
+    return Promise.resolve()
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+}
 
 /** Assert that the independently decodable first frame contains only the header record. */
 function assertZstdHeaderFrame(plaintext: Buffer): void {
@@ -401,6 +461,12 @@ class JsonlSessionPersistence extends SessionPersistence {
    */
   async create(header: SessionHeader, options?: SessionPersistenceCreateOptions): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
+    if (this.ctx.get('sessions')?.isEphemeral(header) === true) {
+      const snapshot = materializeCreateHeader(header)
+      toHeaderLine(snapshot, options?.inheritedEventCount)
+      const inheritedEventCount = SessionLogOffset(options?.inheritedEventCount ?? 0)
+      return new NoopEphemeralSessionHandle(snapshot.id, snapshot, inheritedEventCount)
+    }
     const snapshot = materializeCreateHeader(header)
     // Fail fast on a seeded/cut mismatch with the exact refusal the header
     // line encoder enforces at materialization.

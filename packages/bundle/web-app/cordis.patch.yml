@@ -69,6 +69,9 @@
     - id: command-ve
       name: '@deepseek-ai/dsh-command-ve'
 
+    - id: ve-lab
+      name: '@deepseek-ai/dsh-host-ve-lab'
+
     # Session-menu application choices over Host resolution on macOS, Windows,
     # and Linux. An empty catalog hides the action. The Host routes and browser
     # controls also serve the file-tree directory opener.
@@ -500,6 +503,9 @@
 
     - id: ui-trajectory
       name: '@deepseek-ai/dsh-client-ui-trajectory'
+
+    - id: ui-ve-lab
+      name: '@deepseek-ai/dsh-client-ui-ve-lab'
 
 # ── the agent plane moves behind agent presets ─────────────────────────────
 #

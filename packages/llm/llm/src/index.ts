@@ -317,6 +317,12 @@ export abstract class LlmAdapter {
   abstract stream(options: GenerateOptions): AsyncIterable<StreamChunk>
 }
 
+/** Optional registration controls for {@link LlmRuntime.registerAdapter}. */
+export interface RegisterAdapterOptions {
+  /** When true, hide registered routes from `listProviders()` while preserving direct resolution and streaming. */
+  readonly hiddenFromCatalog?: boolean
+}
+
 /**
  * What {@link LlmRuntime.registerAdapter} returns: the disposer, plus an
  * atomic route replacement for the same adapter instance.
@@ -411,18 +417,20 @@ export class LlmRuntime extends TypertRemoteService {
    * Disposed with the fiber.
    * @param providers - every provider route this adapter should serve.
    * @param adapter - the adapter that streams calls for those providers.
+   * @param options - optional registration controls such as hiding from the public provider catalog.
    * @returns the disposer, carrying {@link AdapterRegistrationHandle.replace}.
    */
-  registerAdapter(providers: string[], adapter: LlmAdapter): AdapterRegistrationHandle {
+  registerAdapter(providers: string[], adapter: LlmAdapter, options?: RegisterAdapterOptions): AdapterRegistrationHandle {
     // The routes this registration currently holds; `replace` rewrites it, and
     // the disposer releases whatever it holds at disposal time.
     const owned = new Set<string>()
+    const hiddenFromCatalog = options?.hiddenFromCatalog === true
     // The disposer has run: `owned` being empty cannot say so on its own,
     // because `replace([])` legally leaves a live registration holding none.
     let released = false
     const dispose = this.ctx.effect(function* (this: LlmRuntime) {
       if (providers.length === 0) throw new LlmError('an adapter must register at least one provider', 'INVALID_ADAPTER')
-      this.commitRoutes(owned, this.prepareRoutes(providers, adapter, owned))
+      this.commitRoutes(owned, this.prepareRoutes(providers, adapter, owned, hiddenFromCatalog))
       yield () => {
         released = true
         for (const provider of owned) this.adapters.delete(provider)
@@ -439,7 +447,7 @@ export class LlmRuntime extends TypertRemoteService {
       if (released) {
         throw new LlmError('a disposed adapter registration cannot replace its routes', 'REGISTRATION_DISPOSED')
       }
-      this.commitRoutes(owned, this.prepareRoutes(next, adapter, owned))
+      this.commitRoutes(owned, this.prepareRoutes(next, adapter, owned, hiddenFromCatalog))
     }
     return handle
   }
@@ -449,7 +457,12 @@ export class LlmRuntime extends TypertRemoteService {
    * registration already holds as available. Nothing is mutated: a rejected
    * candidate leaves the registry exactly as it was.
    */
-  private prepareRoutes(providers: string[], adapter: LlmAdapter, owned: ReadonlySet<string>): AdapterRegistration[] {
+  private prepareRoutes(
+    providers: string[],
+    adapter: LlmAdapter,
+    owned: ReadonlySet<string>,
+    hiddenFromCatalog: boolean,
+  ): AdapterRegistration[] {
     const unique = new Set<string>()
     const registrations: AdapterRegistration[] = []
     for (const provider of providers) {
@@ -468,6 +481,7 @@ export class LlmRuntime extends TypertRemoteService {
         adapter,
         provider: { id: info.id, name: info.name },
         retryPolicy,
+        hiddenFromCatalog,
       })
     }
     return registrations
@@ -496,7 +510,9 @@ export class LlmRuntime extends TypertRemoteService {
    */
   @Remote
   listProviders(): LlmProviderInfo[] {
-    return [...this.adapters.values()].map(({ provider }) => ({ ...provider }))
+    return [...this.adapters.values()]
+      .filter(({ hiddenFromCatalog }) => !hiddenFromCatalog)
+      .map(({ provider }) => ({ ...provider }))
   }
 
   /**
@@ -1225,6 +1241,7 @@ interface AdapterRegistration {
   readonly adapter: LlmAdapter
   readonly provider: LlmProviderInfo
   readonly retryPolicy: ResolvedRetryPolicy
+  readonly hiddenFromCatalog: boolean
 }
 
 interface PreparedDispatch {

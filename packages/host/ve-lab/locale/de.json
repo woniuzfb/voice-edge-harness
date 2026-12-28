@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "VE-Lab-Host",
+    "description": "Deterministischer VoiceEdge-Workflow-Laborhost mit skriptgesteuertem Anbieter, abgegrenzten VE-Werkzeugen, Invariantenprüfung und Sidecar-Protokoll."
+  }
+}
