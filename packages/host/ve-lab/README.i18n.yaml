@@ -1,0 +1,37 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/host/ve-lab/README.md
+/:
+  en: 23d5b65eaa98e371
+  zh: d481ddd4d62381f0
+/deepseek-ai-dsh-host-ve-lab:
+  en: 5947f6300e2127d7
+  zh: f714ec8abfbbdb5f
+/deepseek-ai-dsh-host-ve-lab/summary:
+  en: 55ceceb6add70e56
+  zh: d9b2a97273489b97
+/deepseek-ai-dsh-host-ve-lab/table-of-contents:
+  en: b4683d2a53256fda
+  zh: 71aafd195c1e950a
+/deepseek-ai-dsh-host-ve-lab/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-host-ve-lab/model-experience/scripted-provider-tools-and-pre-step-reminder:
+  en: c01cf15f7f5c78e8
+  zh: 3b59ae54101bfc65
+/deepseek-ai-dsh-host-ve-lab/model-experience/scripted-provider-tools-and-pre-step-reminder/what-the-model-sees:
+  en: 6ae7af2b98c3e478
+  zh: 1cc7e5790626f9e0
+/deepseek-ai-dsh-host-ve-lab/model-experience/scripted-provider-tools-and-pre-step-reminder/token-effect:
+  en: d46e1a60995ebeae
+  zh: 456f2374f02ce0b0
+/deepseek-ai-dsh-host-ve-lab/model-experience/scripted-provider-tools-and-pre-step-reminder/kv-cache-effect:
+  en: 638dbb407bb5db37
+  zh: ab4405130571740d
+/deepseek-ai-dsh-host-ve-lab/known-limitations-and-deferred-work:
+  en: e789ced673f8c9ef
+  zh: 6c0096977c14c8fe
+/deepseek-ai-dsh-host-ve-lab/known-limitations-and-deferred-work/dev-note:
+  en: 18a59ce211e19bbd
+  zh: b8e216619fe47cce

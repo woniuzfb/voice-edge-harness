@@ -5,11 +5,24 @@ kind: "package-reference"
 
 # @deepseek-ai/dsh-host-ve-lab
 
+English | [中文](README.zh.md)
+
 ## Summary
 
 Use `dsh-host-ve-lab` with its browser companion `dsh-client-ui-ve-lab` to run deterministic VoiceEdge workflow simulations inside the real VoiceEdge Harness agent loop. It registers the `ve-lab` LLM provider (`ve-lab-scripted`), five scoped VE tools, an `agent/pre-step` reminder and invariant-audit hook, a JSONL sidecar store under `.memory/ve-lab/`, authenticated control routes, and a zero-DOM Node headless runner (`./headless`). Lab state stays strictly isolated in sidecar files and never writes `ve/*` session events.
 
+## Table of Contents
+
+- [Model Experience](#model-experience)
+- [Known Limitations and Deferred Work](#known-limitations-and-deferred-work)
+- [Dev Note](#dev-note)
+
+-----
+
+<a id="model-experience"></a>
 ## Model Experience
+
+### Scripted provider, tools, and pre-step reminder
 
 #### What the model sees
 
@@ -25,5 +38,17 @@ Tool declarations stay stable across steps within a session, and per-step remind
 
 ## Known Limitations and Deferred Work
 
+<a id="known-limitations-and-deferred-work"></a>
+
 - **Vertical Slice 1 scope.** The built-in scripted scenario currently implements `L08` (`audit-lead: reviewing`) on top of the full 34-node, 43-edge, 20-stage `WORKFLOW_STATE_GRAPH`; the remaining 19 level scripts are deferred to subsequent slices.
 - **Process-local step-pause gates.** Pending step-pause waiters live in host process memory and release cleanly on abort or plugin disposal; cross-restart pause persistence is deferred.
+
+<a id="dev-note"></a>
+### Dev Note
+
+<details>
+<summary>Maintenance context — click to expand</summary>
+
+None.
+
+</details>

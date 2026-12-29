@@ -2399,6 +2399,20 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain('MUST escalate `SCOPE_CONFLICT` and NEVER silently skip')
     expect(runImplText).toContain('issue an explicit Override in an incremental contract')
     expect(runImplText).toContain('repo-wide SSOT dependency back-scan')
+
+    // 8. BUG_REPRO (2.37.0): /ve run impl injects engineering-assumption redline,
+    //    code-correctness-over-tests redline, and subagent format-error exemption
+    expect(runImplText).toMatch(new RegExp([
+      'hardcoding[\\s\\S]{0,60}constants[\\s\\S]{0,60}magic numbers',
+      '[\\s\\S]{0,60}AST any[\\s\\S]{0,60}network-environment assumptions',
+    ].join(''), 'iu'))
+    expect(runImplText).toMatch(/unguided blind dual review with zero preset redlines, constraints, or hints/iu)
+    expect(runImplText).toMatch(/code correctness takes priority over existing-test compatibility/iu)
+    expect(runImplText).toMatch(/never let existing tests constrain or distort/iu)
+    expect(runImplText).toMatch(/evaluate the feasibility of updating existing tests/iu)
+    expect(runImplText).toContain('INVALID_ARGS')
+    expect(runImplText).toContain('INVALID_AGENT_NAME')
+    expect(runImplText).toContain('UNSUPPORTED_REASONING_EFFORT')
   })
 
   it('executes /ve close <draft_id> end-to-end without role writes or followup, hides closed draft from /ve status, and rejects terminal/invalid/attachment calls', async () => {

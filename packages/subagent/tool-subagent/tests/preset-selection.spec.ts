@@ -16,6 +16,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as tool from '../src/index.ts'
 import { SubagentPresetSelection } from '../src/preset-selection.ts'
@@ -97,6 +98,7 @@ describe('spawn preset selection', () => {
     expect(onStart).toHaveBeenCalledWith(expect.objectContaining({ agentPreset: 'reviewer' }))
     const forced = await callSubagent(ctx, { ...args, agent_preset: 'writer' })
     expect(forced.isError).toBe(true)
+    expect(forced.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
     expect(text(forced)).toContain('selection is disabled')
     expect(onStart).toHaveBeenCalledTimes(1)
   })
@@ -111,7 +113,9 @@ describe('spawn preset selection', () => {
     const { ctx, onStart } = await setup({ agentPreset: 'reviewer', allowedAgentPresets: ['writer', 'reviewer'] })
     await callSubagent(ctx, args)
     expect(onStart).toHaveBeenCalledWith(expect.objectContaining({ agentPreset: 'reviewer' }))
-    expect((await callSubagent(ctx, { ...args, agent_preset: 'absent' })).isError).toBe(true)
+    const unlisted = await callSubagent(ctx, { ...args, agent_preset: 'absent' })
+    expect(unlisted.isError).toBe(true)
+    expect(unlisted.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
     expect(onStart).toHaveBeenCalledTimes(1)
   })
 
@@ -132,10 +136,28 @@ describe('spawn preset selection', () => {
     await expect(setup({ agentPreset: 'reviewer' }, providerConfig)).rejects.toThrow(/independent agent preset/)
   })
 
-  it('rejects forced selection at the model JSON resolver', () => {
+  it('rejects forced selection at the model JSON resolver with ToolArgsError (INVALID_ARGS)', () => {
+    const disabled = new SubagentPresetSelection({})
+    try {
+      disabled.resolve({ agent_preset: 'writer' })
+      expect.unreachable('expected disabled selection to throw ToolArgsError')
+    } catch (error) {
+      expect(error).toBeInstanceOf(ToolArgsError)
+      expect((error as ToolArgsError).code).toBe('INVALID_ARGS')
+      expect((error as ToolArgsError).message).toContain('selection is disabled')
+    }
+
     const selection = new SubagentPresetSelection({ allowedAgentPresets: ['writer'] })
-    expect(() => selection.resolve({ agent_preset: 'unlisted' })).toThrow(/must be one of/)
-    expect(() => selection.resolve({ agent_preset: 1 })).toThrow(/must be one of/)
+    for (const bad of ['unlisted', 1]) {
+      try {
+        selection.resolve({ agent_preset: bad })
+        expect.unreachable('expected unlisted selection to throw ToolArgsError')
+      } catch (error) {
+        expect(error).toBeInstanceOf(ToolArgsError)
+        expect((error as ToolArgsError).code).toBe('INVALID_ARGS')
+        expect((error as ToolArgsError).message).toContain('must be one of')
+      }
+    }
   })
 
   it('requires the preset service when selection is configured', async () => {

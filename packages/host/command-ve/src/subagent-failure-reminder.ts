@@ -4,9 +4,10 @@
  * `impl-lead` and `audit-lead` VE sessions.
  *
  * Never intercepts or blocks tool calls and never tracks failure counts or
- * thresholds: on any synchronous `tools/result` error or asynchronous
- * `subagent-settled` (`stopReason === 'error'`) message, appends a single
- * one-shot `<system-reminder>` user message at `agent/pre-step`.
+ * thresholds: on any synchronous runtime/infrastructure `tools/result` error
+ * (excluding aborts and invocation-format / parameter-validation errors) or
+ * asynchronous `subagent-settled` (`stopReason === 'error'`) message, appends
+ * a single one-shot `<system-reminder>` user message at `agent/pre-step`.
  *
  * @module @deepseek-ai/dsh-command-ve/subagent-failure-reminder
  */
@@ -15,6 +16,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { boundContextSummary, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { REVIEW_PROTOCOL_INVARIANTS } from './review-protocol-ssot.ts'
 import { getVeSessionRoleState, type VeSessionRole } from './session-role.ts'
 import type { SubagentFailureToolName } from './types.ts'
 import { SUBAGENT_FAILURE_TOOL_NAMES } from './validation-hints.ts'
@@ -35,6 +37,10 @@ const IGNORED_TOOL_ERROR_CODES: ReadonlySet<string> = new Set([
   'ABORTED',
   'ABORTED_BEFORE_DISPATCH',
 ])
+
+const IGNORED_FORMAT_TOOL_ERROR_CODES: ReadonlySet<string> = new Set(
+  REVIEW_PROTOCOL_INVARIANTS.ignoredSubagentFormatErrorCodes,
+)
 
 /** Top-level VE roles covered by the runtime subagent failure redline reminder. */
 export type MonitoredSubagentFailureRole = 'impl-lead' | 'audit-lead'
@@ -97,9 +103,35 @@ interface SubagentSettledErrorSource {
   readonly senderSessionId?: unknown
 }
 
-/** Check whether a tool name is in the 3-tool monitored subagent set. */
+/**
+ * Check whether a tool name is in the 3-tool monitored subagent set.
+ *
+ * @param name - Tool name from a `tools/result` execution payload.
+ * @returns `true` when `name` is one of `subagent`, `subagent_fork`, or `send_message`.
+ */
 export function isMonitoredSubagentTool(name: string): name is SubagentFailureToolName {
   return MONITORED_SUBAGENT_TOOLS.has(name)
+}
+
+/**
+ * Classify whether a synchronous `tools/result` error should be ignored instead of
+ * triggering `[VE Subagent Failure Redline (<role>)]`.
+ *
+ * Ignores aborts (`ABORTED`, `ABORTED_BEFORE_DISPATCH`) and structured command-format /
+ * parameter-validation codes (`INVALID_ARGS`, `INVALID_AGENT_NAME`, `DUPLICATE_AGENT_NAME`,
+ * `AGENT_NAME_NOT_FOUND`). Fails closed (`false`) on all plain `Error` results without a
+ * matching structured `info.code` and on all runtime/infrastructure failures (including
+ * `UNSUPPORTED_REASONING_EFFORT`).
+ *
+ * @param result - Finalized tool execution result.
+ * @returns `true` if the synchronous error is exempt from the redline reminder.
+ */
+export function isIgnoredSyncToolError(
+  result: Readonly<MinimalToolExecutionResult>,
+): boolean {
+  const errorCode = result.error?.info?.code
+  return typeof errorCode === 'string'
+    && (IGNORED_TOOL_ERROR_CODES.has(errorCode) || IGNORED_FORMAT_TOOL_ERROR_CODES.has(errorCode))
 }
 
 function isMonitoredVeRole(role: VeSessionRole | null): role is MonitoredSubagentFailureRole {
@@ -181,6 +213,10 @@ function extractAsyncErrorItem(message: UserMessage): SubagentFailureReminderIte
  * Build a single `<system-reminder>` user message instructing the top-level
  * VE lead (`impl-lead` or `audit-lead`) to stop and report current progress
  * and the exact subagent error details to the user.
+ *
+ * @param role - Top-level monitored VE role (`impl-lead` or `audit-lead`).
+ * @param items - Normalized failure items to include in the reminder.
+ * @returns One-shot `<system-reminder>` user message.
  */
 export function buildSubagentFailureReminderMessage(
   role: MonitoredSubagentFailureRole,
@@ -229,6 +265,8 @@ export function buildSubagentFailureReminderMessage(
  * - Appends at most one `<system-reminder>` user message per step and clears
  *   any unconsumed synchronous pending reminder on role change, `turn/end`, or
  *   `session/disposed`.
+ *
+ * @param ctx - Cordis context hosting the VE plugin listeners.
  */
 export function installSubagentFailureReminder(ctx: Context): void {
   const pendingReminderBySession = new Map<string, PendingSubagentFailureReminder>()
@@ -236,8 +274,7 @@ export function installSubagentFailureReminder(ctx: Context): void {
   ;(ctx as SubagentFailureEventContext).on('tools/result', (exec, result) => {
     if (!result.isError) return
     if (!isMonitoredSubagentTool(exec.name)) return
-    const errorCode = result.error?.info?.code
-    if (typeof errorCode === 'string' && IGNORED_TOOL_ERROR_CODES.has(errorCode)) return
+    if (isIgnoredSyncToolError(result)) return
     const session = exec.agent?.session
     if (session === undefined || session.header.origin === 'subagent') return
     const role = getVeSessionRoleState(ctx, session).role

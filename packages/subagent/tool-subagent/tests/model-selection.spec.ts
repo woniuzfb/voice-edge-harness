@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SubagentRuntime, { resolveChildAgentOptions } from '@deepseek-ai/dsh-subagent'
 import type { SubagentStartRequest } from '@deepseek-ai/dsh-subagent'
@@ -623,5 +623,61 @@ describe('dsh-tool-subagent model selection', () => {
     expect(result.isError).toBe(true)
     expect(text(result)).toContain('selected route unavailable')
     expect(starts).toBe(0)
+  })
+
+  it('throws ToolArgsError (INVALID_ARGS) and serializes error.info through pipeline for all parameter-combination validation failures while preserving runtime LLM errors', async () => {
+    // Direct unit check: unauthorized route throws ToolArgsError with INVALID_ARGS
+    const parent = { provider: 'alpha', model: 'parent-model' }
+    for (const policy of [undefined, { routes: [{ provider: 'alpha', model: 'allowed-model' }] }]) {
+      try {
+        assertAllowedModelSelection(policy, parent, { provider: 'alpha', model: 'denied-model' })
+        expect.unreachable('expected unauthorized route to throw ToolArgsError')
+      } catch (error) {
+        expect(error).toBeInstanceOf(ToolArgsError)
+        expect((error as ToolArgsError).code).toBe('INVALID_ARGS')
+      }
+    }
+
+    // Pipeline serialization: disabled selection -> ToolArgsError / INVALID_ARGS
+    const disabledCtx = await setup({ provider: 'mock', parentAgentOptions: parent })
+    const disabledRes = await callSubagent(disabledCtx, {
+      description: 'disabled', prompt: 'work', provider: 'alpha', model: 'parent-model',
+    })
+    expect(disabledRes.isError).toBe(true)
+    expect(disabledRes.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+
+    // Pipeline serialization: enabled selection parameter-combination failures -> ToolArgsError / INVALID_ARGS
+    const enabledCtx = await setup({
+      provider: 'mock', withModelSelection: true, parentAgentOptions: parent,
+    })
+    enabledCtx.llm.registerAdapter(['alpha'], new MockAdapter([], REASONING))
+    const invalidSelections = [
+      { provider: '', model: 'fast-model' },
+      { provider: 'alpha', model: '' },
+      { reasoning_effort: '' },
+      { provider: 'alpha' },
+      { model: 'fast-model' },
+      { reasoning_effort: 'low' },
+      { provider: 'alpha', model: 'denied-model' },
+    ]
+    for (const selection of invalidSelections) {
+      const res = await callSubagent(enabledCtx, { description: 'invalid', prompt: 'work', ...selection })
+      expect(res.isError).toBe(true)
+      expect(res.error?.info).toEqual({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
+      expect(text(res)).toContain('Error: invalid arguments: ')
+    }
+
+    // Contrast: LLM preflight errors MUST preserve their runtime LlmError codes (NOT INVALID_ARGS)
+    const badEffort = await callSubagent(enabledCtx, {
+      description: 'bad effort', prompt: 'work', provider: 'alpha', model: 'fast-model', reasoning_effort: 'max',
+    })
+    expect(badEffort.isError).toBe(true)
+    expect(badEffort.error?.info?.code).toBe('UNSUPPORTED_REASONING_EFFORT')
+
+    const missingAdapter = await callSubagent(enabledCtx, {
+      description: 'missing adapter', prompt: 'work', provider: 'missing', model: 'fast-model',
+    })
+    expect(missingAdapter.isError).toBe(true)
+    expect(missingAdapter.error?.info?.code).toBe('NO_ADAPTER')
   })
 })

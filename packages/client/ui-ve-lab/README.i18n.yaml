@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/client/ui-ve-lab/README.md
+/:
+  en: 253db5dbc37d6ef8
+  zh: 13a315f776a47555
+/deepseek-ai-dsh-client-ui-ve-lab:
+  en: 224c02398253bbe3
+  zh: 81f95f956e990d9b
+/deepseek-ai-dsh-client-ui-ve-lab/summary:
+  en: eee35f5d7e790688
+  zh: 4509cfc14a432f1e
+/deepseek-ai-dsh-client-ui-ve-lab/table-of-contents:
+  en: d152484eb41ac6b4
+  zh: 3eaa889f39470150
+/deepseek-ai-dsh-client-ui-ve-lab/use-this-package:
+  en: 9c99b9343a6a42f6
+  zh: df92fbccbeff82b4
+/deepseek-ai-dsh-client-ui-ve-lab/understand-the-implementation:
+  en: 2597acbb94747783
+  zh: 106c5bbcd838ac76
+/deepseek-ai-dsh-client-ui-ve-lab/further-exploration:
+  en: 6ef0db34219a7063
+  zh: ed82f0ea2f94920a
+/deepseek-ai-dsh-client-ui-ve-lab/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-client-ui-ve-lab/model-experience/standalone-simulator-page:
+  en: 6417a79537f7eed5
+  zh: ba2553b79db49b47
+/deepseek-ai-dsh-client-ui-ve-lab/model-experience/standalone-simulator-page/what-the-model-sees:
+  en: 51768b614780817a
+  zh: 1619c42c592b2f3e
+/deepseek-ai-dsh-client-ui-ve-lab/model-experience/standalone-simulator-page/token-effect:
+  en: a9a07bf4451b012c
+  zh: 7742b886ff6f325d
+/deepseek-ai-dsh-client-ui-ve-lab/model-experience/standalone-simulator-page/kv-cache-effect:
+  en: 8555474f51f0bf8b
+  zh: 1af4682503ba539a
+/deepseek-ai-dsh-client-ui-ve-lab/known-limitations-and-deferred-work:
+  en: 0322c408c16e9b6f
+  zh: c6b36ec4a758a212
+/deepseek-ai-dsh-client-ui-ve-lab/known-limitations-and-deferred-work/dev-note:
+  en: 18a59ce211e19bbd
+  zh: b8e216619fe47cce

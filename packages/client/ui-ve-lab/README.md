@@ -5,6 +5,8 @@ kind: "package-reference"
 
 # @deepseek-ai/dsh-client-ui-ve-lab
 
+English | [中文](README.zh.md)
+
 ## Summary
 
 The VE Lab client plugin registers an independent `ve-lab` entry in `sidebar.panellist` and a standalone `main` panel (`key: 've-lab'`) aligned with `ui-schedule`. Inside the standalone page, it natively embeds VEH's `conversation.content` factory (`Chat` and `Trajectory` views) alongside a control and diagnostics rail covering all three lead roles (`foreman`, `audit-lead`, `impl-lead`), spawned subagent perspectives, all five fault toggles (including `subagent_leak`), pause/step/resume execution, manual act-as-model tool calls, and live invariant diagnostics. Ordinary sessions never trigger `_ve_lab/state` requests, and experiment sessions stay isolated in memory with zero disk writes.
@@ -44,6 +46,8 @@ Mount this plugin in the Web composition alongside `@deepseek-ai/dsh-host-ve-lab
 <a id="model-experience"></a>
 ## Model Experience
 
+### Standalone simulator page
+
 #### What the model sees
 
 None directly from this browser package. The page only renders Host in-memory lab state and dispatches control requests to `@deepseek-ai/dsh-host-ve-lab`; queued manual tool calls and fault flags reach the model solely through the Host adapter and `agent/pre-step` hooks.
@@ -56,8 +60,9 @@ None. Page controls, localized copy, and diagnostic lists remain in the browser 
 
 None. This browser package neither assembles nor modifies provider requests.
 
-<a id="known-limitations-and-deferred-work"></a>
 ## Known Limitations and Deferred Work
+
+<a id="known-limitations-and-deferred-work"></a>
 
 - Experiment sessions run strictly in memory and are cleared when the Host restarts or when the plugin disposes.
 - Manual act-as-model overrides wait in the Host queue until the next agent step runs unless `triggerTurn` is enabled.

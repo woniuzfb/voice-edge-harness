@@ -24,7 +24,7 @@ import type {
 } from './types.ts'
 
 /** Current bundled seed specification version. */
-export const SEED_VERSION = '2.36.0'
+export const SEED_VERSION = '2.37.0'
 
 /** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
@@ -711,6 +711,9 @@ function findIndentedClosedFenceEnd(lines: readonly string[], openIdx: number): 
  * - Opening backtick fences disallow backticks in the info string so lines like
  *   ```` ```inline``` ```` never open a fence.
  * - Unclosed fences reaching EOF do NOT exempt any lines (Fail-Closed).
+ *
+ * @param lines - Markdown lines split by newline.
+ * @returns Zero-based line indices belonging to properly closed fenced code blocks.
  */
 export function collectClosedMarkdownFenceLines(lines: readonly string[]): ReadonlySet<number> {
   return collectClosedMarkdownFenceInfo(lines).closedLines

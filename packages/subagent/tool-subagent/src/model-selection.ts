@@ -3,6 +3,7 @@
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { AgentOptions } from '@deepseek-ai/dsh-agent'
+import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 
 /** One exact child LLM route authorized by a user setting. */
@@ -79,10 +80,10 @@ export function hasDelegationModelRequest(request: DelegationModelRequest): bool
     || request.reasoning_effort !== undefined
 }
 
-/** Reject an empty model-facing route value at the tool JSON boundary. */
+/** Reject an empty model-facing route value at the tool JSON boundary with `ToolArgsError`. */
 function assertNonEmpty(value: string | undefined, field: keyof DelegationModelRequest): void {
   if (value !== undefined && value.length === 0) {
-    throw new Error(`child LLM \`${field}\` must be non-empty`)
+    throw new ToolArgsError([`child LLM \`${field}\` must be non-empty`])
   }
 }
 
@@ -90,6 +91,7 @@ function assertNonEmpty(value: string | undefined, field: keyof DelegationModelR
  * Validate explicit selection against the Session policy and merge it over child defaults.
  * Explicit selection requires both provider and model; an omitted effort then
  * uses the selected model's default, even when the route is unchanged.
+ * Throws `ToolArgsError` (`INVALID_ARGS`) when model selection is disabled or route fields are invalid.
  * @param configured - Tool-instance child defaults.
  * @param request - Model-facing route override.
  * @param enabled - Whether this tool instance permits model-facing selection.
@@ -106,15 +108,15 @@ export function requestedAgentOptions(
 ): AgentOptions | undefined {
   if (!hasDelegationModelRequest(request)) return configured
   if (!enabled) {
-    throw new Error('child model selection is disabled for this tool instance')
+    throw new ToolArgsError(['child model selection is disabled for this tool instance'])
   }
   assertNonEmpty(request.provider, 'provider')
   assertNonEmpty(request.model, 'model')
   assertNonEmpty(request.reasoning_effort, 'reasoning_effort')
   if (request.provider === undefined || request.model === undefined) {
-    throw new Error(request.reasoning_effort === undefined
+    throw new ToolArgsError([request.reasoning_effort === undefined
       ? 'child LLM `provider` and `model` must be supplied together'
-      : 'child LLM `reasoning_effort` requires both `provider` and `model`; supply both or omit all three fields')
+      : 'child LLM `reasoning_effort` requires both `provider` and `model`; supply both or omit all three fields'])
   }
 
   assertAllowedModelSelection(policy, parentOptions, { provider: request.provider, model: request.model })
@@ -129,6 +131,7 @@ export function requestedAgentOptions(
 
 /**
  * Enforce Session authorization for a complete, explicitly selected child route.
+ * Throws `ToolArgsError` (`INVALID_ARGS`) when the route is not authorized for the Session.
  * @param policy - Session allowlist; omission permits only the current parent route.
  * @param parentOptions - Current parent route used when no policy is recorded.
  * @param route - Validated provider/model pair from the tool call.
@@ -143,10 +146,10 @@ export function assertAllowedModelSelection(
     ? provider === parentOptions.provider && model === parentOptions.model
     : policy.routes.some(route => route.provider === provider && route.model === model)
   if (allowed) return
-  throw new Error(`child LLM route "${provider}/${model}" is not allowed for this Session`
+  throw new ToolArgsError([`child LLM route "${provider}/${model}" is not allowed for this Session`
     + (policy === undefined
       ? '; without a recorded model-selection policy, explicit selection is limited to the parent route'
-      : ''))
+      : '')])
 }
 
 /**

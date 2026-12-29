@@ -4738,6 +4738,16 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.content).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
     expect(revisable.content).toContain('NEVER self-sign `[同行同意]` or `[同行判定通过]`')
     expect(revisable.content).toContain('report every agreed/deleted Layer 2 lesson with rationale to the user at session end')
+    const categoriesRe = new RegExp([
+      'hardcoding[\\s\\S]{0,60}constants[\\s\\S]{0,60}magic numbers',
+      '[\\s\\S]{0,60}AST any[\\s\\S]{0,60}network-environment assumptions',
+    ].join(''), 'iu')
+    expect(revisable.content).toMatch(categoriesRe)
+    expect(revisable.content).toMatch(/unguided blind dual review with zero preset redlines, constraints, or hints/iu)
+    expect(revisable.content).toMatch(/code correctness takes priority over existing-test compatibility/iu)
+    expect(revisable.content).toMatch(/never let existing tests constrain or distort/iu)
+    expect(revisable.content).toMatch(/evaluate the feasibility of updating existing tests/iu)
+    expect(revisable.content).toContain('调用命令格式/参数校验类同步错误不触发提醒')
 
     const readOnly = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(readOnly.ok).toBe(true)
@@ -4745,6 +4755,12 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(readOnly.content).toContain('CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md')
     expect(readOnly.content).toContain('NEVER self-sign `[同行同意]` or `[同行判定通过]`')
     expect(readOnly.content).toContain('report every agreed/deleted Layer 2 lesson with rationale to the user at session end')
+    expect(readOnly.content).toMatch(categoriesRe)
+    expect(readOnly.content).toMatch(/unguided blind dual review with zero preset redlines, constraints, or hints/iu)
+    expect(readOnly.content).toMatch(/code correctness takes priority over existing-test compatibility/iu)
+    expect(readOnly.content).toMatch(/never let existing tests constrain or distort/iu)
+    expect(readOnly.content).toMatch(/evaluate the feasibility of updating existing tests/iu)
+    expect(readOnly.content).toContain('调用命令格式/参数校验类同步错误不触发提醒')
   })
 
   it('VE 2.26.0 Problem C: passes through authoritative user intent & annotations in both audit modes, Fail-Soft reads malformed decisions.jsonl, blocks Gate 3 with blocking wording on user_intent_deviation, and migrates intent annotations on supersede', async () => {

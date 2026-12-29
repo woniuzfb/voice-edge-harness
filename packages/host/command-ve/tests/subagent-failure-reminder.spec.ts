@@ -7,6 +7,7 @@ import { assignVeSessionRole, recordFallbackVeSessionRoleEvent } from '../src/se
 import {
   buildSubagentFailureReminderMessage,
   installSubagentFailureReminder,
+  isIgnoredSyncToolError,
   isMonitoredSubagentTool,
   type MinimalToolExecution,
   type MinimalToolExecutionResult,
@@ -350,5 +351,235 @@ describe('subagent-failure-reminder whitebox unit tests', () => {
       { kind: 'sync', sourceLabel: 'subagent', errorSummary: 'direct\nbuild' },
     ])
     expect(messageText(built)).toContain('[subagent] direct build')
+  })
+
+  it('BUG_REPRO (2.37.0): ignores sync structured command-format/parameter validation errors (4 codes incl. ToolArgsError INVALID_ARGS) while failing closed on plain Error messages, runtime/infra/UNSUPPORTED_REASONING_EFFORT, and async settled errors', async () => {
+    const { sessions, emitToolResult, runPreStep } = await createReminderHost()
+    const session = sessions.create(SessionId('sess-wb-format-err'), { meta: { createdAt: 1 } })
+    assignVeSessionRole(session, 'impl-lead', 'draft-format-err')
+
+    // Structured invocation-format / parameter-validation error codes (4 codes)
+    const structuredFormatCases: ReadonlyArray<{
+      readonly toolName: 'subagent' | 'subagent_fork' | 'send_message'
+      readonly name?: string
+      readonly code: string
+      readonly message: string
+    }> = [
+      {
+        toolName: 'subagent',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: prompt is required',
+      },
+      {
+        toolName: 'subagent',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: agent_preset selection is disabled for this tool instance',
+      },
+      {
+        toolName: 'subagent',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: agent_preset must be one of: explorer, reviewer',
+      },
+      {
+        toolName: 'subagent',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: child LLM `provider` must be non-empty',
+      },
+      {
+        toolName: 'subagent_fork',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: child model selection is disabled for this tool instance',
+      },
+      {
+        toolName: 'subagent',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: child LLM `provider` and `model` must be supplied together',
+      },
+      {
+        toolName: 'subagent',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: child LLM `reasoning_effort` requires both `provider` and `model`; supply both or omit all three fields',
+      },
+      {
+        toolName: 'subagent',
+        name: 'ToolArgsError',
+        code: 'INVALID_ARGS',
+        message: 'invalid arguments: child LLM route "openai/gpt-5" is not allowed for this Session',
+      },
+      {
+        toolName: 'subagent',
+        code: 'INVALID_AGENT_NAME',
+        message: 'agent name "investigator-accident-and-concurrency" is invalid; use 1-32 lower-case letters, digits, or hyphens starting with a letter, other than "lead"',
+      },
+      {
+        toolName: 'subagent',
+        code: 'DUPLICATE_AGENT_NAME',
+        message: 'agent name "worker-1" already exists',
+      },
+      {
+        toolName: 'send_message',
+        code: 'AGENT_NAME_NOT_FOUND',
+        message: 'agent "nonexistent-worker" not found',
+      },
+    ]
+    for (let i = 0; i < structuredFormatCases.length; i++) {
+      const tc = structuredFormatCases[i]!
+      emitToolResult(
+        { callId: `c-fmt-${i}-${tc.code}`, name: tc.toolName, agent: { session } },
+        {
+          isError: true,
+          error: {
+            message: tc.message,
+            info: tc.name === undefined ? { code: tc.code } : { name: tc.name, code: tc.code },
+          },
+        },
+      )
+      expect(getReminderMessages(await runPreStep({ session })), `Format code ${tc.code} (#${i}) must be ignored`).toHaveLength(0)
+    }
+
+    // Fail-Closed: plain Error payloads WITHOUT info.code MUST trigger redline even if text matches upstream tool-subagent messages
+    const plainErrorMessages: readonly string[] = [
+      'agent_preset selection is disabled for this tool instance',
+      'agent_preset must be one of: explorer, reviewer',
+      'child LLM `provider` must be non-empty',
+      'child model selection is disabled for this tool instance',
+      'child LLM `provider` and `model` must be supplied together',
+      'child LLM `reasoning_effort` requires both `provider` and `model`; supply both or omit all three fields',
+      'child LLM route "openai/gpt-5" is not allowed for this Session',
+      'child LLM route "openai/gpt-5" is not allowed for this Session; without a recorded model-selection policy, explicit selection is limited to the parent route',
+    ]
+    for (let i = 0; i < plainErrorMessages.length; i++) {
+      emitToolResult(
+        { callId: `c-plain-fc-${i}`, name: 'subagent', agent: { session } },
+        { isError: true, error: { message: plainErrorMessages[i]! } },
+      )
+      expect(
+        getReminderMessages(await runPreStep({ session })),
+        `Plain Error without info.code "${plainErrorMessages[i]}" MUST fail closed and trigger`,
+      ).toHaveLength(1)
+    }
+
+    // Fail-Closed: info present without code MUST trigger
+    emitToolResult(
+      { callId: 'c-info-no-code', name: 'subagent', agent: { session } },
+      {
+        isError: true,
+        error: {
+          message: 'child model selection is disabled for this tool instance',
+          info: { name: 'CustomError' },
+        },
+      },
+    )
+    expect(getReminderMessages(await runPreStep({ session }))).toHaveLength(1)
+
+    // MUST-trigger runtime/infra sync errors (including UNSUPPORTED_REASONING_EFFORT)
+    const mustTriggerCodes = [
+      'NO_PROVIDER',
+      'PROVIDER_CHANGED',
+      'CONTINUATION_UNAVAILABLE',
+      'UNSUPPORTED_CAPABILITY',
+      'PRESET_UNAVAILABLE',
+      'ACTIVATION_CLOSING',
+      'INPUT_CLOSED',
+      'DRAINING',
+      'NOT_RESUMABLE',
+      'UNAUTHORIZED',
+      'DUPLICATE_CHILD',
+      'UNSUPPORTED_REASONING_EFFORT',
+      'NO_ADAPTER',
+      'APPROVAL_REJECTED',
+      'UNKNOWN_TOOL',
+    ] as const
+    for (const code of mustTriggerCodes) {
+      emitToolResult(
+        { callId: `c-rt-${code}`, name: 'subagent', agent: { session } },
+        { isError: true, error: { message: `runtime failure ${code}`, info: { code } } },
+      )
+      expect(getReminderMessages(await runPreStep({ session })), `Runtime code ${code} MUST trigger`).toHaveLength(1)
+    }
+
+    // MUST-trigger plain runtime Error without info
+    emitToolResult(
+      { callId: 'c-rt-plain', name: 'subagent', agent: { session } },
+      { isError: true, error: { message: 'ECONNRESET upstream socket hang up' } },
+    )
+    expect(getReminderMessages(await runPreStep({ session }))).toHaveLength(1)
+
+    // MUST-trigger async subagent-settled(stopReason: 'error')
+    const asyncErr = makeSubagentSettledMessage('error', {
+      senderSessionId: 'child-rt',
+      summary: 'child crashed during execution',
+    })
+    expect(getReminderMessages(await runPreStep({ session, messages: [asyncErr] }))).toHaveLength(1)
+  })
+
+  it('directly validates isIgnoredSyncToolError() edge cases (pure structured info.code Fail-Closed)', () => {
+    expect(isIgnoredSyncToolError({ isError: true })).toBe(false)
+    expect(isIgnoredSyncToolError({ isError: true, error: {} })).toBe(false)
+    expect(isIgnoredSyncToolError({ isError: true, error: { info: { code: 'ABORTED' } } })).toBe(true)
+    expect(isIgnoredSyncToolError({ isError: true, error: { info: { code: 'ABORTED_BEFORE_DISPATCH' } } })).toBe(true)
+    expect(isIgnoredSyncToolError({
+      isError: true,
+      error: { message: 'invalid arguments: ...', info: { name: 'ToolArgsError', code: 'INVALID_ARGS' } },
+    })).toBe(true)
+    expect(isIgnoredSyncToolError({ isError: true, error: { info: { code: 'INVALID_AGENT_NAME' } } })).toBe(true)
+    expect(isIgnoredSyncToolError({ isError: true, error: { info: { code: 'DUPLICATE_AGENT_NAME' } } })).toBe(true)
+    expect(isIgnoredSyncToolError({ isError: true, error: { info: { code: 'AGENT_NAME_NOT_FOUND' } } })).toBe(true)
+    expect(isIgnoredSyncToolError({ isError: true, error: { info: { code: 'UNSUPPORTED_REASONING_EFFORT' } } })).toBe(false)
+    expect(isIgnoredSyncToolError({
+      isError: true,
+      error: { message: 'child LLM route "a/b" is not allowed for this Session' },
+    })).toBe(false)
+    expect(isIgnoredSyncToolError({
+      isError: true,
+      error: {
+        message: 'child model selection is disabled for this tool instance',
+        info: { name: 'CustomError' },
+      },
+    })).toBe(false)
+  })
+
+  it('covers non-error tool results, empty/non-text fallback summaries, unknown async sender, and duplicate async error deduplication', async () => {
+    const { sessions, emitToolResult, runPreStep } = await createReminderHost()
+    const session = sessions.create(SessionId('sess-edge-cov'), { meta: { createdAt: 1 } })
+    assignVeSessionRole(session, 'impl-lead', 'draft-edge-cov')
+
+    // Non-error tools/result is ignored
+    emitToolResult(
+      { callId: 'c-ok', name: 'subagent', agent: { session } },
+      { isError: false },
+    )
+    expect(getReminderMessages(await runPreStep({ session }))).toHaveLength(0)
+
+    // Sync error with blank error.message and undefined content falls back to generic summary
+    emitToolResult(
+      { callId: 'c-empty-undef', name: 'subagent', agent: { session } },
+      { isError: true, error: { message: '   ' } },
+    )
+    const fallback1 = getReminderMessages(await runPreStep({ session }))
+    expect(fallback1).toHaveLength(1)
+    expect(messageText(fallback1[0]!)).toContain('subagent tool returned an error')
+
+    // Sync error with non-text content block falls back to generic summary
+    emitToolResult(
+      { callId: 'c-non-text', name: 'subagent', agent: { session } },
+      { isError: true, content: [{ type: 'image' }, { type: 'text', text: '   ' }] },
+    )
+    const fallback2 = getReminderMessages(await runPreStep({ session }))
+    expect(fallback2).toHaveLength(1)
+    expect(messageText(fallback2[0]!)).toContain('subagent tool returned an error')
+
+    // Async error with whitespace-only summary, missing senderSessionId, empty content, plus duplicate dedupe
+    const blankAsync = makeSubagentSettledMessage('error', { summary: '   ', text: '   ' })
+    const deduped = getReminderMessages(await runPreStep({ session, messages: [blankAsync, blankAsync] }))
+    expect(deduped).toHaveLength(1)
+    expect(messageText(deduped[0]!)).toContain('subagent "unknown" settled with stopReason="error"')
   })
 })

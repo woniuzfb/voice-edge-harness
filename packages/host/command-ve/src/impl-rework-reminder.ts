@@ -97,6 +97,9 @@ function resolveSessionCwd(ctx: Context, session: { readonly header: unknown }):
  * Walk upward from `startDir` (zero child processes, never falling back to `process.cwd()`)
  * to locate the nearest repository root containing a real non-symlink `.memory/DEGRADED_REVIEW`
  * directory. Stops and returns `undefined` if `.git` is reached without `.memory/DEGRADED_REVIEW`.
+ *
+ * @param startDir - Directory path from which upward traversal begins.
+ * @returns Resolved repository root path, or `undefined` if none is found.
  */
 export async function resolveMemoryRepoRoot(startDir: string): Promise<string | undefined> {
   const trimmed = startDir.trim()
@@ -124,6 +127,10 @@ export async function resolveMemoryRepoRoot(startDir: string): Promise<string | 
  * Check whether `.memory/DEGRADED_REVIEW/` under `repoRoot` contains a real, non-symlink
  * `manifest.json` (`<= 1 MiB`) whose `draft_id === draftId` and `lifecycle_state === 'finalized'`.
  * Fail-Closed: returns `false` on any missing directory, symlink, malformed JSON, or I/O error.
+ *
+ * @param repoRoot - Repository root directory containing `.memory/DEGRADED_REVIEW`.
+ * @param draftId - Foreman draft identifier to match against run manifests.
+ * @returns `true` if a finalized manifest for `draftId` exists; otherwise `false`.
  */
 export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string): Promise<boolean> {
   const trimmedDraftId = draftId.trim()
@@ -182,6 +189,9 @@ export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string)
 /**
  * Check whether `message` is the initial `/ve run impl` startup prompt by
  * scanning every `type === 'text'` content block for the startup marker.
+ *
+ * @param message - Candidate user message to inspect.
+ * @returns `true` when any text block contains the `/ve run impl` startup marker.
  */
 export function isVeImplStartupPromptMessage(message: UserMessage): boolean {
   for (const block of message.content) {
@@ -192,7 +202,11 @@ export function isVeImplStartupPromptMessage(message: UserMessage): boolean {
   return false
 }
 
-/** Build the compact durable `<system-reminder>` notice message for `impl-lead`. */
+/**
+ * Build the compact durable `<system-reminder>` notice message for `impl-lead`.
+ *
+ * @returns Durable notice `UserMessage` carrying the post-finalize rework protocol.
+ */
 export function buildImplReworkReminderMessage(): UserMessage {
   return createUserMessage({
     content: [{ type: 'text', text: VE_IMPL_REWORK_REMINDER_TEXT }],
@@ -212,6 +226,8 @@ const isSignalAborted = (sig: AbortSignal): boolean => sig.aborted
  * Register AFTER `installSubagentFailureReminder(ctx)` with `{ prepend: true }`
  * so this listener wraps the outer onion layer and sees any failure-halt notice
  * appended by downstream listeners before deciding whether to inject.
+ *
+ * @param ctx - Cordis context hosting the VE plugin listeners.
  */
 export function installImplReworkReminder(ctx: Context): void {
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next): Promise<PreStepDecision> => {

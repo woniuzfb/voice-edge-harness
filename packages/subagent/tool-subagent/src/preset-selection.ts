@@ -1,5 +1,6 @@
 /** Deployment-owned preset choices for one delegation tool. */
 import type { SubagentProvider } from '@deepseek-ai/dsh-subagent'
+import { ToolArgsError } from '@deepseek-ai/dsh-tools'
 
 /** Optional default and model-selectable preset ids for a spawn tool. */
 export interface PresetSelectionConfig {
@@ -57,15 +58,16 @@ export class SubagentPresetSelection {
 
   /**
    * Validate model input and apply the deployment default.
+   * Throws `ToolArgsError` (`INVALID_ARGS`) when model selection is disabled or the value is unlisted.
    * @param request - Model-supplied tool arguments.
    * @returns Selected preset id, or omission to inherit the parent.
    */
   resolve(request: PresetSelectionRequest): string | undefined {
     const id = request.agent_preset
     if (id === undefined) return this.config.agentPreset
-    if (this.choices === undefined) throw new Error('agent_preset selection is disabled for this tool instance')
+    if (this.choices === undefined) throw new ToolArgsError(['agent_preset selection is disabled for this tool instance'])
     if (typeof id !== 'string' || !this.choices.includes(id)) {
-      throw new Error(`agent_preset must be one of: ${this.choices.join(', ')}`)
+      throw new ToolArgsError([`agent_preset must be one of: ${this.choices.join(', ')}`])
     }
     return id
   }

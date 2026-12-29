@@ -37,10 +37,13 @@ import { VE_IMPL_STARTUP_PROMPT_MARKER } from './impl-rework-reminder.ts'
 import { formatNextExecutableCommands } from './next-commands.ts'
 import { sha256Hex } from './path-safety.ts'
 import {
+  buildCodeCorrectnessOverTestsRedline,
+  buildEngineeringAssumptionRedline,
   buildImplLeadWriteScopeRedline,
   buildImplScopeGovernanceRedline,
   buildImplStartupConvergenceRedline,
   buildImplStartupWaitAgentRedline,
+  buildSubagentFailureExemptionNote,
 } from './review-protocol-ssot.ts'
 import {
   ensureSeeds,
@@ -298,6 +301,8 @@ export function buildForemanFollowupPrompt(params: {
     `  - Repo instructions (if present): ${join(params.repoRoot, 'AGENTS.md')}`,
     '- Root-cause & user-question boundary (STRICT): read-only code inspection is ONLY for defining scope, write whitelists, and acceptance contracts; NEVER overstep to diagnose root causes or prescribe fix plans on behalf of the Team Lead (NEVER self-investigate root causes or write your own implementation solution into the draft), and pass 100% of the user\'s questions, doubts, and original requirements verbatim to the downstream Team Lead for independent root-cause investigation.',
     '- Architectural user-intent fidelity & authorized-change annotation (STRICT): NEVER deviate from the user\'s original intent without explicit user authorization; if the user explicitly authorizes a change to their original intent during drafting or revision, you MUST explicitly document that authorized change both in the draft body and by appending a `category: "intent_change"` record to `.memory/foreman/drafts/<draft_id>/decisions.jsonl` so downstream `audit-lead` and `impl-lead` can verify it against `state.json.requirement`.',
+    buildEngineeringAssumptionRedline('foreman'),
+    buildCodeCorrectnessOverTestsRedline('foreman'),
     '- User-questioning discipline (STRICT): NEVER ask the user pointless/filler questions (不得向用户问废话) and NEVER ask the user obvious choices whose answer is self-evident from the repository or task context (不得提问任何显而易见的选择给用户); adopt sensible defaults directly and only escalate genuine architectural trade-offs or truly missing business requirements.',
     '- 7 Hard Redlines (STRICTLY FORBIDDEN for Foreman):',
     '  1. NEVER modify production source or test code.',
@@ -568,7 +573,9 @@ export async function executeVeCommand(
           buildImplStartupWaitAgentRedline(),
           '- WRITE-WHITELIST VS. GATE/TEST SCOPE CONFLICT (NO USER ESCALATION): NEVER halt to ask the user, emit `HUMAN_DECISION_REQUIRED`, or present multiple-choice questions when a gate/test conflicts with the frozen write whitelist; resolve on the spot with targeted gates + baseline-delta verification + full in-whitelist closure and dual-review documentation of out-of-whitelist baseline status.',
           buildImplScopeGovernanceRedline('startup'),
-          '- SUBAGENT FAILURE REDLINE REMINDER (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION): whenever a monitored subagent call (`subagent`, `subagent_fork`, or `send_message`; `wait_agent` and `workflow` are excluded) fails synchronously or settles asynchronously with an error, the runtime injects a one-shot `<system-reminder>` at `agent/pre-step` without intercepting tools or counting thresholds; IMMEDIATELY halt in place, report current progress, completed stages, and the exact error details to the user, and NEVER retry, advance stages, forge downstream reports, or finalize.',
+          buildEngineeringAssumptionRedline('impl-startup'),
+          buildCodeCorrectnessOverTestsRedline('impl-startup'),
+          `- SUBAGENT FAILURE REDLINE REMINDER (STRICT IN-PLACE HALT — ZERO TOOL INTERCEPTION): whenever a monitored subagent call (\`subagent\`, \`subagent_fork\`, or \`send_message\`; \`wait_agent\` and \`workflow\` are excluded) fails synchronously or settles asynchronously with an error, the runtime injects a one-shot \`<system-reminder>\` at \`agent/pre-step\` without intercepting tools or counting thresholds; IMMEDIATELY halt in place, report current progress, completed stages, and the exact error details to the user, and NEVER retry, advance stages, forge downstream reports, or finalize.${buildSubagentFailureExemptionNote('startup')}`,
           '- STAGE 4 `ADOPT_A` / `ADOPT_B` CONFIRMED UNFIXED P2 MANDATORY RECORD & USER REPORT: whenever Stage 4 resolves as `ADOPT_A` or `ADOPT_B` with dual-review confirmed unfixed P2 findings, record every unfixed P2 (location, impact, unfixed rationale) in `04_compare_team_vs_degraded.md` and propagate them to Stage 6B (`06_finalize.md`, `/tmp/ve-report-<run_id>.md`, and your final user reply) so the user can decide whether to rework.',
           '- Final response work report `/tmp/` delivery (Stage 6B & post-finalize rework): whenever delivering your final response work report to the user, in addition to chat text and `.memory/` report artifacts, write the complete final response work report to a local `/tmp/` `.md` file (e.g., `/tmp/ve-report-<run_id>.md`) and include a clickable local file path link in your final reply (NEVER use `file://`).',
           '',
