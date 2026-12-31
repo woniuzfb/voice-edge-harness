@@ -637,4 +637,336 @@ describe('impl-rework-reminder', () => {
       expect(dAsyncFail.messages.some(m => m.source.kind === 've-impl-rework-reminder')).toBe(false)
     }
   })
+
+  it('recognizes active post-finalize rework runs via all 3 evidence chains, pre-blocks subagent_failure_guard.tripped, and handles malformed/symlink/priority edges', async () => {
+    // Empty draftId / empty startDir / filesystem root stop
+    expect(await hasFinalizedRunForDraft(tmpdir(), '   ')).toBe(false)
+    expect(await resolveMemoryRepoRoot('   ')).toBeUndefined()
+    expect(await resolveMemoryRepoRoot('/')).toBeUndefined()
+
+    // 1. Evidence chain 1: active manifest with stage_gates stage_6_finalize passed === true
+    {
+      const repo = await createTempRepoWithManifest({
+        runId: '2026-12-31_1001_ev1',
+        rawManifestContent: JSON.stringify({
+          schema_version: 2,
+          run_id: '2026-12-31_1001_ev1',
+          draft_id: 'draft-ev1',
+          lifecycle_state: 'active',
+          stage_gates: [
+            null,
+            'bad',
+            { stage: 'stage_6_finalize', passed: false },
+            { stage: 'stage_6_finalize', passed: 'true' },
+            { stage: 'stage_6_finalize', passed: true },
+          ],
+        }),
+      })
+      expect(await hasFinalizedRunForDraft(repo, 'draft-ev1')).toBe(true)
+
+      const { sessions, runPreStep } = await createReminderHost()
+      const session = sessions.create(SessionId('sess-ev1'), { meta: { createdAt: 1 } })
+      attachSessionCwd(session, repo)
+      assignVeSessionRole(session, 'impl-lead', 'draft-ev1')
+      expect(getReworkReminders(await runPreStep({ session, turn: 2, step: 1 }))).toHaveLength(1)
+    }
+
+    // Negative for chain 1: stage_6_finalize passed is false or non-boolean string
+    {
+      const repo = await createTempRepoWithManifest({
+        runId: '2026-12-31_1001_ev1_neg',
+        rawManifestContent: JSON.stringify({
+          schema_version: 2,
+          draft_id: 'draft-ev1-neg',
+          lifecycle_state: 'active',
+          stage_gates: [
+            { stage: 'stage_6_finalize', passed: false },
+            { stage: 'stage_6_finalize', passed: 'true' },
+          ],
+        }),
+      })
+      expect(await hasFinalizedRunForDraft(repo, 'draft-ev1-neg')).toBe(false)
+    }
+
+    // 2. Evidence chain 2: active manifest with dual_reviews phase === 'post_finalize_rework'
+    {
+      const repo = await createTempRepoWithManifest({
+        runId: '2026-12-31_1002_ev2',
+        rawManifestContent: JSON.stringify({
+          schema_version: 2,
+          draft_id: 'draft-ev2',
+          lifecycle_state: 'active',
+          stage_gates: 'not-an-array',
+          dual_reviews: [null, { stage: 'post_finalize_rework' }, { phase: 'post_finalize_rework' }],
+        }),
+      })
+      expect(await hasFinalizedRunForDraft(repo, 'draft-ev2')).toBe(true)
+    }
+
+    // Negative for chain 2: wrong field name `stage` instead of `phase`, and malformed dual_reviews
+    {
+      const repo = await createTempRepoWithManifest({
+        runId: '2026-12-31_1002_ev2_neg',
+        rawManifestContent: JSON.stringify({
+          schema_version: 2,
+          draft_id: 'draft-ev2-neg',
+          lifecycle_state: 'active',
+          dual_reviews: [{ stage: 'post_finalize_rework' }],
+        }),
+      })
+      expect(await hasFinalizedRunForDraft(repo, 'draft-ev2-neg')).toBe(false)
+    }
+
+    // 3. Evidence chain 3: real non-symlink 06_finalize.md in same run dir; symlink & directory rejected
+    {
+      const repo = await createTempRepoWithManifest({
+        runId: '2026-12-31_1003_ev3',
+        draftId: 'draft-ev3',
+        lifecycleState: 'active',
+      })
+      const runDir = join(repo, '.memory', 've', 'runs', '2026-12-31_1003_ev3')
+      await writeFile(join(runDir, '06_finalize.md'), '# Finalize\n', 'utf8')
+      expect(await hasFinalizedRunForDraft(repo, 'draft-ev3')).toBe(true)
+
+      // Symlink 06_finalize.md must be rejected
+      const repoSym = await createTempRepoWithManifest({
+        runId: '2026-12-31_1003_ev3_sym',
+        draftId: 'draft-ev3-sym',
+        lifecycleState: 'active',
+      })
+      const extFinal = join(repoSym, 'external-finalize.md')
+      await writeFile(extFinal, '# External\n', 'utf8')
+      await symlink(extFinal, join(repoSym, '.memory', 've', 'runs', '2026-12-31_1003_ev3_sym', '06_finalize.md'))
+      expect(await hasFinalizedRunForDraft(repoSym, 'draft-ev3-sym')).toBe(false)
+
+      // Directory 06_finalize.md must be rejected
+      const repoDir = await createTempRepoWithManifest({
+        runId: '2026-12-31_1003_ev3_dir',
+        draftId: 'draft-ev3-dir',
+        lifecycleState: 'active',
+      })
+      await mkdir(join(repoDir, '.memory', 've', 'runs', '2026-12-31_1003_ev3_dir', '06_finalize.md'), { recursive: true })
+      expect(await hasFinalizedRunForDraft(repoDir, 'draft-ev3-dir')).toBe(false)
+    }
+
+    // 4. Pre-block subagent_failure_guard.tripped === true for BOTH active (with all 3 evidences) and tampered finalized
+    {
+      const repoTrippedActive = await createTempRepoWithManifest({
+        runId: '2026-12-31_1004_tripped_active',
+        rawManifestContent: JSON.stringify({
+          schema_version: 2,
+          draft_id: 'draft-tripped-active',
+          lifecycle_state: 'active',
+          subagent_failure_guard: { tripped: true },
+          stage_gates: [{ stage: 'stage_6_finalize', passed: true }],
+          dual_reviews: [{ phase: 'post_finalize_rework' }],
+        }),
+      })
+      await writeFile(
+        join(repoTrippedActive, '.memory', 've', 'runs', '2026-12-31_1004_tripped_active', '06_finalize.md'),
+        '# Final\n',
+        'utf8',
+      )
+      expect(await hasFinalizedRunForDraft(repoTrippedActive, 'draft-tripped-active')).toBe(false)
+
+      const repoTrippedFinalized = await createTempRepoWithManifest({
+        runId: '2026-12-31_1004_tripped_finalized',
+        rawManifestContent: JSON.stringify({
+          schema_version: 2,
+          draft_id: 'draft-tripped-finalized',
+          lifecycle_state: 'finalized',
+          subagent_failure_guard: { tripped: true },
+        }),
+      })
+      expect(await hasFinalizedRunForDraft(repoTrippedFinalized, 'draft-tripped-finalized')).toBe(false)
+
+      // Non-tripped or malformed subagent_failure_guard does NOT block
+      const repoNotTripped = await createTempRepoWithManifest({
+        runId: '2026-12-31_1004_not_tripped',
+        rawManifestContent: JSON.stringify({
+          schema_version: 2,
+          draft_id: 'draft-not-tripped',
+          lifecycle_state: 'finalized',
+          subagent_failure_guard: { tripped: false },
+        }),
+      })
+      expect(await hasFinalizedRunForDraft(repoNotTripped, 'draft-not-tripped')).toBe(true)
+    }
+
+    // 5. Run dir sorting priority (exact match, suffix match, unrelated), non-dir entries, and non-object JSON
+    {
+      const repo = await createTempRepoWithManifest({ createDegradedReviewDir: false })
+      const runsDir = join(repo, '.memory', 've', 'runs')
+      await mkdir(join(runsDir, 'unrelated_run'), { recursive: true })
+      await mkdir(join(runsDir, '2026-12-31_1005_draft-prio'), { recursive: true })
+      await mkdir(join(runsDir, 'draft-prio'), { recursive: true })
+      await writeFile(join(runsDir, 'INDEX.md'), '# index\n', 'utf8')
+      await writeFile(join(runsDir, 'draft-prio', 'manifest.json'), '[]', 'utf8')
+      await writeFile(
+        join(runsDir, '2026-12-31_1005_draft-prio', 'manifest.json'),
+        JSON.stringify({ schema_version: 2, draft_id: 'draft-prio', lifecycle_state: 'unknown_state' }),
+        'utf8',
+      )
+      await writeFile(
+        join(runsDir, 'unrelated_run', 'manifest.json'),
+        JSON.stringify({ schema_version: 2, draft_id: 'draft-prio', lifecycle_state: 'finalized' }),
+        'utf8',
+      )
+      expect(await hasFinalizedRunForDraft(repo, 'draft-prio')).toBe(true)
+
+      // 5b. Bidirectional multi-timestamp tie-breaking: newer run wins over older run for the same draft_id
+      const repoNewFinalized = await createTempRepoWithManifest({ createDegradedReviewDir: false })
+      const runsDirNewFinalized = join(repoNewFinalized, '.memory', 've', 'runs')
+      const draftIdMulti = 'draft-multi-ts'
+      await mkdir(join(runsDirNewFinalized, `2026-12-30_0100_${draftIdMulti}`), { recursive: true })
+      await mkdir(join(runsDirNewFinalized, `2026-12-31_0742_${draftIdMulti}`), { recursive: true })
+      await writeFile(
+        join(runsDirNewFinalized, `2026-12-30_0100_${draftIdMulti}`, 'manifest.json'),
+        JSON.stringify({
+          schema_version: 2,
+          draft_id: draftIdMulti,
+          lifecycle_state: 'active',
+          subagent_failure_guard: { tripped: true, reason: 'older run tripped' },
+        }),
+        'utf8',
+      )
+      await writeFile(
+        join(runsDirNewFinalized, `2026-12-31_0742_${draftIdMulti}`, 'manifest.json'),
+        JSON.stringify({
+          schema_version: 2,
+          draft_id: draftIdMulti,
+          lifecycle_state: 'finalized',
+        }),
+        'utf8',
+      )
+      expect(await hasFinalizedRunForDraft(repoNewFinalized, draftIdMulti)).toBe(true)
+
+      const repoNewTripped = await createTempRepoWithManifest({ createDegradedReviewDir: false })
+      const runsDirNewTripped = join(repoNewTripped, '.memory', 've', 'runs')
+      await mkdir(join(runsDirNewTripped, `2026-12-30_0100_${draftIdMulti}`), { recursive: true })
+      await mkdir(join(runsDirNewTripped, `2026-12-31_0742_${draftIdMulti}`), { recursive: true })
+      await writeFile(
+        join(runsDirNewTripped, `2026-12-30_0100_${draftIdMulti}`, 'manifest.json'),
+        JSON.stringify({
+          schema_version: 2,
+          draft_id: draftIdMulti,
+          lifecycle_state: 'finalized',
+        }),
+        'utf8',
+      )
+      await writeFile(
+        join(runsDirNewTripped, `2026-12-31_0742_${draftIdMulti}`, 'manifest.json'),
+        JSON.stringify({
+          schema_version: 2,
+          draft_id: draftIdMulti,
+          lifecycle_state: 'active',
+          subagent_failure_guard: { tripped: true, reason: 'newer run tripped' },
+        }),
+        'utf8',
+      )
+      expect(await hasFinalizedRunForDraft(repoNewTripped, draftIdMulti)).toBe(false)
+    }
+  })
+
+  it('resolves multi-candidate cwd sources with deduplication, falls back to session.header.cwd on drift, and respects mid-loop AbortSignal', async () => {
+    const primaryRepo = await createTempRepoWithManifest({
+      runId: '2026-12-31_1100_draft-drift',
+      draftId: 'draft-drift',
+      lifecycleState: 'finalized',
+    })
+    const primarySub = join(primaryRepo, 'packages', 'a')
+    await mkdir(primarySub, { recursive: true })
+
+    // A separate VE repo without draft-drift (and two subdirs to exercise seenRepoRoots deduplication)
+    const otherVeRepo = await createTempRepoWithManifest({
+      runId: '2026-12-31_1100_draft-other',
+      draftId: 'draft-other',
+      lifecycleState: 'finalized',
+    })
+    const otherSubA = join(otherVeRepo, 'sub-a')
+    const otherSubB = join(otherVeRepo, 'sub-b')
+    await mkdir(otherSubA, { recursive: true })
+    await mkdir(otherSubB, { recursive: true })
+
+    // A worktree / temp dir with .git and no .memory/ve/runs
+    const driftedWorktree = await createTempRepoWithManifest({
+      createDegradedReviewDir: false,
+      createGitMarker: true,
+    })
+
+    const stubWorkingDirectory = (ctx: Context, wd: unknown): void => {
+      const origGet = ctx.get.bind(ctx) as (key: string) => unknown
+      ctx.get = ((key: string) => (key === 'workingDirectory' ? wd : origGet(key))) as typeof ctx.get
+    }
+
+    // 1. workingDirectory.get -> drifted worktree, current() -> other VE repo sub-a,
+    //    defaultDirectory -> other VE repo sub-b (same repoRoot deduped!), header.cwd -> primaryRepo -> falls back and injects!
+    {
+      const { ctx, sessions, runPreStep } = await createReminderHost()
+      stubWorkingDirectory(ctx, {
+        get: () => `  ${driftedWorktree}  `,
+        current: () => otherSubA,
+        defaultDirectory: otherSubB,
+      })
+
+      const session = sessions.create(SessionId('sess-drift-fallback'), { meta: { createdAt: 1 } })
+      attachSessionCwd(session, primarySub)
+      assignVeSessionRole(session, 'impl-lead', 'draft-drift')
+
+      const decision = await runPreStep({ session, turn: 2, step: 1 })
+      expect(getReworkReminders(decision)).toHaveLength(1)
+    }
+
+    // 2. Duplicate normalized paths and whitespace-only values are deduplicated/skipped; workingDirectory without get/current
+    {
+      const { ctx, sessions, runPreStep } = await createReminderHost()
+      stubWorkingDirectory(ctx, { defaultDirectory: '   ' })
+
+      const session = sessions.create(SessionId('sess-wd-dedupe'), { meta: { createdAt: 2 } })
+      attachSessionCwd(session, primaryRepo)
+      assignVeSessionRole(session, 'impl-lead', 'draft-drift')
+      expect(getReworkReminders(await runPreStep({ session, turn: 2, step: 1 }))).toHaveLength(1)
+
+      // Exact duplicate candidate from get() and current() hits seen.has(normalized)
+      stubWorkingDirectory(ctx, {
+        get: () => primaryRepo,
+        current: () => `${primaryRepo}/`,
+        defaultDirectory: primaryRepo,
+      })
+      expect(getReworkReminders(await runPreStep({ session, turn: 2, step: 1 }))).toHaveLength(1)
+    }
+
+    // 3. Deterministic mid-loop AbortSignal checks (top-of-listener, loop-entry, after resolveMemoryRepoRoot, after miss, and after hit)
+    {
+      const { ctx, sessions, runPreStep } = await createReminderHost()
+      stubWorkingDirectory(ctx, {
+        get: () => otherSubA,
+        current: () => primaryRepo,
+      })
+
+      const session = sessions.create(SessionId('sess-midloop-abort'), { meta: { createdAt: 3 } })
+      attachSessionCwd(session, primaryRepo)
+      assignVeSessionRole(session, 'impl-lead', 'draft-drift')
+
+      const makeCountdownAbortSignal = (abortAtCheck: number): AbortSignal => {
+        let checks = 0
+        return {
+          get aborted() {
+            checks += 1
+            return checks >= abortAtCheck
+          },
+        } as AbortSignal
+      }
+
+      for (const abortAt of [2, 3, 4, 5, 8]) {
+        const res = await runPreStep({
+          session,
+          turn: 2,
+          step: 1,
+          signal: makeCountdownAbortSignal(abortAt),
+        })
+        expect(getReworkReminders(res)).toHaveLength(0)
+      }
+    }
+  })
 })

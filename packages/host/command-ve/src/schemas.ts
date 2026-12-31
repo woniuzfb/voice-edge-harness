@@ -1028,10 +1028,19 @@ export function validateWorkspaceRegistry(
       }
       const startLen = errors.length
       checkNonEmptyStrings(item, ['repo_root', 'last_seen_at'], prefix, errors)
+      let layoutVersion: number | undefined
+      if (item.layout_version !== undefined) {
+        if (!isPositiveInt(item.layout_version)) {
+          errors.push(`${prefix}.layout_version must be a positive integer.`)
+        } else {
+          layoutVersion = item.layout_version
+        }
+      }
       if (errors.length === startLen) {
         workspaces.push({
           repo_root: item.repo_root as string,
           last_seen_at: item.last_seen_at as string,
+          ...(layoutVersion !== undefined ? { layout_version: layoutVersion } : {}),
         })
       }
     }

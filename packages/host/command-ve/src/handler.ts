@@ -34,6 +34,7 @@ import {
   resumeDraft,
 } from './drafts.ts'
 import { VE_IMPL_STARTUP_PROMPT_MARKER } from './impl-rework-reminder.ts'
+import { ensureRepoMemoryLayout } from './layout-migration.ts'
 import { formatNextExecutableCommands } from './next-commands.ts'
 import { sha256Hex } from './path-safety.ts'
 import {
@@ -390,21 +391,31 @@ export async function executeVeCommand(
   await ensureSeeds(globalVeDir)
 
   const cwd = resolveInvocationCwd(ctx, invocation)
+  const repoRoot = await resolveRepoRoot(cwd, env)
+  const layoutResult = await ensureRepoMemoryLayout(repoRoot, env)
+  if (!layoutResult.ok) {
+    return {
+      kind: 'error',
+      text: [
+        'VE `.memory/` layout migration blocked. Resolve the issues below and retry:',
+        ...layoutResult.errors.map(err => `- ${err}`),
+      ].join('\n'),
+    }
+  }
 
   switch (command.kind) {
     case 'bare': {
-      const snapshot = await getVeStatus(cwd, env)
+      const snapshot = await getVeStatus(repoRoot, env)
       return {
         kind: 'success',
         text: `${formatStatusSnapshot(snapshot)}\n\n${VE_USAGE}`,
       }
     }
     case 'status': {
-      const snapshot = await getVeStatus(cwd, env)
+      const snapshot = await getVeStatus(repoRoot, env)
       return { kind: 'success', text: formatStatusSnapshot(snapshot) }
     }
     case 'task': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       await reconcileDecisionJournal(env)
       await registerWorkspace(repoRoot, env)
       await tryEnsureRepoRoleLessons(repoRoot)
@@ -475,7 +486,6 @@ export async function executeVeCommand(
       }
     }
     case 'resume': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       const resumed = await resumeDraft(repoRoot, command.draftId, {
         ...(command.instruction === undefined ? {} : { instruction: command.instruction }),
         attachmentHashes: hashAttachments(invocation),
@@ -544,7 +554,6 @@ export async function executeVeCommand(
       return { kind: 'success', text: summary }
     }
     case 'run': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       if (command.mode === 'impl') {
         const loaded = await loadFrozenDraftForRun(repoRoot, command.draftId)
         if (!loaded.ok) {
@@ -621,7 +630,6 @@ export async function executeVeCommand(
       }
     }
     case 'audit': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       const audit = await generateAuditPrompt(repoRoot, command.draftId, {
         readOnly: command.readOnly,
         maxRounds: command.maxRounds,
@@ -639,7 +647,6 @@ export async function executeVeCommand(
       }
     }
     case 'check': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       const result = await checkDraftGates(repoRoot, command.draftId, { env })
       return {
         kind: result.ok ? 'success' : 'error',
@@ -647,7 +654,6 @@ export async function executeVeCommand(
       }
     }
     case 'close': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       const closed = await closeDraft(repoRoot, command.draftId)
       if (!closed.ok) {
         return { kind: 'error', text: closed.error }
@@ -658,7 +664,6 @@ export async function executeVeCommand(
       }
     }
     case 'freeze': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       const frozen = await freezeDraft(repoRoot, command.draftId, { env })
       if (!frozen.ok) {
         return {
@@ -676,7 +681,6 @@ export async function executeVeCommand(
       }
     }
     case 'review': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       await reconcileDecisionJournal(env)
       const summary = await reviewProposals(repoRoot, {
         includeDeferred: command.includeDeferred,
@@ -700,7 +704,6 @@ export async function executeVeCommand(
       }
     }
     case 'decide': {
-      const repoRoot = await resolveRepoRoot(cwd, env)
       await reconcileDecisionJournal(env)
       const decided = await decideProposal(command.propId, command.decision, {
         nextReviewAt: command.nextReviewAt,

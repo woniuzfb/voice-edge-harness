@@ -933,6 +933,8 @@ export interface WorkspaceRegistryEntry {
   readonly repo_root: string
   /** ISO-8601 timestamp when last seen. */
   readonly last_seen_at: string
+  /** Optional repository-local VE `.memory/` layout schema version (positive integer). */
+  readonly layout_version?: number
 }
 
 /** Global `workspaces.json` registry file schema. */

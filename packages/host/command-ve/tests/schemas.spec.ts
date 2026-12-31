@@ -186,10 +186,35 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       schema_version: 1,
       workspaces: ['bad-item', { repo_root: '', last_seen_at: '' }],
     }, 'ws').ok).toBe(false)
-    expect(validateWorkspaceRegistry({
+    const validWithoutLayout = validateWorkspaceRegistry({
       schema_version: 1,
       workspaces: [{ repo_root: '/repo', last_seen_at: '2026-11-29T00:00:00Z' }],
-    }, 'ws').ok).toBe(true)
+    }, 'ws')
+    expect(validWithoutLayout.ok).toBe(true)
+    if (validWithoutLayout.ok) {
+      expect(validWithoutLayout.value.workspaces[0]).toEqual({
+        repo_root: '/repo',
+        last_seen_at: '2026-11-29T00:00:00Z',
+      })
+      expect('layout_version' in validWithoutLayout.value.workspaces[0]!).toBe(false)
+    }
+
+    const validWithLayout = validateWorkspaceRegistry({
+      schema_version: 1,
+      workspaces: [{ repo_root: '/repo', last_seen_at: '2026-11-29T00:00:00Z', layout_version: 2 }],
+    }, 'ws')
+    expect(validWithLayout.ok).toBe(true)
+    if (validWithLayout.ok) {
+      expect(validWithLayout.value.workspaces[0]?.layout_version).toBe(2)
+    }
+
+    for (const badVersion of [0, -1, 1.5, '2', null]) {
+      const invalid = validateWorkspaceRegistry({
+        schema_version: 1,
+        workspaces: [{ repo_root: '/repo', last_seen_at: '2026-11-29T00:00:00Z', layout_version: badVersion }],
+      }, 'ws')
+      expect(invalid.ok).toBe(false)
+    }
 
     expect(validateLessonStatsFile(null, 'st').ok).toBe(false)
     expect(validateLessonStatsFile({

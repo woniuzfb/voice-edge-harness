@@ -53,10 +53,23 @@ export const VE_IMPL_REWORK_REMINDER_TEXT = buildImplReworkReminderText()
 
 const VE_IMPL_REWORK_REMINDER_SUMMARY = buildImplReworkReminderSummary()
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
 async function isRealDirectory(dirPath: string): Promise<boolean> {
   try {
     const st = await lstat(dirPath)
     return !st.isSymbolicLink() && st.isDirectory()
+  } catch {
+    return false
+  }
+}
+
+async function isRealFile(filePath: string): Promise<boolean> {
+  try {
+    const st = await lstat(filePath)
+    return !st.isSymbolicLink() && st.isFile()
   } catch {
     return false
   }
@@ -71,27 +84,60 @@ async function pathExistsLstat(targetPath: string): Promise<boolean> {
   }
 }
 
-function resolveSessionCwd(ctx: Context, session: { readonly header: unknown }): string | undefined {
+function resolveSessionCwdCandidates(
+  ctx: Context,
+  session: { readonly header: unknown },
+): string[] {
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const pushCandidate = (dir: unknown): void => {
+    if (typeof dir !== 'string') return
+    const trimmed = dir.trim()
+    if (trimmed.length === 0) return
+    const normalized = resolve(trimmed)
+    if (seen.has(normalized)) return
+    seen.add(normalized)
+    candidates.push(normalized)
+  }
+
   const wdService = ctx.get('workingDirectory') as MinimalWorkingDirectoryService | undefined
   if (wdService !== undefined) {
     if (typeof wdService.get === 'function') {
-      const fromSession = wdService.get(session)
-      if (typeof fromSession === 'string' && fromSession.trim().length > 0) return fromSession
+      pushCandidate(wdService.get(session))
     }
     if (typeof wdService.current === 'function') {
-      const fromCurrent = wdService.current()
-      if (typeof fromCurrent === 'string' && fromCurrent.trim().length > 0) return fromCurrent
+      pushCandidate(wdService.current())
     }
-    if (typeof wdService.defaultDirectory === 'string' && wdService.defaultDirectory.trim().length > 0) {
-      return wdService.defaultDirectory
-    }
+    pushCandidate(wdService.defaultDirectory)
   }
   const header = session.header
-  if (typeof header === 'object' && header !== null && 'cwd' in header) {
-    const cwd = (header as { readonly cwd?: unknown }).cwd
-    if (typeof cwd === 'string' && cwd.trim().length > 0) return cwd
+  if (isPlainObject(header) && 'cwd' in header) {
+    pushCandidate(header.cwd)
   }
-  return undefined
+  return candidates
+}
+
+async function hasPriorFinalizeOrReworkEvidence(
+  runDir: string,
+  parsed: Record<string, unknown>,
+): Promise<boolean> {
+  if (
+    Array.isArray(parsed.stage_gates)
+    && parsed.stage_gates.some(
+      gate => isPlainObject(gate) && gate.stage === 'stage_6_finalize' && gate.passed === true,
+    )
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(parsed.dual_reviews)
+    && parsed.dual_reviews.some(
+      review => isPlainObject(review) && review.phase === 'post_finalize_rework',
+    )
+  ) {
+    return true
+  }
+  return isRealFile(join(runDir, '06_finalize.md'))
 }
 
 /**
@@ -127,12 +173,19 @@ export async function resolveMemoryRepoRoot(startDir: string): Promise<string | 
 
 /**
  * Check whether `.memory/ve/runs/` under `repoRoot` contains a real, non-symlink
- * `manifest.json` (`<= 1 MiB`) whose `draft_id === draftId` and `lifecycle_state === 'finalized'`.
+ * `manifest.json` (`<= 1 MiB`) whose `draft_id === draftId` has reached finalization
+ * or entered post-finalize rework:
+ * - Pre-blocks any matching manifest with `subagent_failure_guard.tripped === true` (returns `false`).
+ * - Returns `true` when `lifecycle_state === 'finalized'`.
+ * - Returns `true` when `lifecycle_state === 'active'` and verifiable prior finalize/rework
+ *   evidence exists (`stage_gates` includes `{ stage: 'stage_6_finalize', passed: true }`,
+ *   `dual_reviews` includes `{ phase: 'post_finalize_rework' }`, or a real non-symlink
+ *   `06_finalize.md` file exists in the same run directory).
  * Fail-Closed: returns `false` on any missing directory, symlink, malformed JSON, or I/O error.
  *
  * @param repoRoot - Repository root directory containing `.memory/ve/runs`.
  * @param draftId - Foreman draft identifier to match against run manifests.
- * @returns `true` if a finalized manifest for `draftId` exists; otherwise `false`.
+ * @returns `true` if a finalized or post-finalize-rework manifest for `draftId` exists; otherwise `false`.
  */
 export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string): Promise<boolean> {
   const trimmedDraftId = draftId.trim()
@@ -151,9 +204,11 @@ export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string)
   let entries: Dirent[]
   try {
     entries = await readdir(runsDir, { withFileTypes: true })
+  /* v8 ignore start -- unexpected OS readdir failure on a verified directory */
   } catch {
     return false
   }
+  /* v8 ignore stop */
 
   const dirNames: string[] = []
   for (const entry of entries) {
@@ -166,23 +221,32 @@ export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string)
     if (name.endsWith(trimmedDraftId)) return 1
     return 2
   }
-  dirNames.sort((a, b) => priorityOf(a) - priorityOf(b))
+  dirNames.sort((a, b) => {
+    const diff = priorityOf(a) - priorityOf(b)
+    return diff !== 0 ? diff : b.localeCompare(a)
+  })
 
   for (const dirName of dirNames) {
-    const manifestPath = join(runsDir, dirName, 'manifest.json')
+    const runDir = join(runsDir, dirName)
+    const manifestPath = join(runDir, 'manifest.json')
     try {
       const st = await lstat(manifestPath)
       if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_MANIFEST_BYTES) continue
       const raw = await readFile(manifestPath, 'utf8')
       const parsed: unknown = JSON.parse(raw)
+      if (!isPlainObject(parsed) || parsed.draft_id !== trimmedDraftId) continue
       if (
-        typeof parsed === 'object'
-        && parsed !== null
-        && !Array.isArray(parsed)
-        && 'draft_id' in parsed
-        && 'lifecycle_state' in parsed
-        && (parsed as { readonly draft_id?: unknown }).draft_id === trimmedDraftId
-        && (parsed as { readonly lifecycle_state?: unknown }).lifecycle_state === 'finalized'
+        isPlainObject(parsed.subagent_failure_guard)
+        && parsed.subagent_failure_guard.tripped === true
+      ) {
+        return false
+      }
+      if (parsed.lifecycle_state === 'finalized') {
+        return true
+      }
+      if (
+        parsed.lifecycle_state === 'active'
+        && await hasPriorFinalizeOrReworkEvidence(runDir, parsed)
       ) {
         return true
       }
@@ -263,17 +327,27 @@ export function installImplReworkReminder(ctx: Context): void {
       return decision
     }
 
-    // Post-finalize gate (Fail-Closed): only inject once a finalized run manifest exists for this draftId.
+    // Post-finalize gate (Fail-Closed): only inject once a finalized or post-finalize-rework run manifest exists for this draftId.
     const draftId = veRole.draftId?.trim()
     if (!draftId) return decision
 
-    const startDir = resolveSessionCwd(ctx, agent.session)
-    if (!startDir) return decision
+    const cwdCandidates = resolveSessionCwdCandidates(ctx, agent.session)
+    if (cwdCandidates.length === 0) return decision
 
-    const repoRoot = await resolveMemoryRepoRoot(startDir)
-    if (!repoRoot || isSignalAborted(signal)) return decision
-
-    const finalized = await hasFinalizedRunForDraft(repoRoot, draftId)
+    const seenRepoRoots = new Set<string>()
+    let finalized = false
+    for (const startDir of cwdCandidates) {
+      if (isSignalAborted(signal)) return decision
+      const repoRoot = await resolveMemoryRepoRoot(startDir)
+      if (isSignalAborted(signal)) return decision
+      if (!repoRoot || seenRepoRoots.has(repoRoot)) continue
+      seenRepoRoots.add(repoRoot)
+      if (await hasFinalizedRunForDraft(repoRoot, draftId)) {
+        finalized = true
+        break
+      }
+      if (isSignalAborted(signal)) return decision
+    }
     if (!finalized || isSignalAborted(signal)) return decision
 
     return {

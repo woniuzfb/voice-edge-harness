@@ -2,8 +2,14 @@ import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { migrateVeMemoryLayout } from '../../../../scripts/migrate-ve-memory-layout.ts'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { upsertWorkspaceEntryUnlocked, withWorkspacesLock } from '../src/broker.ts'
+import {
+  CURRENT_VE_MEMORY_LAYOUT_VERSION,
+  ensureRepoMemoryLayout,
+  hasLegacyVeMemoryLayout,
+  migrateVeMemoryLayout,
+} from '../src/layout-migration.ts'
 import {
   resolveVePath,
   VE_DRAFTS_DIR_SEGMENTS,
@@ -288,18 +294,60 @@ describe('TC-26: migrateVeMemoryLayout two-phase fail-closed idempotent migratio
     expect(second.changes).toBe(0)
   })
 
-  it('fails closed in Phase 1 with zero writes on active manifest, active lock, symlink, hash conflict, or unknown legacy entry', async () => {
-    // Active manifest
+  it('migrates historical active manifests while still failing closed on corrupted manifests, active locks, symlinks, hash conflicts, or unknown legacy entries', async () => {
+    // Historical active manifest is allowed and migrated with internal paths rewritten & lifecycle_state preserved
     {
       const repo = await makeTempRepo('ve-migrate-active-')
+      await writeText(
+        repo,
+        '.memory/DEGRADED_REVIEW/2026-12-31_0001_active/manifest.json',
+        `${JSON.stringify({
+          schema_version: 2,
+          run_id: '2026-12-31_0001_active',
+          lifecycle_state: 'active',
+          task_prompt: '.memory/prompt/a.md',
+          report_ref: '.memory/report/2026-12-31_0001_active/01_design.md',
+        })}\n`,
+      )
+      await writeText(repo, '.memory/prompt/a.md', '# a\n')
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(true)
+      expect(res.changes).toBeGreaterThan(0)
+      expect(existsSync(join(repo, '.memory/prompt/a.md'))).toBe(false)
+      expect(existsSync(join(repo, '.memory/ve/prompts/a.md'))).toBe(true)
+      const migrated = JSON.parse(
+        await readFile(join(repo, '.memory/ve/runs/2026-12-31_0001_active/manifest.json'), 'utf8'),
+      ) as { lifecycle_state: string; task_prompt: string; report_ref: string }
+      expect(migrated.lifecycle_state).toBe('active')
+      expect(migrated.task_prompt).toBe('.memory/ve/prompts/a.md')
+      expect(migrated.report_ref).toBe('.memory/ve/runs/2026-12-31_0001_active/01_design.md')
+    }
+
+    // Active manifest coexisting with a corrupted manifest still fails closed with zero writes
+    {
+      const repo = await makeTempRepo('ve-migrate-active-corrupt-')
       await writeText(repo, '.memory/DEGRADED_REVIEW/2026-12-31_0001_active/manifest.json', '{"lifecycle_state":"active"}\n')
+      await writeText(repo, '.memory/report/2026-12-31_0002_bad/manifest.json', '{not-json\n')
       await writeText(repo, '.memory/prompt/a.md', '# a\n')
       const res = await migrateVeMemoryLayout(repo)
       expect(res.ok).toBe(false)
       expect(res.changes).toBe(0)
-      expect(res.errors.some(e => e.includes('Active VE run manifest'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Corrupted manifest JSON'))).toBe(true)
       expect(existsSync(join(repo, '.memory/prompt/a.md'))).toBe(true)
       expect(existsSync(join(repo, '.memory/ve/prompts/a.md'))).toBe(false)
+    }
+
+    // Active manifest coexisting with an active lock is still blocked by the lock
+    {
+      const repo = await makeTempRepo('ve-migrate-active-lock-')
+      await writeText(repo, '.memory/DEGRADED_REVIEW/2026-12-31_0001_active/manifest.json', '{"lifecycle_state":"active"}\n')
+      await writeText(repo, '.memory/ve/.ve-queue.lock', 'pid=999\n')
+      await writeText(repo, '.memory/prompt/a.md', '# a\n')
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors.some(e => e.includes('.ve-queue.lock'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/prompt/a.md'))).toBe(true)
     }
 
     // Active lock file
@@ -526,6 +574,587 @@ describe('TC-26: migrateVeMemoryLayout two-phase fail-closed idempotent migratio
       expect(res.errors.some(e => e.includes('.memory/ve/drafts/d2/.draft.lock'))).toBe(true)
       expect(existsSync(join(repo, '.memory/prompt/b.md'))).toBe(true)
       expect(existsSync(join(repo, '.memory/ve/prompts/b.md'))).toBe(false)
+    }
+
+    // 14. Root & child symlink defense (.memory/report, .memory/prompt, .memory/foreman/drafts, non-.lock child)
+    {
+      const repo = await makeTempRepo('ve-migrate-report-root-sym-')
+      const outside = await makeTempRepo('ve-migrate-report-root-outside-')
+      await mkdir(join(repo, '.memory'), { recursive: true })
+      await writeText(repo, '.memory/prompt/keep.md', '# keep\n')
+      await writeText(outside, 'r1/06_finalize.md', '# outside\n')
+      await symlink(outside, join(repo, '.memory/report'))
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors.some(e => e.includes('.memory/report'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/prompt/keep.md'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/ve/prompts/keep.md'))).toBe(false)
+    }
+    {
+      const repo = await makeTempRepo('ve-migrate-prompt-root-sym-')
+      const outside = await makeTempRepo('ve-migrate-prompt-root-outside-')
+      await mkdir(join(repo, '.memory'), { recursive: true })
+      await writeText(repo, '.memory/report/r1/06_finalize.md', '# keep\n')
+      await writeText(outside, 'p1.md', '# outside\n')
+      await symlink(outside, join(repo, '.memory/prompt'))
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors.some(e => e.includes('.memory/prompt'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/report/r1/06_finalize.md'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/ve/runs/r1/06_finalize.md'))).toBe(false)
+    }
+    {
+      const repo = await makeTempRepo('ve-migrate-foreman-drafts-sym-')
+      const outside = await makeTempRepo('ve-migrate-foreman-drafts-outside-')
+      await mkdir(join(repo, '.memory/foreman'), { recursive: true })
+      await writeText(repo, '.memory/prompt/keep.md', '# keep\n')
+      await writeText(outside, 'd1/state.json', '{"broken":')
+      await symlink(outside, join(repo, '.memory/foreman/drafts'))
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors.some(e => e.includes('.memory/foreman/drafts'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/prompt/keep.md'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/ve/prompts/keep.md'))).toBe(false)
+    }
+    {
+      const repo = await makeTempRepo('ve-migrate-foreman-child-sym-')
+      const outside = await makeTempRepo('ve-migrate-foreman-child-outside-')
+      await mkdir(join(repo, '.memory/foreman/drafts'), { recursive: true })
+      await writeText(repo, '.memory/prompt/keep.md', '# keep\n')
+      await writeText(outside, 'secret.txt', 'secret\n')
+      await symlink(join(outside, 'secret.txt'), join(repo, '.memory/foreman/drafts/link_entry.txt'))
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors.some(e => e.includes('.memory/foreman/drafts/link_entry.txt'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/prompt/keep.md'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/ve/prompts/keep.md'))).toBe(false)
+    }
+  })
+
+  it('hasLegacyVeMemoryLayout covers clean, pure v2, non-VE files, .DS_Store, symlinks, non-dir roots, and empty legacy dirs', async () => {
+    // 1. Empty repo (no .memory) -> false
+    {
+      const repo = await makeTempRepo('ve-has-legacy-empty-')
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(false)
+    }
+
+    // 2. .memory is a regular file or symlink -> true
+    {
+      const repo = await makeTempRepo('ve-has-legacy-mem-file-')
+      await writeText(repo, '.memory', 'file\n')
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+    {
+      const repo = await makeTempRepo('ve-has-legacy-mem-sym-')
+      await writeText(repo, 'target.txt', 'x\n')
+      await symlink(join(repo, 'target.txt'), join(repo, '.memory'))
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+
+    // 3. .memory exists without .memory/ve or legacy top dirs -> false
+    {
+      const repo = await makeTempRepo('ve-has-legacy-no-ve-')
+      await writeText(repo, '.memory/MEMORY.md', '# mem\n')
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(false)
+    }
+
+    // 4. Pure v2 repo with custom-non-ve.txt and regular .DS_Store -> false
+    {
+      const repo = await makeTempRepo('ve-has-legacy-v2-clean-')
+      await mkdir(join(repo, '.memory/ve/lessons'), { recursive: true })
+      await mkdir(join(repo, '.memory/ve/drafts'), { recursive: true })
+      await mkdir(join(repo, '.memory/ve/prompts'), { recursive: true })
+      await mkdir(join(repo, '.memory/ve/runs'), { recursive: true })
+      await writeText(repo, '.memory/ve/custom-non-ve.txt', 'keep\n')
+      await writeText(repo, '.memory/ve/.DS_Store', 'finder-meta')
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(false)
+    }
+
+    // 5. .memory/ve/.DS_Store as symlink or directory -> true
+    {
+      const repo = await makeTempRepo('ve-has-legacy-ds-sym-')
+      await mkdir(join(repo, '.memory/ve'), { recursive: true })
+      await writeText(repo, 't.txt', 'x\n')
+      await symlink(join(repo, 't.txt'), join(repo, '.memory/ve/.DS_Store'))
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+    {
+      const repo = await makeTempRepo('ve-has-legacy-ds-dir-')
+      await mkdir(join(repo, '.memory/ve/.DS_Store'), { recursive: true })
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+
+    // 6. .memory/ve as file or symlink -> true
+    {
+      const repo = await makeTempRepo('ve-has-legacy-ve-file-')
+      await writeText(repo, '.memory/ve', 'not-a-dir\n')
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+    {
+      const repo = await makeTempRepo('ve-has-legacy-ve-sym-')
+      await mkdir(join(repo, '.memory'), { recursive: true })
+      await mkdir(join(repo, 'other'), { recursive: true })
+      await symlink(join(repo, 'other'), join(repo, '.memory/ve'))
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+
+    // 7. VE_TARGET_SUBDIRS entry as file or symlink -> true
+    {
+      const repo = await makeTempRepo('ve-has-legacy-target-file-')
+      await writeText(repo, '.memory/ve/lessons', 'not-dir\n')
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+    {
+      const repo = await makeTempRepo('ve-has-legacy-target-sym-')
+      await mkdir(join(repo, '.memory/ve'), { recursive: true })
+      await mkdir(join(repo, 'real-runs'), { recursive: true })
+      await symlink(join(repo, 'real-runs'), join(repo, '.memory/ve/runs'))
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+
+    // 8. Whitelisted entry or *.bak under .memory/ve -> true
+    {
+      const repo = await makeTempRepo('ve-has-legacy-ve-bak-')
+      await writeText(repo, '.memory/ve/old.bak', 'bak\n')
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+    }
+
+    // 9. Empty legacy directory -> true, and migrateVeMemoryLayout removes it with changes > 0
+    {
+      const repo = await makeTempRepo('ve-has-legacy-empty-dir-')
+      await mkdir(join(repo, '.memory/report'), { recursive: true })
+      expect(await hasLegacyVeMemoryLayout(repo)).toBe(true)
+      const veh = await makeTempRepo('ve-has-legacy-empty-dir-veh-')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: veh }
+      const res = await ensureRepoMemoryLayout(repo, env, new Date('2026-12-31T00:00:00.000Z'))
+      expect(res.ok).toBe(true)
+      if (res.ok && res.status === 'migrated') {
+        expect(res.migration.changes).toBeGreaterThan(0)
+      } else {
+        expect.unreachable('expected migrated status for empty legacy dir')
+      }
+      expect(existsSync(join(repo, '.memory/report'))).toBe(false)
+    }
+  })
+
+  it('ensureRepoMemoryLayout covers fast-path, zero-write clean repo, first migration, corrupted workspaces.json, blocked conflict, deterministic lock double-check, and top-level catch', async () => {
+    // 1. Clean repo -> no_legacy_layout without creating veDir or workspaces.json (also exercises default env/now)
+    {
+      const repo = await makeTempRepo('ve-ensure-clean-')
+      const veh = join(await makeTempRepo('ve-ensure-clean-veh-'), 'nested-veh')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: veh }
+      const res = await ensureRepoMemoryLayout(repo, env)
+      expect(res).toEqual({
+        ok: true,
+        status: 'no_legacy_layout',
+        layoutVersion: CURRENT_VE_MEMORY_LAYOUT_VERSION,
+      })
+      expect(existsSync(veh)).toBe(false)
+
+      // Default env/now on a fresh repo with no .memory/ also short-circuits read-only (isolated from host VEH_HOME)
+      vi.stubEnv('VEH_HOME', veh)
+      try {
+        const defaultRes = await ensureRepoMemoryLayout(repo)
+        expect(defaultRes).toEqual({
+          ok: true,
+          status: 'no_legacy_layout',
+          layoutVersion: CURRENT_VE_MEMORY_LAYOUT_VERSION,
+        })
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    }
+
+    // 2. First migration writes layout_version: 2; second call hits already_current
+    {
+      const repo = await makeTempRepo('ve-ensure-migrate-')
+      const veh = await makeTempRepo('ve-ensure-migrate-veh-')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: veh }
+      await writeText(repo, '.memory/prompt/p1.md', '# p1\n')
+
+      const first = await ensureRepoMemoryLayout(repo, env, new Date('2026-12-31T01:00:00.000Z'))
+      expect(first.ok).toBe(true)
+      expect(first.status).toBe('migrated')
+      expect(existsSync(join(repo, '.memory/ve/prompts/p1.md'))).toBe(true)
+
+      const wsPath = join(veh, 've', 'workspaces.json')
+      const ws = JSON.parse(await readFile(wsPath, 'utf8')) as {
+        workspaces: { repo_root: string; layout_version?: number }[]
+      }
+      expect(ws.workspaces[0]?.repo_root).toBe(repo)
+      expect(ws.workspaces[0]?.layout_version).toBe(2)
+
+      const second = await ensureRepoMemoryLayout(repo, env)
+      expect(second).toEqual({
+        ok: true,
+        status: 'already_current',
+        layoutVersion: 2,
+      })
+    }
+
+    // 3. Corrupted workspaces.json -> still migrates repo, preserves corrupted file, and returns warnings
+    {
+      const repo = await makeTempRepo('ve-ensure-corrupt-ws-')
+      const veh = await makeTempRepo('ve-ensure-corrupt-ws-veh-')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: veh }
+      const wsPath = join(veh, 've', 'workspaces.json')
+      await mkdir(join(veh, 've'), { recursive: true })
+      const corruptRaw = '{broken-workspaces-json\n'
+      await writeFile(wsPath, corruptRaw, 'utf8')
+      await writeText(repo, '.memory/prompt/c1.md', '# c1\n')
+
+      const res = await ensureRepoMemoryLayout(repo, env, new Date('2026-12-31T02:00:00.000Z'))
+      expect(res.ok).toBe(true)
+      expect(res.status).toBe('migrated')
+      if (res.ok && res.status === 'migrated') {
+        expect(res.warnings?.length).toBeGreaterThan(0)
+      }
+      expect(existsSync(join(repo, '.memory/ve/prompts/c1.md'))).toBe(true)
+      expect(await readFile(wsPath, 'utf8')).toBe(corruptRaw)
+    }
+
+    // 4. Safety conflict -> blocked and does NOT write layout_version: 2
+    {
+      const repo = await makeTempRepo('ve-ensure-blocked-')
+      const veh = await makeTempRepo('ve-ensure-blocked-veh-')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: veh }
+      await writeText(repo, '.memory/foreman/unexpected.txt', 'bad\n')
+
+      const res = await ensureRepoMemoryLayout(repo, env)
+      expect(res.ok).toBe(false)
+      expect(res.status).toBe('blocked')
+      if (!res.ok) {
+        expect(res.errors.length).toBeGreaterThan(0)
+        expect(res.migration?.ok).toBe(false)
+      }
+      expect(existsSync(join(veh, 've', 'workspaces.json'))).toBe(false)
+    }
+
+    // 5. Deterministic in-lock double-check hits already_current while lock is held by concurrent caller
+    {
+      const repo = await makeTempRepo('ve-ensure-lock-recheck-')
+      const veh = await makeTempRepo('ve-ensure-lock-recheck-veh-')
+      const veDir = join(veh, 've')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: veh }
+      await writeText(repo, '.memory/prompt/r1.md', '# r1\n')
+
+      let releaseLock!: () => void
+      let notifyLockHeld!: () => void
+      const lockHeld = new Promise<void>((resolveReady) => {
+        notifyLockHeld = resolveReady
+      })
+      const lockHolder = withWorkspacesLock(veDir, async () => {
+        notifyLockHeld()
+        await new Promise<void>((resolveRelease) => {
+          releaseLock = resolveRelease
+        })
+        // Simulate winning concurrent caller marking layout_version: 2 before releasing lock
+        await upsertWorkspaceEntryUnlocked(veDir, repo, new Date('2026-12-31T03:00:00.000Z'), {
+          layoutVersion: CURRENT_VE_MEMORY_LAYOUT_VERSION,
+        })
+      })
+      await lockHeld
+
+      // Step 1 readWorkspacesChecked checks existsSync(workspaces.json) synchronously (false) before
+      // yielding, so releasing the lock immediately guarantees Step 1 misses, Step 2 sees legacy
+      // .memory/prompt/r1.md, and Step 3's in-lock double-check observes layout_version: 2.
+      const pending = ensureRepoMemoryLayout(repo, env)
+      releaseLock()
+
+      const [, res] = await Promise.all([lockHolder, pending])
+      expect(res).toEqual({
+        ok: true,
+        status: 'already_current',
+        layoutVersion: CURRENT_VE_MEMORY_LAYOUT_VERSION,
+      })
+      expect(existsSync(join(repo, '.memory/prompt/r1.md'))).toBe(true)
+    }
+
+    // 6. Deterministic top-level try/catch fallback when veDir is a regular file (mkdir/withWorkspacesLock throws)
+    {
+      const repo = await makeTempRepo('ve-ensure-catch-')
+      const veh = await makeTempRepo('ve-ensure-catch-veh-')
+      await writeFile(join(veh, 've'), 'blocking-file\n', 'utf8')
+      await writeText(repo, '.memory/prompt/e1.md', '# e1\n')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: veh }
+
+      const res = await ensureRepoMemoryLayout(repo, env)
+      expect(res.ok).toBe(false)
+      expect(res.status).toBe('blocked')
+      if (!res.ok) {
+        expect(res.errors[0]).toContain('Automatic VE layout migration failed:')
+      }
+    }
+  })
+
+  it('covers remaining layout-migration edge branches (no .memory, INDEX.md merge/idempotency/ENOTDIR/non-file, .DS_Store, non-object/non-file JSON, ENOTDIR dst, and dryRun unchanged JSON)', async () => {
+    // 1. Repo without .memory/ returns ok with 0 changes
+    {
+      const repo = await makeTempRepo('ve-edge-nomem-')
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res).toEqual({
+        ok: true,
+        dryRun: false,
+        changes: 0,
+        plannedOps: [],
+        skippedIdentical: [],
+        errors: [],
+      })
+    }
+
+    // 2. INDEX.md edges: single-cell row, star bullet, prose, no-id bullet, matching v2 INDEX.md, empty INDEX.md
+    {
+      const repo = await makeTempRepo('ve-edge-index-merge-')
+      const runA = '2026-12-30_0001_only_id'
+      const runB = '2026-12-30_0002_star_run'
+      await writeText(
+        repo,
+        '.memory/report/INDEX.md',
+        [
+          '# Old Index',
+          'Some non-list prose line',
+          `- ${runA}`,
+          '- bullet without any run id',
+          `| ${runA} |`,
+          `* ${runB} — summary`,
+        ].join('\n') + '\n',
+      )
+      await writeText(
+        repo,
+        '.memory/ve/runs/INDEX.md',
+        `# VE Runs Index\n\n- \`${runB}\` — summary\n- \`${runA}\`\n`,
+      )
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(true)
+      expect(res.plannedOps.some(op => op.kind === 'write_index')).toBe(false)
+      expect(existsSync(join(repo, '.memory/report/INDEX.md'))).toBe(false)
+    }
+    {
+      const repo = await makeTempRepo('ve-edge-index-empty-')
+      await writeText(repo, '.memory/report/INDEX.md', '# Empty Heading Only\n\nNo run ids here\n')
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(true)
+      expect(await readFile(join(repo, '.memory/ve/runs/INDEX.md'), 'utf8')).toBe('# VE Runs Index\n')
+    }
+    {
+      const repo = await makeTempRepo('ve-edge-index-existing-dir-')
+      await writeText(repo, '.memory/report/INDEX.md', '- 2026-12-30_0003_r\n')
+      await mkdir(join(repo, '.memory/ve/runs/INDEX.md'), { recursive: true })
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.errors.some(e => e.includes('Unsafe or non-file existing index'))).toBe(true)
+    }
+    {
+      const repo = await makeTempRepo('ve-edge-non-dir-targets-')
+      await writeText(repo, '.memory/report/INDEX.md', '- 2026-12-30_0004_r\n')
+      await writeText(repo, '.memory/ve/runs', 'not-a-dir\n')
+      await writeText(repo, '.memory/report/r1/sub/deep.md', '# deep\n')
+      await writeText(repo, '.memory/ve/prompts', 'not-a-dir\n')
+      await writeText(repo, '.memory/prompt/p1.md', '# p1\n')
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.errors.some(e => e.includes('Unsafe or non-directory target ancestor: .memory/ve/runs'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Unsafe or non-directory target ancestor: .memory/ve/prompts'))).toBe(true)
+    }
+
+    // 3. .DS_Store inside foreman, foreman/drafts, prompt, report, and nested subdirs; plus non-file .memory/ve/.DS_Store
+    {
+      const repo = await makeTempRepo('ve-edge-ds-stores-')
+      await writeText(repo, '.memory/foreman/.DS_Store', 'ds1')
+      await writeText(repo, '.memory/foreman/drafts/.DS_Store', 'ds2')
+      await writeText(repo, '.memory/foreman/drafts/d1/.DS_Store', 'ds3')
+      await writeText(repo, '.memory/foreman/drafts/d1/state.json', '{"draft_id":"d1"}\n')
+      await writeText(repo, '.memory/prompt/.DS_Store', 'ds4')
+      await writeText(repo, '.memory/report/.DS_Store', 'ds5')
+      await writeText(repo, '.memory/report/r1/manifest.json', '{"run_id":"r1"}\n')
+      await writeText(repo, '.memory/ve/drafts/README.md', '# note\n')
+      await mkdir(join(repo, '.memory/ve/drafts/d_empty'), { recursive: true })
+      await mkdir(join(repo, '.memory/ve/runs/r_empty'), { recursive: true })
+
+      // Dry-run also exercises unchanged pending state.json & manifest.json moves
+      const dry = await migrateVeMemoryLayout(repo, { dryRun: true })
+      expect(dry.ok).toBe(true)
+      expect(dry.plannedOps.some(op => op.kind === 'rewrite_json')).toBe(false)
+
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(true)
+      expect(existsSync(join(repo, '.memory/foreman'))).toBe(false)
+      expect(existsSync(join(repo, '.memory/prompt'))).toBe(false)
+      expect(existsSync(join(repo, '.memory/report'))).toBe(false)
+    }
+    {
+      const repo = await makeTempRepo('ve-edge-ve-ds-dir-')
+      await mkdir(join(repo, '.memory/ve/.DS_Store'), { recursive: true })
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.errors.some(e => e.includes('Unsupported non-file .DS_Store'))).toBe(true)
+    }
+
+    // 4. Non-directory foreman/drafts, prompt, prompt/archive, report, plus symlinks in report & nested tree
+    {
+      const repo = await makeTempRepo('ve-edge-non-dirs-')
+      await writeText(repo, '.memory/foreman/drafts', 'not-a-dir\n')
+      await writeText(repo, '.memory/prompt', 'not-a-dir\n')
+      await writeText(repo, '.memory/report', 'not-a-dir\n')
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.errors.some(e => e.includes('.memory/foreman/drafts'))).toBe(true)
+      expect(res.errors.some(e => e.includes('.memory/prompt'))).toBe(true)
+      expect(res.errors.some(e => e.includes('.memory/report'))).toBe(true)
+    }
+    {
+      const repo = await makeTempRepo('ve-edge-sub-non-dirs-')
+      await writeText(repo, 'ext.txt', 'ext\n')
+      await writeText(repo, '.memory/foreman/drafts/stray.txt', 'stray\n')
+      await writeText(repo, '.memory/prompt/archive', 'not-a-dir\n')
+      await mkdir(join(repo, '.memory/report/r1'), { recursive: true })
+      await symlink(join(repo, 'ext.txt'), join(repo, '.memory/report/top-link'))
+      await symlink(join(repo, 'ext.txt'), join(repo, '.memory/report/r1/nested-link'))
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.errors.some(e => e.includes('Unexpected non-directory entry under .memory/foreman/drafts/'))).toBe(true)
+      expect(res.errors.some(e => e.includes('.memory/prompt/archive'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Symlink forbidden'))).toBe(true)
+    }
+
+    // 5. Non-file & non-object manifest.json and state.json, plus existing directory at file dst
+    {
+      const repo = await makeTempRepo('ve-edge-bad-json-')
+      await mkdir(join(repo, '.memory/report/r_dir/manifest.json'), { recursive: true })
+      await writeText(repo, '.memory/report/r_arr/manifest.json', '[]\n')
+      await mkdir(join(repo, '.memory/foreman/drafts/d_dir/state.json'), { recursive: true })
+      await writeText(repo, '.memory/foreman/drafts/d_arr/state.json', '[]\n')
+      await writeText(repo, '.memory/prompt/conflict.md', '# conflict\n')
+      await mkdir(join(repo, '.memory/ve/prompts/conflict.md'), { recursive: true })
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.errors.some(e => e.includes('Unsafe or non-file manifest'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Corrupted manifest JSON (not an object)'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Unsafe or non-file draft state'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Corrupted draft state JSON (not an object)'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Destination path type conflict (expected regular file)'))).toBe(true)
+    }
+
+    // 6. Unsafe .memory root directly passed to migrateVeMemoryLayout (regular file, symlink, and ENOTDIR parent)
+    {
+      const repoFile = await makeTempRepo('ve-edge-mem-file-')
+      await writeFile(join(repoFile, '.memory'), 'not-a-dir\n', 'utf8')
+      const resFile = await migrateVeMemoryLayout(repoFile)
+      expect(resFile.ok).toBe(false)
+      expect(resFile.changes).toBe(0)
+      expect(resFile.errors).toEqual(['Unsafe or non-directory .memory root.'])
+
+      const repoLink = await makeTempRepo('ve-edge-mem-link-')
+      const extDir = await makeTempRepo('ve-edge-mem-ext-')
+      await symlink(extDir, join(repoLink, '.memory'))
+      const resLink = await migrateVeMemoryLayout(repoLink)
+      expect(resLink.ok).toBe(false)
+      expect(resLink.changes).toBe(0)
+      expect(resLink.errors).toEqual(['Unsafe or non-directory .memory root.'])
+
+      const parentDir = await makeTempRepo('ve-edge-root-file-')
+      const fakeRepoFile = join(parentDir, 'not-a-dir')
+      await writeFile(fakeRepoFile, 'file\n', 'utf8')
+      const resEnotdir = await migrateVeMemoryLayout(fakeRepoFile)
+      expect(resEnotdir.ok).toBe(false)
+      expect(resEnotdir.changes).toBe(0)
+      expect(resEnotdir.errors).toEqual(['Unsafe or non-directory .memory root.'])
+    }
+  })
+
+  it('blocks intermediate symlink traversal into out-of-repo directories without leaking external JSON, lock, hash, or index errors', async () => {
+    // 1. .memory/foreman symlink -> out-of-repo dir containing corrupted state.json and .draft.lock
+    {
+      const repo = await makeTempRepo('ve-symlink-foreman-repo-')
+      const external = await makeTempRepo('ve-symlink-foreman-ext-')
+      await writeText(external, 'drafts/d1/state.json', '{broken-external-json\n')
+      await writeText(external, 'drafts/d1/.draft.lock', '9999\n')
+      await mkdir(join(repo, '.memory'), { recursive: true })
+      await symlink(external, join(repo, '.memory/foreman'))
+
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors).toEqual(['Unsafe or non-directory path: .memory/foreman'])
+      expect(existsSync(join(external, 'drafts/d1/state.json'))).toBe(true)
+    }
+
+    // 2. .memory/ve/prompts symlink -> out-of-repo dir containing conflicting p1.md
+    {
+      const repo = await makeTempRepo('ve-symlink-prompts-repo-')
+      const external = await makeTempRepo('ve-symlink-prompts-ext-')
+      await writeText(external, 'p1.md', '# external-secret-content\n')
+      await mkdir(join(repo, '.memory/ve'), { recursive: true })
+      await symlink(external, join(repo, '.memory/ve/prompts'))
+      await writeText(repo, '.memory/prompt/p1.md', '# repo-prompt-content\n')
+
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors).toEqual(['Unsafe or non-directory target ancestor: .memory/ve/prompts'])
+      expect(existsSync(join(repo, '.memory/prompt/p1.md'))).toBe(true)
+      expect(await readFile(join(external, 'p1.md'), 'utf8')).toBe('# external-secret-content\n')
+    }
+
+    // 3. .memory/ve/prompts/archive symlink -> out-of-repo dir containing conflicting archive file
+    {
+      const repo = await makeTempRepo('ve-symlink-prompts-archive-repo-')
+      const external = await makeTempRepo('ve-symlink-prompts-archive-ext-')
+      await writeText(external, 'a1.md', '# external-archive\n')
+      await mkdir(join(repo, '.memory/ve/prompts'), { recursive: true })
+      await symlink(external, join(repo, '.memory/ve/prompts/archive'))
+      await writeText(repo, '.memory/prompt/archive/a1.md', '# repo-archive\n')
+
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors.some(e => e.includes('.memory/ve/prompts/archive'))).toBe(true)
+      expect(res.errors.some(e => e.includes('Content hash conflict'))).toBe(false)
+      expect(existsSync(join(repo, '.memory/prompt/archive/a1.md'))).toBe(true)
+    }
+
+    // 4. .memory/ve symlink -> out-of-repo dir containing runs/INDEX.md, corrupted manifest/state, and lock files
+    {
+      const repo = await makeTempRepo('ve-symlink-ve-root-repo-')
+      const external = await makeTempRepo('ve-symlink-ve-root-ext-')
+      await mkdir(join(external, 'runs/INDEX.md'), { recursive: true })
+      await writeText(external, 'runs/r1/manifest.json', '{broken-external-manifest\n')
+      await writeText(external, 'drafts/d1/state.json', '{broken-external-state\n')
+      await writeText(external, 'lessons/.ve-queue.lock', '9999\n')
+      await mkdir(join(repo, '.memory'), { recursive: true })
+      await symlink(external, join(repo, '.memory/ve'))
+      await writeText(repo, '.memory/report/INDEX.md', '- 2026-12-31_0742_run_a\n')
+      await writeText(repo, '.memory/prompt/p1.md', '# repo-prompt\n')
+
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors).toEqual(['Unsafe or non-directory .memory/ve root.'])
+      expect(existsSync(join(repo, '.memory/report/INDEX.md'))).toBe(true)
+      expect(existsSync(join(repo, '.memory/prompt/p1.md'))).toBe(true)
+    }
+
+    // 5. .memory/ve/drafts symlink -> out-of-repo dir containing lock & corrupted state.json; plus target lessons lock file
+    {
+      const repo = await makeTempRepo('ve-symlink-drafts-repo-')
+      const external = await makeTempRepo('ve-symlink-drafts-ext-')
+      await writeText(external, 'd1/.draft.lock', '9999\n')
+      await writeText(external, 'd1/state.json', '{broken-external-draft\n')
+      await mkdir(join(repo, '.memory/ve'), { recursive: true })
+      await symlink(external, join(repo, '.memory/ve/drafts'))
+      await writeText(repo, '.memory/ve/lessons/.ve-queue.lock', '9999\n')
+
+      const res = await migrateVeMemoryLayout(repo)
+      expect(res.ok).toBe(false)
+      expect(res.changes).toBe(0)
+      expect(res.errors).toEqual([
+        'Unsafe or non-directory target ancestor: .memory/ve/drafts',
+        'Active VE lock file detected (.memory/ve/lessons/.ve-queue.lock); stop active VE operations before migrating.',
+      ])
     }
   })
 })

@@ -143,13 +143,17 @@ async function writeJsonlRawLines(filePath: string, lines: readonly string[]): P
   await writeFileAtomic(filePath, body, { mode: 0o600 })
 }
 
+// Override atomic-write's default 2,000 ms lock timeout so concurrent /ve commands and
+// pruneStaleTempWorkspaces wait for first-time multi-file layout migration under .ve-workspaces.
+const WORKSPACES_LOCK_WAIT_MS = 30_000
+
 /**
  * Read and validate `$VEH_HOME/ve/workspaces.json` without creating or modifying any files.
  *
  * @param veDir - Absolute `$VEH_HOME/ve` directory path.
  * @returns Validated workspace registry or schema errors when corrupted.
  */
-async function readWorkspacesChecked(veDir: string): Promise<ValidationResult<WorkspaceRegistryFile>> {
+export async function readWorkspacesChecked(veDir: string): Promise<ValidationResult<WorkspaceRegistryFile>> {
   const filePath = join(veDir, 'workspaces.json')
   if (!existsSync(filePath)) {
     return { ok: true, value: { schema_version: 1, workspaces: [] } }
@@ -158,6 +162,77 @@ async function readWorkspacesChecked(veDir: string): Promise<ValidationResult<Wo
   const parsed = parseJsonSafe(raw, filePath)
   if (!parsed.ok) return parsed
   return validateWorkspaceRegistry(parsed.value, filePath)
+}
+
+/**
+ * Acquire the exclusive `.ve-workspaces` lock under `$VEH_HOME/ve`, creating
+ * `veDir` on demand, and execute `fn` while holding the lock.
+ *
+ * @param veDir - Absolute `$VEH_HOME/ve` directory path.
+ * @param fn - Asynchronous callback executed while holding the workspace lock.
+ * @returns Result returned by `fn`.
+ */
+export async function withWorkspacesLock<T>(
+  veDir: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lockTarget = join(veDir, '.ve-workspaces')
+  await mkdir(dirname(lockTarget), { recursive: true })
+  return withFileLock(lockTarget, fn, { waitMs: WORKSPACES_LOCK_WAIT_MS })
+}
+
+/**
+ * Lock-free workspace registry upsert primitive for callers that ALREADY hold
+ * {@link withWorkspacesLock}.
+ *
+ * Preserves a corrupted `workspaces.json` file on disk without overwriting and
+ * retains any existing `layout_version` unless overridden via `options.layoutVersion`.
+ *
+ * @param veDir - Absolute `$VEH_HOME/ve` directory path.
+ * @param repoRoot - Absolute repository root path.
+ * @param now - Timestamp recorded as `last_seen_at`.
+ * @param options - Optional entry metadata overrides (such as `layoutVersion`).
+ * @returns Updated (or fallback) workspace registry and any validation warnings.
+ */
+export async function upsertWorkspaceEntryUnlocked(
+  veDir: string,
+  repoRoot: string,
+  now: Date,
+  options?: { readonly layoutVersion?: number },
+): Promise<{ readonly registry: WorkspaceRegistryFile; readonly warnings: readonly string[] }> {
+  const normalized = resolve(repoRoot)
+  const checked = await readWorkspacesChecked(veDir)
+  if (!checked.ok) {
+    return {
+      registry: {
+        schema_version: 1,
+        workspaces: [
+          {
+            repo_root: normalized,
+            last_seen_at: now.toISOString(),
+            ...(options?.layoutVersion !== undefined ? { layout_version: options.layoutVersion } : {}),
+          },
+        ],
+      },
+      warnings: checked.errors,
+    }
+  }
+  const existing = checked.value.workspaces.find(entry => entry.repo_root === normalized)
+  const nextLayoutVersion = options?.layoutVersion ?? existing?.layout_version
+  const filtered = checked.value.workspaces.filter(entry => entry.repo_root !== normalized)
+  const next: WorkspaceRegistryFile = {
+    schema_version: 1,
+    workspaces: [
+      {
+        repo_root: normalized,
+        last_seen_at: now.toISOString(),
+        ...(nextLayoutVersion !== undefined ? { layout_version: nextLayoutVersion } : {}),
+      },
+      ...filtered,
+    ].slice(0, MAX_SCANNED_REPOS),
+  }
+  await writeFileAtomic(join(veDir, 'workspaces.json'), `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+  return { registry: next, warnings: [] }
 }
 
 /**
@@ -195,32 +270,7 @@ async function registerWorkspaceChecked(
   now: Date,
 ): Promise<{ readonly registry: WorkspaceRegistryFile; readonly warnings: readonly string[] }> {
   const veDir = getGlobalVeDir(env)
-  const lockTarget = join(veDir, '.ve-workspaces')
-  await mkdir(dirname(lockTarget), { recursive: true })
-
-  return withFileLock(lockTarget, async () => {
-    const normalized = resolve(repoRoot)
-    const checked = await readWorkspacesChecked(veDir)
-    if (!checked.ok) {
-      return {
-        registry: {
-          schema_version: 1,
-          workspaces: [{ repo_root: normalized, last_seen_at: now.toISOString() }],
-        },
-        warnings: checked.errors,
-      }
-    }
-    const filtered = checked.value.workspaces.filter(entry => entry.repo_root !== normalized)
-    const next: WorkspaceRegistryFile = {
-      schema_version: 1,
-      workspaces: [
-        { repo_root: normalized, last_seen_at: now.toISOString() },
-        ...filtered,
-      ].slice(0, MAX_SCANNED_REPOS),
-    }
-    await writeFileAtomic(join(veDir, 'workspaces.json'), `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-    return { registry: next, warnings: [] }
-  })
+  return withWorkspacesLock(veDir, () => upsertWorkspaceEntryUnlocked(veDir, repoRoot, now))
 }
 
 /**
@@ -342,7 +392,7 @@ export async function pruneStaleTempWorkspaces(options?: {
     }
     await writeFileAtomic(workspacesPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
     return { ok: true, modified: true, removed, kept }
-  })
+  }, { waitMs: WORKSPACES_LOCK_WAIT_MS })
 }
 
 /**

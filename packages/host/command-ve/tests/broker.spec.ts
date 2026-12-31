@@ -1438,4 +1438,53 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
       '2026-12-01_0000_invalid_both_a',
     ])
   })
+
+  it('preserves layout_version across registerWorkspace refreshes and pruneStaleTempWorkspaces', async () => {
+    const ceiling = await makeTempDir('ve-layout-ver-preserve-')
+    const vehHome = join(ceiling, 'veh')
+    const veDir = join(vehHome, 've')
+    const liveRepo = join(ceiling, 'live-repo')
+    await mkdir(veDir, { recursive: true })
+    await mkdir(liveRepo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: vehHome,
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+
+    const staleRepo = '/tmp/ve-stale-layout-test-99999'
+    await writeFile(
+      join(veDir, 'workspaces.json'),
+      `${JSON.stringify({
+        schema_version: 1,
+        workspaces: [
+          { repo_root: liveRepo, last_seen_at: '2026-12-30T00:00:00.000Z', layout_version: 2 },
+          { repo_root: staleRepo, last_seen_at: '2026-12-29T00:00:00.000Z', layout_version: 2 },
+        ],
+      }, null, 2)}\n`,
+      'utf8',
+    )
+
+    // registerWorkspace refresh must preserve layout_version: 2
+    const refreshed = await registerWorkspace(liveRepo, env, new Date('2026-12-31T01:00:00.000Z'))
+    const refreshedLive = refreshed.workspaces.find(w => w.repo_root === liveRepo)
+    expect(refreshedLive?.layout_version).toBe(2)
+    expect(refreshedLive?.last_seen_at).toBe('2026-12-31T01:00:00.000Z')
+
+    // pruneStaleTempWorkspaces removes stale entry and preserves layout_version on kept entry
+    const pruned = await pruneStaleTempWorkspaces({ env })
+    expect(pruned.ok).toBe(true)
+    if (pruned.ok) {
+      expect(pruned.modified).toBe(true)
+      expect(pruned.removed.map(w => w.repo_root)).toEqual([staleRepo])
+      expect(pruned.kept).toHaveLength(1)
+      expect(pruned.kept[0]?.repo_root).toBe(liveRepo)
+      expect(pruned.kept[0]?.layout_version).toBe(2)
+    }
+
+    const onDisk = JSON.parse(await readFile(join(veDir, 'workspaces.json'), 'utf8')) as {
+      workspaces: { repo_root: string; layout_version?: number }[]
+    }
+    expect(onDisk.workspaces[0]?.layout_version).toBe(2)
+  })
 })

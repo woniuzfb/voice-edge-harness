@@ -2556,4 +2556,128 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(auditText).not.toContain('SUMMARY_SENTINEL_MUST_NOT_LEAK')
     expect(auditRes.text).not.toContain('可直接复制使用的 Prompt')
   })
+
+  it('auto-migrates legacy .memory/ layout (including active manifest) on /ve entry, skips on v2/clean repos, short-circuits on role/parse errors, and fails closed on safety conflicts', async () => {
+    // 1. /ve status auto-migrates legacy layout (including active manifest) and writes layout_version: 2
+    {
+      const ceiling = await makeTempDir('ve-handler-automig-')
+      const repo = join(ceiling, 'repo')
+      const vehHome = join(ceiling, 'veh')
+      await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', '2026-12-31_0001_active_run'), { recursive: true })
+      await mkdir(join(repo, '.memory', 'prompt'), { recursive: true })
+      await writeFile(
+        join(repo, '.memory', 'DEGRADED_REVIEW', '2026-12-31_0001_active_run', 'manifest.json'),
+        JSON.stringify({
+          schema_version: 2,
+          run_id: '2026-12-31_0001_active_run',
+          lifecycle_state: 'active',
+          task_prompt: '.memory/prompt/d1.md',
+        }),
+        'utf8',
+      )
+      await writeFile(join(repo, '.memory', 'prompt', 'd1.md'), '# Prompt d1\n', 'utf8')
+
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+      const ctx = makeCtx(repo)
+      const firstRes = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+      expect(firstRes.kind, firstRes.text).toBe('success')
+      expect(existsSync(join(repo, '.memory', 've', 'prompts', 'd1.md'))).toBe(true)
+      expect(existsSync(join(repo, '.memory', 've', 'runs', '2026-12-31_0001_active_run', 'manifest.json'))).toBe(true)
+      expect(existsSync(join(repo, '.memory', 'DEGRADED_REVIEW'))).toBe(false)
+      const migratedManifest = JSON.parse(
+        await readFile(join(repo, '.memory', 've', 'runs', '2026-12-31_0001_active_run', 'manifest.json'), 'utf8'),
+      ) as { lifecycle_state: string; task_prompt: string }
+      expect(migratedManifest.lifecycle_state).toBe('active')
+      expect(migratedManifest.task_prompt).toBe('.memory/ve/prompts/d1.md')
+
+      const wsPath = join(vehHome, 've', 'workspaces.json')
+      const wsRawBefore = await readFile(wsPath, 'utf8')
+      const ws = JSON.parse(wsRawBefore) as {
+        workspaces: { repo_root: string; layout_version?: number }[]
+      }
+      expect(ws.workspaces[0]?.repo_root).toBe(repo)
+      expect(ws.workspaces[0]?.layout_version).toBe(2)
+
+      // Second /ve status skips migration (fast path via layout_version: 2) without rewriting workspaces.json
+      const secondRes = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+      expect(secondRes.kind).toBe('success')
+      expect(await readFile(wsPath, 'utf8')).toBe(wsRawBefore)
+    }
+
+    // 2. /ve task auto-migrates legacy layout and keeps layout_version: 2 after registerWorkspace
+    {
+      const ceiling = await makeTempDir('ve-handler-automig-task-')
+      const repo = join(ceiling, 'repo')
+      const vehHome = join(ceiling, 'veh')
+      await mkdir(join(repo, '.memory', 'prompt'), { recursive: true })
+      await writeFile(join(repo, '.memory', 'prompt', 'legacy.md'), '# legacy\n', 'utf8')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+      const ctx = makeCtx(repo)
+      const taskCall = makeInvocation('task')
+      const taskRes = await executeVeCommand(ctx, taskCall.invocation, env)
+      expect(taskRes.kind, taskRes.text).toBe('success')
+      expect(existsSync(join(repo, '.memory', 've', 'prompts', 'legacy.md'))).toBe(true)
+      const ws = JSON.parse(await readFile(join(vehHome, 've', 'workspaces.json'), 'utf8')) as {
+        workspaces: { repo_root: string; layout_version?: number }[]
+      }
+      expect(ws.workspaces.find(w => w.repo_root === repo)?.layout_version).toBe(2)
+    }
+
+    // 3. Clean / pure v2 repo (including regular .memory/ve/.DS_Store) stays strictly zero-write on /ve, /ve status, /ve check, /ve close
+    {
+      const ceiling = await makeTempDir('ve-handler-v2-zerowrite-')
+      const repo = join(ceiling, 'repo')
+      const vehHome = join(ceiling, 'veh')
+      await mkdir(join(repo, '.memory', 've', 'lessons'), { recursive: true })
+      await writeFile(join(repo, '.memory', 've', '.DS_Store'), 'mac-finder-meta', 'utf8')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+      const ctx = makeCtx(repo)
+
+      expect((await executeVeCommand(ctx, makeInvocation('').invocation, env)).kind).toBe('success')
+      expect((await executeVeCommand(ctx, makeInvocation('status').invocation, env)).kind).toBe('success')
+      expect((await executeVeCommand(ctx, makeInvocation('check missing_draft').invocation, env)).kind).toBe('error')
+      expect((await executeVeCommand(ctx, makeInvocation('close missing_draft').invocation, env)).kind).toBe('error')
+      expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
+      expect(existsSync(join(repo, '.memory', 've', '.DS_Store'))).toBe(true)
+    }
+
+    // 4. Invalid command & role conflict short-circuit before ensureRepoMemoryLayout (zero writes, legacy untouched)
+    {
+      const ceiling = await makeTempDir('ve-handler-shortcircuit-')
+      const repo = join(ceiling, 'repo')
+      const vehHome = join(ceiling, 'veh')
+      await mkdir(join(repo, '.memory', 'prompt'), { recursive: true })
+      await writeFile(join(repo, '.memory', 'prompt', 'stay.md'), '# stay\n', 'utf8')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+      const ctx = makeCtx(repo)
+
+      const invalidRes = await executeVeCommand(ctx, makeInvocation('not-a-subcommand').invocation, env)
+      expect(invalidRes.kind).toBe('error')
+      expect(existsSync(join(repo, '.memory', 'prompt', 'stay.md'))).toBe(true)
+      expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
+
+      const implSession = makeInvocation('task')
+      assignVeSessionRole(implSession.invocation.agent.session, 'impl-lead', 'd_existing')
+      const roleConflictRes = await executeVeCommand(ctx, implSession.invocation, env)
+      expect(roleConflictRes.kind).toBe('error')
+      expect(existsSync(join(repo, '.memory', 'prompt', 'stay.md'))).toBe(true)
+      expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
+    }
+
+    // 5. Safety conflict (symlink / active lock / non-directory .memory) fails closed without writing layout_version: 2
+    {
+      const ceiling = await makeTempDir('ve-handler-blocked-')
+      const repo = join(ceiling, 'repo')
+      const vehHome = join(ceiling, 'veh')
+      await mkdir(repo, { recursive: true })
+      await writeFile(join(repo, '.memory'), 'not-a-directory\n', 'utf8')
+      const env: NodeJS.ProcessEnv = { ...process.env, VEH_HOME: vehHome, GIT_CEILING_DIRECTORIES: ceiling }
+      const ctx = makeCtx(repo)
+
+      const blockedRes = await executeVeCommand(ctx, makeInvocation('status').invocation, env)
+      expect(blockedRes.kind).toBe('error')
+      expect(blockedRes.text).toContain('layout migration blocked')
+      expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
+    }
+  })
 })
