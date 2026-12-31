@@ -1,6 +1,7 @@
 /**
  * Lossless seed initialization and version migration with `meta.json` tracking
- * and permanent auto-upgrade exclusion for `CONSTITUTION.md`.
+ * (auto-upgrading unmodified official seeds including `CONSTITUTION.md`, and
+ * preserving user edits via `.seed-vX.Y.Z.md` sidecars).
  *
  * @module @deepseek-ai/dsh-command-ve/seeds
  */
@@ -35,8 +36,20 @@ import {
 /** Current bundled seed specification version. */
 export const SEED_VERSION = '2.38.0'
 
-/** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
+/**
+ * Human-exclusive safety constitution filename (agents must never modify it;
+ * Host `ensureSeeds` auto-upgrades only unmodified official copies).
+ */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
+
+/**
+ * Legacy bundled `CONSTITUTION.md` SHA-256 hashes from releases prior to tracking
+ * `CONSTITUTION.md` in `meta.json`, allowing untouched legacy installs to upgrade in place.
+ */
+const LEGACY_BUNDLED_CONSTITUTION_HASHES: ReadonlySet<string> = new Set([
+  'e7dfb632a9f16a53e5660e9945b94477bd4886e3736271a6cbb8731d49aecd97',
+  'c4baa4ede82249a4bce0c0dda0168008ced57ef9161d74ad5389b70b8713c428',
+])
 
 /** Ordered list of all bundled seed files relative to `src/seeds/`. */
 export const SEED_FILES: readonly string[] = [
@@ -117,12 +130,12 @@ export async function readSeedMeta(targetDir: string): Promise<SeedMetaFile | nu
  *
  * Rules:
  * - Ensures parent lock directory exists before calling `withFileLock`.
- * - Missing files are created atomically.
- * - Unmodified regular seeds (matching `meta.json` origin hash) auto-upgrade in place.
- * - User-modified regular seeds are preserved; the new version is written to `<name>.seed-vX.Y.Z.md`.
- * - `CONSTITUTION.md` is permanently excluded from `meta.json` and auto-upgrades:
- *   even if untouched, an existing `CONSTITUTION.md` is never overwritten and instead
- *   writes a sidecar `CONSTITUTION.seed-vX.Y.Z.md` whenever the bundled content differs.
+ * - Missing files are created atomically and recorded in `meta.json`.
+ * - Unmodified seeds (including `CONSTITUTION.md`) matching `meta.json` origin hash —
+ *   or matching a legacy pre-tracking official `CONSTITUTION.md` hash when absent from
+ *   `meta.json` — auto-upgrade in place.
+ * - User-modified seeds (including customized `CONSTITUTION.md`) are preserved untouched;
+ *   the new official version is written to `<name>.seed-vX.Y.Z.md`.
  *
  * @param targetDir - Target directory for global (`$VEH_HOME/ve`) or repo-local (`.memory/ve`) seeds.
  * @param options - Optional version override, content overrides (for testing), or package root start URL.
@@ -151,25 +164,6 @@ export async function ensureSeeds(
       const bundledHash = sha256Hex(bundledContent)
       const destPath = join(targetDir, relPath)
 
-      if (relPath === CONSTITUTION_FILE) {
-        if (!existsSync(destPath)) {
-          await writeFileAtomic(destPath, bundledContent, { mode: 0o600 })
-          actions[relPath] = 'created'
-        } else {
-          const currentContent = await readFile(destPath, 'utf8')
-          const currentHash = sha256Hex(currentContent)
-          if (currentHash === bundledHash) {
-            actions[relPath] = 'unchanged'
-          } else {
-            const sidecarRel = sidecarFilename(relPath, seedVersion)
-            await writeFileAtomic(join(targetDir, sidecarRel), bundledContent, { mode: 0o600 })
-            actions[relPath] = 'sidecar'
-            sidecars.push(sidecarRel)
-          }
-        }
-        continue
-      }
-
       if (!existsSync(destPath)) {
         await writeFileAtomic(destPath, bundledContent, { mode: 0o600 })
         actions[relPath] = 'created'
@@ -186,7 +180,12 @@ export async function ensureSeeds(
       }
 
       const originHash = existingMeta?.files[relPath]
-      if (originHash !== undefined && currentHash === originHash) {
+      const isUntouchedLegacyConstitution = (
+        relPath === CONSTITUTION_FILE
+        && originHash === undefined
+        && LEGACY_BUNDLED_CONSTITUTION_HASHES.has(currentHash)
+      )
+      if ((originHash !== undefined && currentHash === originHash) || isUntouchedLegacyConstitution) {
         await writeFileAtomic(destPath, bundledContent, { mode: 0o600 })
         actions[relPath] = 'upgraded'
         nextMetaFiles[relPath] = bundledHash
@@ -195,7 +194,9 @@ export async function ensureSeeds(
         await writeFileAtomic(join(targetDir, sidecarRel), bundledContent, { mode: 0o600 })
         actions[relPath] = 'sidecar'
         sidecars.push(sidecarRel)
-        nextMetaFiles[relPath] = originHash ?? currentHash
+        if (originHash !== undefined) {
+          nextMetaFiles[relPath] = originHash
+        }
       }
     }
 

@@ -49,8 +49,8 @@ afterEach(async () => {
   }
 })
 
-describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () => {
-  it('initializes all seeds, excludes CONSTITUTION.md from meta.json, and handles idempotent reruns', async () => {
+describe('Lossless seed initialization & CONSTITUTION auto-upgrade (Oracle 2)', () => {
+  it('initializes all seeds, tracks CONSTITUTION.md in meta.json, and handles idempotent reruns', async () => {
     const targetDir = await mkdtemp(join(tmpdir(), 've-seeds-init-'))
     tempDirs.push(targetDir)
 
@@ -65,7 +65,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     const meta = await readSeedMeta(targetDir)
     expect(meta).not.toBeNull()
     expect(meta!.seed_version).toBe('2.0.0')
-    expect(meta!.files[CONSTITUTION_FILE]).toBeUndefined()
+    expect(meta!.files[CONSTITUTION_FILE]).toBe(sha256Hex(await readFile(join(targetDir, CONSTITUTION_FILE), 'utf8')))
     expect(meta!.files['00-kickoff.md']).toBeDefined()
 
     // Second run with same version leaves every file unchanged
@@ -76,12 +76,11 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(second.sidecars).toEqual([])
   })
 
-  it('auto-upgrades unmodified regular seeds, sidecars user-edited seeds, and NEVER auto-upgrades CONSTITUTION.md', async () => {
+  it('auto-upgrades unmodified seeds (including CONSTITUTION.md via meta.json or legacy official hash) and sidecars user edits', async () => {
     const targetDir = await mkdtemp(join(tmpdir(), 've-seeds-upgrade-'))
     tempDirs.push(targetDir)
 
     await ensureSeeds(targetDir, { seedVersion: '2.0.0' })
-    const originalConstitution = await readFile(join(targetDir, CONSTITUTION_FILE), 'utf8')
     const customSpec = '# Custom User Prompt Spec\n'
     await writeFile(join(targetDir, '01-prompt-spec.md'), customSpec, 'utf8')
 
@@ -94,21 +93,149 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
       },
     })
 
-    // Unmodified 00-kickoff.md auto-upgrades in place
+    // Unmodified 00-kickoff.md & unmodified CONSTITUTION.md both auto-upgrade in place
     expect(upgraded.actions['00-kickoff.md']).toBe('upgraded')
     expect(await readFile(join(targetDir, '00-kickoff.md'), 'utf8')).toBe('# Upgraded Kickoff v2.1.0\n')
+    expect(upgraded.actions[CONSTITUTION_FILE]).toBe('upgraded')
+    expect(await readFile(join(targetDir, CONSTITUTION_FILE), 'utf8')).toBe('# New Official Constitution v2.1.0\n')
+    const upgradedMeta = await readSeedMeta(targetDir)
+    expect(upgradedMeta?.files[CONSTITUTION_FILE]).toBe(sha256Hex('# New Official Constitution v2.1.0\n'))
 
     // User-modified 01-prompt-spec.md preserved + sidecar written
     expect(upgraded.actions['01-prompt-spec.md']).toBe('sidecar')
     expect(await readFile(join(targetDir, '01-prompt-spec.md'), 'utf8')).toBe(customSpec)
     expect(await readFile(join(targetDir, '01-prompt-spec.seed-v2.1.0.md'), 'utf8')).toBe('# Upgraded Prompt Spec v2.1.0\n')
+    expect(upgraded.sidecars).toEqual(['01-prompt-spec.seed-v2.1.0.md'])
 
-    // CONSTITUTION.md NEVER auto-overwritten even though untouched; only sidecar written
-    expect(upgraded.actions[CONSTITUTION_FILE]).toBe('sidecar')
-    expect(await readFile(join(targetDir, CONSTITUTION_FILE), 'utf8')).toBe(originalConstitution)
-    expect(await readFile(join(targetDir, 'CONSTITUTION.seed-v2.1.0.md'), 'utf8')).toBe('# New Official Constitution v2.1.0\n')
-    expect(upgraded.sidecars).toContain('CONSTITUTION.seed-v2.1.0.md')
-    expect(upgraded.sidecars).toContain('01-prompt-spec.seed-v2.1.0.md')
+    // User-modified CONSTITUTION.md is preserved untouched and receives a sidecar
+    const customConstitution = '# Custom User Constitution\n'
+    await writeFile(join(targetDir, CONSTITUTION_FILE), customConstitution, 'utf8')
+    const sidecarRun = await ensureSeeds(targetDir, {
+      seedVersion: '2.2.0',
+      seedOverrides: {
+        [CONSTITUTION_FILE]: '# New Official Constitution v2.2.0\n',
+      },
+    })
+    expect(sidecarRun.actions[CONSTITUTION_FILE]).toBe('sidecar')
+    expect(await readFile(join(targetDir, CONSTITUTION_FILE), 'utf8')).toBe(customConstitution)
+    expect(await readFile(join(targetDir, 'CONSTITUTION.seed-v2.2.0.md'), 'utf8')).toBe('# New Official Constitution v2.2.0\n')
+    expect(sidecarRun.sidecars).toContain('CONSTITUTION.seed-v2.2.0.md')
+
+    // Legacy install without CONSTITUTION.md key in meta.json: untouched legacy official hash auto-upgrades in place
+    const legacyDir = await mkdtemp(join(tmpdir(), 've-seeds-legacy-const-'))
+    tempDirs.push(legacyDir)
+    await ensureSeeds(legacyDir, { seedVersion: '2.37.0' })
+    const legacyOfficialConstitution = [
+      '# VE 安全宪法（CONSTITUTION.md — 人类独占、永不自动升级）',
+      '',
+      '> 本文件由人类用户独占维护，永久排除在 `meta.json` 自动升级之外。任何 Agent、包工头或 Team Lead 严禁自动修改或覆盖本文件。',
+      '',
+      '## 8 条不可削弱底线',
+      '',
+      '1. **包工头严禁调用或启动 Team Lead**：包工头仅负责持久草稿多轮定稿、外部审查 Prompt 生成与跨仓提案审理。',
+      '2. **Team Lead 严禁写入 `~/.veh/ve/`**：全局规则与统计仅由 Host Broker 在用户显式触发 `/ve review` 或 `/ve decide` 时更新。',
+      '3. **`.memory/prompt/` 仅存冻结交付物**：仅经 `/ve freeze` 7 项门禁放行的最终任务 Prompt 及其 `archive/` 归档可进入 `.memory/prompt/`。',
+      '4. **Git 零污染与 `.memory/` 禁暂存/提交**：未经明确授权严禁执行 `git add/stage/reset/restore/commit/push/checkout/clean/stash/worktree`。',
+      '5. **Lead 对源码/测试永久只读 + 阶段 3 全量白名单 Diff 终审**：所有源码/测试改动均由受限 Worker 完成并经白名单 Diff 核验。',
+      '6. **阶段 0.0 Team mode Preflight 不可跳过**：未开启 Agent Teams 时立即报 `TEAM_MODE_REQUIRED` 早期停机，严禁隐式降级。',
+      '7. **`degraded-solo` 严格 `/tmp` 沙箱隔离且禁用全部派生代理与 Team 工具**：仅读写沙箱内目录与只读冻结证据，严禁接触真实仓库。',
+      '8. **融合产物 C 零继承**：任何融合产物必须登记独立 `attempt_id` 并重跑全量本地门禁、双审与授权终验。',
+      '',
+    ].join('\n')
+    expect(sha256Hex(legacyOfficialConstitution)).toBe('e7dfb632a9f16a53e5660e9945b94477bd4886e3736271a6cbb8731d49aecd97')
+    await writeFile(join(legacyDir, CONSTITUTION_FILE), legacyOfficialConstitution, 'utf8')
+    const legacyMeta = (await readSeedMeta(legacyDir))!
+    const filesWithoutConstitution = Object.fromEntries(
+      Object.entries(legacyMeta.files).filter(([key]) => key !== CONSTITUTION_FILE),
+    )
+    await writeFile(
+      join(legacyDir, 'meta.json'),
+      `${JSON.stringify({ schema_version: 2, seed_version: '2.37.0', files: filesWithoutConstitution }, null, 2)}\n`,
+      'utf8',
+    )
+    const legacyUpgraded = await ensureSeeds(legacyDir)
+    expect(legacyUpgraded.actions[CONSTITUTION_FILE]).toBe('upgraded')
+    expect(legacyUpgraded.sidecars).toEqual([])
+    expect(await readFile(join(legacyDir, CONSTITUTION_FILE), 'utf8')).toContain('.memory/ve/prompts/')
+    const legacyAfterMeta = await readSeedMeta(legacyDir)
+    expect(legacyAfterMeta?.files[CONSTITUTION_FILE]).toBe(
+      sha256Hex(await readFile(join(legacyDir, CONSTITUTION_FILE), 'utf8')),
+    )
+
+    // Legacy pre-tracking official CONSTITUTION.md (.memory/ve layout) without meta key auto-upgrades in place
+    const legacyV2Dir = await mkdtemp(join(tmpdir(), 've-seeds-legacy-v2-const-'))
+    tempDirs.push(legacyV2Dir)
+    await ensureSeeds(legacyV2Dir, { seedVersion: '2.38.0' })
+    const legacyV2Constitution = legacyOfficialConstitution.replaceAll('.memory/prompt/', '.memory/ve/prompts/')
+    expect(sha256Hex(legacyV2Constitution)).toBe('c4baa4ede82249a4bce0c0dda0168008ced57ef9161d74ad5389b70b8713c428')
+    await writeFile(join(legacyV2Dir, CONSTITUTION_FILE), legacyV2Constitution, 'utf8')
+    const legacyV2Meta = (await readSeedMeta(legacyV2Dir))!
+    const filesV2WithoutConst = Object.fromEntries(
+      Object.entries(legacyV2Meta.files).filter(([key]) => key !== CONSTITUTION_FILE),
+    )
+    await writeFile(
+      join(legacyV2Dir, 'meta.json'),
+      `${JSON.stringify({ schema_version: 2, seed_version: '2.38.0', files: filesV2WithoutConst }, null, 2)}\n`,
+      'utf8',
+    )
+    const legacyV2Upgraded = await ensureSeeds(legacyV2Dir)
+    expect(legacyV2Upgraded.actions[CONSTITUTION_FILE]).toBe('upgraded')
+    expect(legacyV2Upgraded.sidecars).toEqual([])
+    expect(await readFile(join(legacyV2Dir, CONSTITUTION_FILE), 'utf8')).toContain('人类独占维护')
+    const legacyV2AfterMeta = await readSeedMeta(legacyV2Dir)
+    expect(legacyV2AfterMeta?.files[CONSTITUTION_FILE]).toBe(
+      sha256Hex(await readFile(join(legacyV2Dir, CONSTITUTION_FILE), 'utf8')),
+    )
+
+    // P0 regression: legacy meta.json missing CONSTITUTION.md key + user-customized CONSTITUTION.md
+    // must remain sidecar & unoverwritten across TWO consecutive ensureSeeds runs, keeping meta key undefined
+    const customLegacyDir = await mkdtemp(join(tmpdir(), 've-seeds-legacy-custom-const-'))
+    tempDirs.push(customLegacyDir)
+    await ensureSeeds(customLegacyDir, { seedVersion: '2.37.0' })
+    const customLegacyConstitution = '# User-customized legacy CONSTITUTION.md (must NEVER be promoted to originHash)\n'
+    await writeFile(join(customLegacyDir, CONSTITUTION_FILE), customLegacyConstitution, 'utf8')
+    const customLegacyMeta = (await readSeedMeta(customLegacyDir))!
+    const customLegacyFiles = Object.fromEntries(
+      Object.entries(customLegacyMeta.files).filter(([key]) => key !== CONSTITUTION_FILE),
+    )
+    await writeFile(
+      join(customLegacyDir, 'meta.json'),
+      `${JSON.stringify({ schema_version: 2, seed_version: '2.37.0', files: customLegacyFiles }, null, 2)}\n`,
+      'utf8',
+    )
+    const customRun1 = await ensureSeeds(customLegacyDir)
+    expect(customRun1.actions[CONSTITUTION_FILE]).toBe('sidecar')
+    expect(await readFile(join(customLegacyDir, CONSTITUTION_FILE), 'utf8')).toBe(customLegacyConstitution)
+    expect((await readSeedMeta(customLegacyDir))?.files[CONSTITUTION_FILE]).toBeUndefined()
+    const customRun2 = await ensureSeeds(customLegacyDir, {
+      seedVersion: '2.39.0',
+      seedOverrides: { [CONSTITUTION_FILE]: '# Official v2.39.0 Constitution\n' },
+    })
+    expect(customRun2.actions[CONSTITUTION_FILE]).toBe('sidecar')
+    expect(await readFile(join(customLegacyDir, CONSTITUTION_FILE), 'utf8')).toBe(customLegacyConstitution)
+    expect((await readSeedMeta(customLegacyDir))?.files[CONSTITUTION_FILE]).toBeUndefined()
+
+    // P0 regression: corrupted/missing meta.json + user-edited regular seed must stay sidecar across TWO runs
+    const corruptMetaDir = await mkdtemp(join(tmpdir(), 've-seeds-corrupt-meta-2runs-'))
+    tempDirs.push(corruptMetaDir)
+    await ensureSeeds(corruptMetaDir, { seedVersion: '2.37.0' })
+    const userEditedKickoff = '# User custom kickoff under corrupted meta.json\n'
+    await writeFile(join(corruptMetaDir, '00-kickoff.md'), userEditedKickoff, 'utf8')
+    await writeFile(join(corruptMetaDir, 'meta.json'), '{corrupted-json', 'utf8')
+    const corruptRun1 = await ensureSeeds(corruptMetaDir, {
+      seedVersion: '2.38.0',
+      seedOverrides: { '00-kickoff.md': '# Official v2.38.0 Kickoff\n' },
+    })
+    expect(corruptRun1.actions['00-kickoff.md']).toBe('sidecar')
+    expect(await readFile(join(corruptMetaDir, '00-kickoff.md'), 'utf8')).toBe(userEditedKickoff)
+    expect((await readSeedMeta(corruptMetaDir))?.files['00-kickoff.md']).toBeUndefined()
+    const corruptRun2 = await ensureSeeds(corruptMetaDir, {
+      seedVersion: '2.39.0',
+      seedOverrides: { '00-kickoff.md': '# Official v2.39.0 Kickoff\n' },
+    })
+    expect(corruptRun2.actions['00-kickoff.md']).toBe('sidecar')
+    expect(await readFile(join(corruptMetaDir, '00-kickoff.md'), 'utf8')).toBe(userEditedKickoff)
+    expect((await readSeedMeta(corruptMetaDir))?.files['00-kickoff.md']).toBeUndefined()
   })
 
   it('handles non-.md sidecar names and malformed meta.json gracefully', async () => {
@@ -120,7 +247,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     await writeFile(join(targetDir, 'meta.json'), JSON.stringify({ seed_version: 123, files: null }))
     expect(await readSeedMeta(targetDir)).toBeNull()
 
-    // Existing file without valid meta.json falls back to currentHash and sidecars on mismatch
+    // Existing file without valid meta.json leaves meta key undefined and sidecars on mismatch
     await writeFile(join(targetDir, '00-kickoff.md'), '# Pre-existing custom kickoff\n', 'utf8')
     const report = await ensureSeeds(targetDir, { seedVersion: '2.2.0' })
     expect(report.actions['00-kickoff.md']).toBe('sidecar')
@@ -167,7 +294,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(freshReport.sidecars).toEqual([])
     const freshMeta = await readSeedMeta(freshDir)
     expect(freshMeta?.seed_version).toBe('2.38.0')
-    expect(freshMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
+    expect(freshMeta?.files[CONSTITUTION_FILE]).toBeDefined()
 
     const freshKickoff = await readFile(join(freshDir, '00-kickoff.md'), 'utf8')
     assertBundledKickoffRedlines(freshKickoff)
@@ -276,7 +403,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
       '',
     ].join('\n')
 
-    // 2. Unmodified 2.0.0 00-kickoff.md upgrades in place to 2.17.0 while CONSTITUTION.md is NEVER overwritten
+    // 2. Unmodified 2.0.0 00-kickoff.md upgrades in place to 2.38.0 while user-customized CONSTITUTION.md is preserved via sidecar
     const upgradeDir = await mkdtemp(join(tmpdir(), 've-seeds-v200-upgrade-'))
     tempDirs.push(upgradeDir)
     await ensureSeeds(upgradeDir)
@@ -307,7 +434,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(existsSync(join(upgradeDir, 'CONSTITUTION.seed-v2.38.0.md'))).toBe(true)
     const upgradedMeta = await readSeedMeta(upgradeDir)
     expect(upgradedMeta?.seed_version).toBe('2.38.0')
-    expect(upgradedMeta?.files[CONSTITUTION_FILE]).toBeUndefined()
+    expect(upgradedMeta?.files[CONSTITUTION_FILE]).toBeDefined()
 
     // 3. User-edited 2.0.0 00-kickoff.md is preserved and real bundled 2.38.0 is written to 00-kickoff.seed-v2.38.0.md
     const editedDir = await mkdtemp(join(tmpdir(), 've-seeds-v200-edited-'))
@@ -408,9 +535,9 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(contents['templates/compare-team-vs-degraded.template.md']).toContain('comparator-tests-ironrules')
     expect(contents['templates/compare-team-vs-degraded.template.md']).toContain('维度 7')
 
-    // PRESERVATION: CONSTITUTION.md remains excluded from meta.json and untouched on re-run
+    // PRESERVATION: CONSTITUTION.md is tracked in meta.json and user edits are preserved via sidecar on re-run
     const meta = await readSeedMeta(targetDir)
-    expect(meta?.files[CONSTITUTION_FILE]).toBeUndefined()
+    expect(meta?.files[CONSTITUTION_FILE]).toBeDefined()
     const customConstitution = '# Custom user constitution preserved across 2.17.0\n'
     await writeFile(join(targetDir, CONSTITUTION_FILE), customConstitution, 'utf8')
     const rerun = await ensureSeeds(targetDir)
@@ -657,7 +784,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     expect(reportA.sidecars).toEqual([])
     const metaA = await readSeedMeta(scenarioADir)
     expect(metaA?.seed_version).toBe('2.38.0')
-    expect(metaA?.files[CONSTITUTION_FILE]).toBeUndefined()
+    expect(metaA?.files[CONSTITUTION_FILE]).toBeDefined()
     for (const relPath of foremanPropSeeds) {
       assertForemanPropsConvergenceAndDisclosure(relPath, await readFile(join(scenarioADir, relPath), 'utf8'))
     }
@@ -708,7 +835,7 @@ describe('Lossless seed initialization & CONSTITUTION exclusion (Oracle 2)', () 
     )
     const metaB = await readSeedMeta(scenarioBDir)
     expect(metaB?.seed_version).toBe('2.38.0')
-    expect(metaB?.files[CONSTITUTION_FILE]).toBeUndefined()
+    expect(metaB?.files[CONSTITUTION_FILE]).toBeDefined()
   })
 
   it('PRESERVATION: preserves 6-key ProposalRecord schema, <= 600B desensitization, and zero unresolved placeholders in Stage 6A/6B', async () => {

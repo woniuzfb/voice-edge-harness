@@ -569,7 +569,7 @@ export interface SeedMetaFile {
   readonly schema_version: number
   /** Installed seed version string. */
   readonly seed_version: string
-  /** Map from relative seed file path (excluding `CONSTITUTION.md`) to origin SHA-256. */
+  /** Map from relative seed file path (including `CONSTITUTION.md`) to origin SHA-256. */
   readonly files: Readonly<Record<string, string>>
 }
 

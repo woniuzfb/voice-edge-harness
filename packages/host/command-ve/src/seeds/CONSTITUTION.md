@@ -1,6 +1,6 @@
-# VE 安全宪法（CONSTITUTION.md — 人类独占、永不自动升级）
+# VE 安全宪法（CONSTITUTION.md — 人类独占维护）
 
-> 本文件由人类用户独占维护，永久排除在 `meta.json` 自动升级之外。任何 Agent、包工头或 Team Lead 严禁自动修改或覆盖本文件。
+> 任何 Agent、包工头或 Team Lead 严禁修改本文件；Host `ensureSeeds` 在版本升级时仅对未手改的官方默认版执行无损自动升级，用户手改内容将通过 `.seed-vX.Y.Z.md` sidecar 无损保留。
 
 ## 8 条不可削弱底线
 
