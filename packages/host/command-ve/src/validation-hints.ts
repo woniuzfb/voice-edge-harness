@@ -291,14 +291,14 @@ export const EARLY_ESCALATION_STOP_REASONS: readonly ExternalReviewStopReason[] 
   'user_intent_deviation',
 ] as const
 
-/** Allowed Layer 2 role-autonomous lesson directory names under `.memory/ve/roles/`. */
+/** Allowed Layer 2 role-autonomous lesson directory names under `.memory/ve/lessons/roles/`. */
 export const ROLE_LESSON_ROLES: readonly RoleLessonRole[] = [
   'foreman',
   'impl-lead',
   'audit-lead',
 ] as const
 
-/** Allowed filenames inside `.memory/ve/roles/<role>/`. */
+/** Allowed filenames inside `.memory/ve/lessons/roles/<role>/`. */
 export const ROLE_LESSON_ALLOWED_FILE_LIST: readonly string[] = [
   'lessons.md',
   'ARCHIVE.md',
@@ -490,7 +490,7 @@ export const MINIMAL_ARTIFACT_EXAMPLES: Readonly<Record<MinimalExampleArtifactTy
         run_id: '<run_id>',
         repo_root: '/abs/path/to/repo',
         draft_id: '<draft_id>',
-        task_prompt: '.memory/prompt/<draft_id>.md',
+        task_prompt: '.memory/ve/prompts/<draft_id>.md',
         task_prompt_sha256: ZERO_SHA256,
         lifecycle_state: 'active',
         status: {
@@ -606,9 +606,9 @@ export const MINIMAL_ARTIFACT_EXAMPLES: Readonly<Record<MinimalExampleArtifactTy
     }),
   },
   role_lessons: {
-    label: '.memory/ve/roles/ (allowed layout & v1 two-stage cross-session Layer 2 lesson entry)',
+    label: '.memory/ve/lessons/roles/ (allowed layout & v1 two-stage cross-session Layer 2 lesson entry)',
     example:
-      '.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md} (header: <!-- ve-layer2-peer-review: v1 -->; new/edited in current session: - [待同行判定: <run_id>] <lesson>; agreed by next independent same-role session: - [同行同意: <reviewer> @ YYYY-MM-DD] <lesson>; auto-promoted by ve_check_artifacts on stage_6_finalize pass: - [同行判定通过: <reviewer> @ YYYY-MM-DD] <lesson>)',
+      '.memory/ve/lessons/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md} (header: <!-- ve-layer2-peer-review: v1 -->; new/edited in current session: - [待同行判定: <run_id>] <lesson>; agreed by next independent same-role session: - [同行同意: <reviewer> @ YYYY-MM-DD] <lesson>; auto-promoted by ve_check_artifacts on stage_6_finalize pass: - [同行判定通过: <reviewer> @ YYYY-MM-DD] <lesson>)',
   },
 } as const
 
@@ -622,7 +622,7 @@ export const ARTIFACT_SHARED_HINTS = {
   manifestPathSafety:
     'Replace the path with a regular UTF-8 JSON file (no symlinks or directories) conforming to RunManifest Schema v2.',
   reportPathSafety:
-    'Ensure .memory/report/<run_id>/ is a real directory containing readable regular UTF-8 Markdown report files (<= 1 MiB; no symlinks or directories masquerading as report files).',
+    'Ensure .memory/ve/runs/<run_id>/ is a real directory containing readable regular UTF-8 Markdown report files (<= 1 MiB; no symlinks or directories masquerading as report files).',
   manifestInvalidJson:
     'Repair JSON syntax (valid double-quoted keys, no trailing commas or comments) and re-run ve_check_artifacts.',
   manifestSchemaInvalid:
@@ -634,11 +634,11 @@ export const ARTIFACT_SHARED_HINTS = {
   dualReviewCrossExamMissing:
     'Whenever either reviewer reports any P0/P1/P2 defect or any disagreement/open question exists, concurrently call send_message to BOTH reviewer A and reviewer B exchanging each other\'s complete findings list for bidirectional cross-examination (strictly forbidden to send a one-sided spot-check message to only one reviewer) before recording cross_exam_completed: true.',
   dualReviewReportInvalid:
-    'Write a non-empty regular review report inside .memory/report/<run_id>/ or .memory/DEGRADED_REVIEW/<run_id>/ and point report_ref to it.',
+    'Write a non-empty regular review report inside .memory/ve/runs/<run_id>/ and point report_ref to it.',
   stageGateArtifactInvalid:
-    'Ensure every required_artifacts path is a non-empty regular file inside .memory/report/<run_id>/ or .memory/DEGRADED_REVIEW/<run_id>/.',
+    'Ensure every required_artifacts path is a non-empty regular file inside .memory/ve/runs/<run_id>/.',
   stageGateArtifactMissing:
-    'Create the missing non-empty regular artifact file inside .memory/report/<run_id>/ or .memory/DEGRADED_REVIEW/<run_id>/ before passing the stage gate.',
+    'Create the missing non-empty regular artifact file inside .memory/ve/runs/<run_id>/ before passing the stage gate.',
   subagentFailureHaltInconsistent:
     'Restore subagent_failure_guard (tripped=true, halted_at_stage, consecutive_failures >= threshold, events[]) and keep lifecycle_state="active" with final_outcome="BLOCKED" whenever halt artifacts or standalone VE_SUBAGENT_HALT:TRIPPED markers exist.',
   subagentFailureHaltFinalizeForbidden:
@@ -672,23 +672,23 @@ export const ARTIFACT_SHARED_HINTS = {
   lessonStatsSchemaInvalid:
     'Update 03-lessons.stats.json to match LessonStatsFile v2 (schema_version=2, aggregated_run_ids: string[], lessons: Record<string, {hits, last_used, ineffective_streak, retirement_candidate}>) and re-run ve_check_artifacts.',
   strayBackupSymlink:
-    'Remove the symlink backup file from .memory/ve/ root; store backups strictly as regular files inside .memory/ve/history/.',
+    'Remove the symlink backup file from .memory/ve/lessons/; store backups strictly as regular files inside .memory/ve/lessons/history/.',
   strayBackupFile:
-    'Move the .bak file into .memory/ve/history/ or remove it after verifying .memory/ve/03-lessons.md is intact.',
+    'Move the .bak file into .memory/ve/lessons/history/ or remove it after verifying .memory/ve/lessons/03-lessons.md is intact.',
   roleLessonsUnsafeDirEntry:
-    'Remove symlinks and non-directory files under .memory/ve/roles/; keep only foreman/, impl-lead/, and audit-lead/ directories.',
+    'Remove symlinks and non-directory files under .memory/ve/lessons/roles/; keep only foreman/, impl-lead/, and audit-lead/ directories.',
   roleLessonsUnknownRole:
-    'Remove or rename unknown subdirectories under .memory/ve/roles/ so only foreman/, impl-lead/, and audit-lead/ exist.',
+    'Remove or rename unknown subdirectories under .memory/ve/lessons/roles/ so only foreman/, impl-lead/, and audit-lead/ exist.',
   roleLessonsUnsafeFile:
-    'Replace symlinks or subdirectories inside .memory/ve/roles/<role>/ with regular UTF-8 Markdown files (lessons.md or ARCHIVE.md).',
+    'Replace symlinks or subdirectories inside .memory/ve/lessons/roles/<role>/ with regular UTF-8 Markdown files (lessons.md or ARCHIVE.md).',
   roleLessonsUnexpectedFile:
-    'Remove or move unexpected files out of .memory/ve/roles/<role>/; keep only lessons.md and ARCHIVE.md.',
+    'Remove or move unexpected files out of .memory/ve/lessons/roles/<role>/; keep only lessons.md and ARCHIVE.md.',
   roleLessonsOversized:
-    'Back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/, archive older entries into .memory/ve/roles/<role>/ARCHIVE.md, and keep active lessons.md <= 10 KiB.',
+    'Back up .memory/ve/lessons/roles/<role>/lessons.md to .memory/ve/lessons/history/, archive older entries into .memory/ve/lessons/roles/<role>/ARCHIVE.md, and keep active lessons.md <= 10 KiB.',
   roleLessonsUnreviewed:
-    'Do not leave untagged bare lesson entries in active lessons.md: mark new/edited entries in the current session with [待同行判定] (or [待同行判定: <run_id>], NEVER self-sign [同行同意] or [同行判定通过] and NEVER spawn a same-session peer-review subagent) for the next independent same-role session to judge at STARTUP GATE, or back up to .memory/ve/history/ and remove them.',
+    'Do not leave untagged bare lesson entries in active lessons.md: mark new/edited entries in the current session with [待同行判定] (or [待同行判定: <run_id>], NEVER self-sign [同行同意] or [同行判定通过] and NEVER spawn a same-session peer-review subagent) for the next independent same-role session to judge at STARTUP GATE, or back up to .memory/ve/lessons/history/ and remove them.',
   roleLessonsInvalidStatus:
-    'Back up .memory/ve/roles/<role>/lessons.md to .memory/ve/history/ and remove/archive rejected, draft, mixed-stage, or invalid-status entries from active lessons.md.',
+    'Back up .memory/ve/lessons/roles/<role>/lessons.md to .memory/ve/lessons/history/ and remove/archive rejected, draft, mixed-stage, or invalid-status entries from active lessons.md.',
   draftStateMissing:
     'Restore or create state.json conforming to DraftState Schema v2 inside the draft directory and re-run ve_check_artifacts.',
   draftStatePathSafety:
@@ -735,9 +735,9 @@ export const DRAFT_GATE_FIXES: Readonly<Record<DraftGateFailureCategory, string>
   invalid_draft_id:
     'Invalid draft_id: pass a single safe identifier starting with an alphanumeric character using only letters, digits, ".", "_", or "-" (no ".." or path separators), e.g. `2026-12-09_1200_my_task`.',
   draft_not_found:
-    'Draft not found: run `/ve status` to list existing drafts under `.memory/foreman/drafts/` or create a new draft with `/ve task <requirement>`.',
+    'Draft not found: run `/ve status` to list existing drafts under `.memory/ve/drafts/` or create a new draft with `/ve task <requirement>`.',
   invalid_draft_state:
-    'Invalid draft state: repair `.memory/foreman/drafts/<draft_id>/state.json` to valid JSON matching DraftState Schema v2 (see Minimal Valid Example below) and re-run `ve_check_draft`.',
+    'Invalid draft state: repair `.memory/ve/drafts/<draft_id>/state.json` to valid JSON matching DraftState Schema v2 (see Minimal Valid Example below) and re-run `ve_check_draft`.',
   terminal_status:
     'Terminal draft status: FROZEN, SUPERSEDED, and CLOSED drafts cannot be re-checked or re-frozen. For a FROZEN draft, run `/ve resume <draft_id> [instruction]` to archive and derive a new mutable draft.',
   execution_guard_copy_paste:

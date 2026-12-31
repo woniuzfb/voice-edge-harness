@@ -275,7 +275,7 @@ export async function apply(ctx: Context): Promise<void> {
         properties: {
           draft_id: {
             type: 'string',
-            description: 'Target foreman draft identifier under .memory/foreman/drafts/<draft_id>/.',
+            description: 'Target foreman draft identifier under .memory/ve/drafts/<draft_id>/.',
           },
           cwd: {
             type: 'string',
@@ -346,7 +346,7 @@ export async function apply(ctx: Context): Promise<void> {
         properties: {
           run_id: {
             type: 'string',
-            description: 'Optional single-segment run ID under .memory/DEGRADED_REVIEW/<run_id>/ to scope the check.',
+            description: 'Optional single-segment run ID under .memory/ve/runs/<run_id>/ to scope the check.',
           },
           stage: {
             type: 'string',

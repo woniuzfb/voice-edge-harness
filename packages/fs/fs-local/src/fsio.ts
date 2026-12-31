@@ -1,7 +1,8 @@
 /**
  * Cordis-free local filesystem mechanics. This provider layer returns validated UTF-8 text,
  * streams large files, and rejects binary data; line windows belong to `dsh-tool-fs`. Writes
- * stage an exclusive owner-only file in a private sibling directory and atomically publish it.
+ * stage an exclusive owner-only file in a private sibling directory and atomically publish it
+ * (new POSIX text files publish at `0o644` masked by the host `umask`).
  * @module @deepseek-ai/dsh-fs-local/fsio
  */
 
@@ -586,13 +587,14 @@ function writeIoError(path: string, error: unknown): unknown {
 
 /**
  * Atomically replace a file through a private, synced staging file in the same directory.
- * POSIX protects the staging directory and file with `0o700` and `0o600`. A new Windows file
+ * POSIX protects the staging directory and staged file with `0o700` and `0o600`, then
+ * publishes new text files at `0o644` masked by the host `umask`. A new Windows file
  * inherits the destination directory's DACL; a replacement copies the existing target's DACL
  * onto the empty temp before writing and preserves the target descriptor at publication.
  * Node write errors become FsError; permission refusals use FS_PERMISSION_DENIED and other I/O uses FS_IO_ERROR.
  * @param absolutePath - destination; missing parent directories are created.
  * @param content - the full UTF-8 text to write.
- * @param mode - POSIX mode to apply, or undefined to retain the new-file default.
+ * @param mode - POSIX mode to apply, or undefined to publish new POSIX text files at `0o644` masked by `umask`.
  * @param signal - cancellation checked before final publication.
  * @param internals - Test hook for pinning temp names and observing the staged file.
  * @param options - `displayPath` names the target in diagnostics (defaults to `absolutePath`);
@@ -635,7 +637,10 @@ export async function writeFileAtomic(
     stagingCreated = true
     await chmod(stagingDir, 0o700)
 
-    handle = await open(tempPath, 'wx', 0o600)
+    const newText = mode === undefined && platform !== 'win32'
+    const createMode = newText ? 0o644 : 0o600
+    handle = await open(tempPath, 'wx', createMode)
+    const finalMode = newText ? (await handle.stat()).mode & createMode : mode
     await handle.chmod(0o600)
     if (platform === 'win32' && existingDestination) {
       await copyFileDacl(absolutePath, tempPath)
@@ -643,7 +648,7 @@ export async function writeFileAtomic(
     await handle.writeFile(content, { encoding: 'utf8', ...signal ? { signal } : {} })
     await handle.sync()
     await internals.inspectTemp?.({ stagingDir, tempPath })
-    if (mode !== undefined) await handle.chmod(mode)
+    if (finalMode !== undefined) await handle.chmod(finalMode)
     await handle.close()
     handle = undefined
 

@@ -138,7 +138,7 @@ function mapIssueToMinimalExampleType(issue: ArtifactValidationIssue): MinimalEx
     || issue.code === 'draft_state_missing'
     || issue.code.startsWith('audit_')
     || issue.code.startsWith('role_lessons_')
-    || (issue.code === 'manifest_missing' && !issue.message.includes('.memory/report/'))
+    || issue.code === 'manifest_missing'
 
   if (!triggersExample) {
     return null

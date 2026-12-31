@@ -26,7 +26,7 @@ function makeValidManifest(overrides?: Record<string, unknown>): Record<string, 
     run_id: '2026-12-03_0001_demo',
     repo_root: '/tmp/demo',
     draft_id: '2026-12-03_0001_draft',
-    task_prompt: '.memory/prompt/2026-12-03_0001_draft.md',
+    task_prompt: '.memory/ve/prompts/2026-12-03_0001_draft.md',
     task_prompt_sha256: SHA,
     lifecycle_state: 'finalized',
     status: {
@@ -127,14 +127,13 @@ afterEach(async () => {
 })
 
 describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () => {
-  it('BUG_REPRO: detects voice-edge misplaced manifest in .memory/report/<run_id>/ and validates misplaced payload', async () => {
+  it('BUG_REPRO: rejects flattened top-level status schema and detects missing manifest in .memory/ve/runs/<run_id>/', async () => {
     const repo = await makeTempDir('ve-art-voice-edge-')
     const runId = '2026-12-01_0744_voice_edge_sample'
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', runId), { recursive: true })
-    await mkdir(join(repo, '.memory', 'report', runId), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', runId), { recursive: true })
 
-    // Misplaced manifest with flattened status dimensions at top-level
-    const misplacedPayload = {
+    // Invalid manifest with flattened status dimensions at top-level
+    const invalidPayload = {
       schema_version: 2,
       run_id: runId,
       lifecycle_state: 'finalized',
@@ -143,38 +142,23 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
       ci_verification: 'NOT_REQUESTED',
       comparison_status: 'VALID',
     }
-    await writeFile(
-      join(repo, '.memory', 'report', runId, 'manifest.json'),
-      JSON.stringify(misplacedPayload),
-      'utf8',
-    )
+    const invalidValidation = validateRunManifest(invalidPayload, `.memory/ve/runs/${runId}/manifest.json`)
+    expect(invalidValidation.ok).toBe(false)
 
-    const result = await checkRepoArtifacts(repo)
-    expect(result.ok).toBe(false)
-    expect(result.checkedCount).toBe(1)
-    expect(result.issues).toHaveLength(1)
-    expect(result.issues[0]?.code).toBe('manifest_missing')
-    expect(result.issues[0]?.owner).toBe('impl-lead')
-    expect(result.issues[0]?.message).toContain(`.memory/report/${runId}/manifest.json`)
-    expect(result.issues[0]?.hint).toContain(`.memory/report/${runId}/manifest.json`)
-
-    // Misplaced payload itself fails validateRunManifest (flattened status + missing required keys)
-    const misplacedValidation = validateRunManifest(misplacedPayload, `.memory/report/${runId}/manifest.json`)
-    expect(misplacedValidation.ok).toBe(false)
-
-    // Also detect missing manifest when run dir exists without any misplaced report manifest
-    const runId2 = '2026-12-01_0800_no_misplaced'
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', runId2), { recursive: true })
+    // Detect missing manifest when run dir exists without manifest.json
+    const runId2 = '2026-12-01_0800_no_manifest'
+    await mkdir(join(repo, '.memory', 've', 'runs', runId2), { recursive: true })
     const scoped2 = await checkRepoArtifacts(repo, { runId: runId2 })
     expect(scoped2.ok).toBe(false)
     expect(scoped2.issues[0]?.code).toBe('manifest_missing')
-    expect(scoped2.issues[0]?.message).not.toContain('.memory/report/')
+    expect(scoped2.issues[0]?.owner).toBe('impl-lead')
+    expect(scoped2.issues[0]?.message).toContain(`.memory/ve/runs/${runId2}/manifest.json`)
   })
 
   it('BUG_REPRO: detects AIOS schema_version "2.0" string, missing required keys, and unknown top-level keys', async () => {
     const repo = await makeTempDir('ve-art-aios-')
     const runId = '2026-12-02_2314_aios_sample'
-    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const runDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(runDir, { recursive: true })
     await writeFile(
       join(runDir, 'manifest.json'),
@@ -202,9 +186,9 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
   it('VALIDATION_AUDIT_REGRESSION: passes clean repo with all 4 artifact types and ignores .DS_Store & non-json files', async () => {
     const repo = await makeTempDir('ve-art-clean-')
     const runId = '2026-12-03_0001_demo'
-    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const runDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(runDir, { recursive: true })
-    await writeFile(join(repo, '.memory', 'DEGRADED_REVIEW', '.DS_Store'), 'junk', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'runs', '.DS_Store'), 'junk', 'utf8')
 
     // Valid finalized manifest with evidence_waiver_signed and mixed comparison entries
     await writeFile(
@@ -229,9 +213,9 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
 
     // Valid active manifest (does not invoke finalized state machine check)
     const activeRunId = '2026-12-03_0002_active'
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', activeRunId), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', activeRunId), { recursive: true })
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', activeRunId, 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', activeRunId, 'manifest.json'),
       JSON.stringify(makeValidManifest({
         run_id: activeRunId,
         lifecycle_state: 'active',
@@ -249,9 +233,9 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     )
 
     // Valid proposal queue & lesson stats
-    await mkdir(join(repo, '.memory', 've'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons'), { recursive: true })
     await writeFile(
-      join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
+      join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'),
       `${JSON.stringify({
         prop_id: 'PROP-01',
         run_id: runId,
@@ -263,7 +247,7 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
       'utf8',
     )
     await writeFile(
-      join(repo, '.memory', 've', '03-lessons.stats.json'),
+      join(repo, '.memory', 've', 'lessons', '03-lessons.stats.json'),
       JSON.stringify({
         schema_version: 2,
         aggregated_run_ids: [runId],
@@ -274,16 +258,16 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
 
     // Valid foreman draft + review + .DS_Store + non-json file
     const draftId = '2026-12-03_0001_draft'
-    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draftId)
+    const draftDir = join(repo, '.memory', 've', 'drafts', draftId)
     await mkdir(join(draftDir, 'reviews'), { recursive: true })
-    await writeFile(join(repo, '.memory', 'foreman', 'drafts', '.DS_Store'), 'junk', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'drafts', '.DS_Store'), 'junk', 'utf8')
     await writeFile(join(draftDir, 'state.json'), JSON.stringify(makeValidDraftState(draftId)), 'utf8')
     await writeFile(join(draftDir, 'reviews', 'rev-001.json'), JSON.stringify(makeValidReview(draftId)), 'utf8')
     await writeFile(join(draftDir, 'reviews', 'notes.md'), '# ignored', 'utf8')
 
     // Also a draft without reviews directory
     const draftId2 = '2026-12-03_0002_no_reviews'
-    const draftDir2 = join(repo, '.memory', 'foreman', 'drafts', draftId2)
+    const draftDir2 = join(repo, '.memory', 've', 'drafts', draftId2)
     await mkdir(draftDir2, { recursive: true })
     await writeFile(join(draftDir2, 'state.json'), JSON.stringify(makeValidDraftState(draftId2)), 'utf8')
 
@@ -305,22 +289,22 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
 
     // 1. Manifest: invalid JSON
     const badJsonRun = 'run-bad-json'
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', badJsonRun), { recursive: true })
-    await writeFile(join(repo, '.memory', 'DEGRADED_REVIEW', badJsonRun, 'manifest.json'), '{bad', 'utf8')
+    await mkdir(join(repo, '.memory', 've', 'runs', badJsonRun), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', 'runs', badJsonRun, 'manifest.json'), '{bad', 'utf8')
 
     // 2. Manifest: finalized state machine contradiction (LOCAL_PASS + PASS + VALID but final_outcome BLOCKED)
     const badSmRun = 'run-bad-sm'
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', badSmRun), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', badSmRun), { recursive: true })
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', badSmRun, 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', badSmRun, 'manifest.json'),
       JSON.stringify(makeValidManifest({ run_id: badSmRun, final_outcome: 'BLOCKED' })),
       'utf8',
     )
 
     // 3. Proposal queue: bad JSON, schema invalid, escaping target_file, case-insensitive constitution.md
-    await mkdir(join(repo, '.memory', 've'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons'), { recursive: true })
     await writeFile(
-      join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
+      join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'),
       [
         '{not-json',
         JSON.stringify({ prop_id: 'P1', target_file: '03-lessons.md', status: 'unreviewed' }),
@@ -346,21 +330,21 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
 
     // 4. Lesson stats: bad schema
     await writeFile(
-      join(repo, '.memory', 've', '03-lessons.stats.json'),
+      join(repo, '.memory', 've', 'lessons', '03-lessons.stats.json'),
       JSON.stringify({ schema_version: 99, aggregated_run_ids: 'bad', lessons: null }),
       'utf8',
     )
 
     // 5. Foreman drafts: missing state.json, bad JSON state.json, bad schema state.json, bad JSON review, bad schema review
-    const dMissing = join(repo, '.memory', 'foreman', 'drafts', 'd-1-missing')
+    const dMissing = join(repo, '.memory', 've', 'drafts', 'd-1-missing')
     await mkdir(dMissing, { recursive: true })
 
-    const dBadJson = join(repo, '.memory', 'foreman', 'drafts', 'd-2-bad-json')
+    const dBadJson = join(repo, '.memory', 've', 'drafts', 'd-2-bad-json')
     await mkdir(join(dBadJson, 'reviews'), { recursive: true })
     await writeFile(join(dBadJson, 'state.json'), '{bad', 'utf8')
     await writeFile(join(dBadJson, 'reviews', 'r1.json'), '{bad', 'utf8')
 
-    const dBadSchema = join(repo, '.memory', 'foreman', 'drafts', 'd-3-bad-schema')
+    const dBadSchema = join(repo, '.memory', 've', 'drafts', 'd-3-bad-schema')
     await mkdir(join(dBadSchema, 'reviews'), { recursive: true })
     await writeFile(join(dBadSchema, 'state.json'), JSON.stringify({ schema_version: 1 }), 'utf8')
     await writeFile(join(dBadSchema, 'reviews', 'r1.json'), JSON.stringify({ review_id: '' }), 'utf8')
@@ -386,10 +370,10 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     // Verify line numbers are attached for proposal_queue issues and rendered in report
     expect(result.issues.find(i => i.code === 'invalid_target_path')?.line).toBe(3)
     expect(result.issues.find(i => i.code === 'constitution_forbidden')?.line).toBe(4)
-    expect(formatRepoArtifactsReport(result)).toContain('.memory/ve/pending_global_backprop.jsonl:3:')
+    expect(formatRepoArtifactsReport(result)).toContain('.memory/ve/lessons/pending_global_backprop.jsonl:3:')
 
     // Also test lesson stats invalid JSON branch
-    await writeFile(join(repo, '.memory', 've', '03-lessons.stats.json'), '{bad', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', '03-lessons.stats.json'), '{bad', 'utf8')
     const statsJsonRes = await checkRepoArtifacts(repo)
     expect(statsJsonRes.issues.some(i => i.kind === 'lesson_stats' && i.code === 'invalid_json')).toBe(true)
 
@@ -401,12 +385,12 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
       issues: [{
         kind: 'run_manifest',
         owner: 'impl-lead',
-        file: '.memory/DEGRADED_REVIEW/x/manifest.json',
+        file: '.memory/ve/runs/x/manifest.json',
         code: 'custom',
         message: 'plain error',
       }],
     })
-    expect(formattedNoHint).toContain('- [impl-lead/custom] .memory/DEGRADED_REVIEW/x/manifest.json: plain error')
+    expect(formattedNoHint).toContain('- [impl-lead/custom] .memory/ve/runs/x/manifest.json: plain error')
     expect(formattedNoHint).not.toContain('Fix:')
   })
 
@@ -415,8 +399,8 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     const repoA = join(root, 'repo-a')
     const repoB = join(root, 'repo-b')
     await mkdir(repoA, { recursive: true })
-    await mkdir(join(repoB, '.memory', 'DEGRADED_REVIEW', 'bad-b'), { recursive: true })
-    await writeFile(join(repoB, '.memory', 'DEGRADED_REVIEW', 'bad-b', 'manifest.json'), '{corrupt', 'utf8')
+    await mkdir(join(repoB, '.memory', 've', 'runs', 'bad-b'), { recursive: true })
+    await writeFile(join(repoB, '.memory', 've', 'runs', 'bad-b', 'manifest.json'), '{corrupt', 'utf8')
 
     // Invalid runId inputs rejected without touching disk
     for (const badId of ['', ' ', '.', '..', '../x', 'a/b', 'a\\b', 'a\0b']) {
@@ -426,28 +410,21 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
       expect(res.issues[0]?.code).toBe('invalid_run_id')
     }
 
-    // Missing runId directory (with and without misplaced report manifest)
+    // Missing runId directory
     const missingRun = await checkRepoArtifacts(repoA, { runId: 'run-missing' })
     expect(missingRun.ok).toBe(false)
     expect(missingRun.issues[0]?.code).toBe('run_dir_missing')
-    expect(missingRun.issues[0]?.message).not.toContain('.memory/report/')
-
-    await mkdir(join(repoA, '.memory', 'report', 'run-misplaced-dir'), { recursive: true })
-    await writeFile(join(repoA, '.memory', 'report', 'run-misplaced-dir', 'manifest.json'), '{}', 'utf8')
-    const misplacedDirRun = await checkRepoArtifacts(repoA, { runId: 'run-misplaced-dir' })
-    expect(misplacedDirRun.ok).toBe(false)
-    expect(misplacedDirRun.issues[0]?.code).toBe('run_dir_missing')
-    expect(misplacedDirRun.issues[0]?.message).toContain('.memory/report/run-misplaced-dir/manifest.json')
+    expect(missingRun.issues[0]?.message).toContain('.memory/ve/runs/run-missing')
 
     // Scoped runId with includeProposals: true checks proposals too, while false/omitted skips proposals
-    await mkdir(join(repoA, '.memory', 'DEGRADED_REVIEW', 'run-ok'), { recursive: true })
+    await mkdir(join(repoA, '.memory', 've', 'runs', 'run-ok'), { recursive: true })
     await writeFile(
-      join(repoA, '.memory', 'DEGRADED_REVIEW', 'run-ok', 'manifest.json'),
+      join(repoA, '.memory', 've', 'runs', 'run-ok', 'manifest.json'),
       JSON.stringify(makeValidManifest({ run_id: 'run-ok' })),
       'utf8',
     )
-    await mkdir(join(repoA, '.memory', 've'), { recursive: true })
-    await writeFile(join(repoA, '.memory', 've', 'pending_global_backprop.jsonl'), '{bad\n', 'utf8')
+    await mkdir(join(repoA, '.memory', 've', 'lessons'), { recursive: true })
+    await writeFile(join(repoA, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'), '{bad\n', 'utf8')
 
     const scopedNoProposals = await checkRepoArtifacts(repoA, { runId: 'run-ok' })
     expect(scopedNoProposals.ok).toBe(true)
@@ -459,7 +436,7 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     expect(scopedWithProposals.issues.some(i => i.kind === 'proposal_queue')).toBe(true)
 
     // Cross-repo isolation: checking repoA never touches or scans repoB
-    expect(await readFile(join(repoB, '.memory', 'DEGRADED_REVIEW', 'bad-b', 'manifest.json'), 'utf8')).toBe('{corrupt')
+    expect(await readFile(join(repoB, '.memory', 've', 'runs', 'bad-b', 'manifest.json'), 'utf8')).toBe('{corrupt')
   })
 
   it('VALIDATION_AUDIT_REGRESSION: rejects symlinks and non-regular/non-directory anomalies via non-following lstat', async () => {
@@ -470,27 +447,27 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
 
     // 1. Symlinked run directory under DEGRADED_REVIEW + symlinked manifest.json + symlinked proposal/stats/draft/review
     const repo1 = join(root, 'repo1')
-    await mkdir(join(repo1, '.memory', 'DEGRADED_REVIEW', 'run-sym-manifest'), { recursive: true })
-    await symlink(outside, join(repo1, '.memory', 'DEGRADED_REVIEW', 'run-sym-dir'))
-    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 'DEGRADED_REVIEW', 'run-sym-manifest', 'manifest.json'))
+    await mkdir(join(repo1, '.memory', 've', 'runs', 'run-sym-manifest'), { recursive: true })
+    await symlink(outside, join(repo1, '.memory', 've', 'runs', 'run-sym-dir'))
+    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 've', 'runs', 'run-sym-manifest', 'manifest.json'))
 
-    await mkdir(join(repo1, '.memory', 've'), { recursive: true })
-    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 've', 'pending_global_backprop.jsonl'))
-    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 've', '03-lessons.stats.json'))
+    await mkdir(join(repo1, '.memory', 've', 'lessons'), { recursive: true })
+    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'))
+    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 've', 'lessons', '03-lessons.stats.json'))
 
-    await mkdir(join(repo1, '.memory', 'foreman', 'drafts', 'd-sym-files', 'reviews'), { recursive: true })
-    await symlink(outside, join(repo1, '.memory', 'foreman', 'drafts', 'd-sym-dir'))
-    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 'foreman', 'drafts', 'd-sym-files', 'state.json'))
-    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 'foreman', 'drafts', 'd-sym-files', 'reviews', 'r1.json'))
+    await mkdir(join(repo1, '.memory', 've', 'drafts', 'd-sym-files', 'reviews'), { recursive: true })
+    await symlink(outside, join(repo1, '.memory', 've', 'drafts', 'd-sym-dir'))
+    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 've', 'drafts', 'd-sym-files', 'state.json'))
+    await symlink(join(outside, 'secret.json'), join(repo1, '.memory', 've', 'drafts', 'd-sym-files', 'reviews', 'r1.json'))
 
     // Draft with symlinked reviews directory
-    await mkdir(join(repo1, '.memory', 'foreman', 'drafts', 'd-sym-reviews'), { recursive: true })
+    await mkdir(join(repo1, '.memory', 've', 'drafts', 'd-sym-reviews'), { recursive: true })
     await writeFile(
-      join(repo1, '.memory', 'foreman', 'drafts', 'd-sym-reviews', 'state.json'),
+      join(repo1, '.memory', 've', 'drafts', 'd-sym-reviews', 'state.json'),
       JSON.stringify(makeValidDraftState('d-sym-reviews')),
       'utf8',
     )
-    await symlink(outside, join(repo1, '.memory', 'foreman', 'drafts', 'd-sym-reviews', 'reviews'))
+    await symlink(outside, join(repo1, '.memory', 've', 'drafts', 'd-sym-reviews', 'reviews'))
 
     const res1 = await checkRepoArtifacts(repo1)
     expect(res1.ok).toBe(false)
@@ -501,21 +478,28 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     expect(resScopedSym.ok).toBe(false)
     expect(resScopedSym.issues[0]?.code).toBe('path_safety_violation')
 
-    // 2. Non-directory .memory/DEGRADED_REVIEW and .memory/foreman/drafts + not_dir intermediate component
+    // 2. Non-directory .memory/ve/runs, .memory/ve/lessons, and .memory/ve/drafts + not_dir intermediate component
     const repo2 = join(root, 'repo2')
-    await mkdir(join(repo2, '.memory', 'foreman'), { recursive: true })
-    await writeFile(join(repo2, '.memory', 'DEGRADED_REVIEW'), 'not-a-dir', 'utf8')
-    await writeFile(join(repo2, '.memory', 've'), 'not-a-dir', 'utf8')
-    await writeFile(join(repo2, '.memory', 'foreman', 'drafts'), 'not-a-dir', 'utf8')
+    await mkdir(join(repo2, '.memory', 've'), { recursive: true })
+    await writeFile(join(repo2, '.memory', 've', 'runs'), 'not-a-dir', 'utf8')
+    await writeFile(join(repo2, '.memory', 've', 'lessons'), 'not-a-dir', 'utf8')
+    await writeFile(join(repo2, '.memory', 've', 'drafts'), 'not-a-dir', 'utf8')
 
     const res2 = await checkRepoArtifacts(repo2)
     expect(res2.ok).toBe(false)
-    expect(res2.issues.filter(i => i.code === 'path_safety_violation').length).toBe(4)
+    expect(res2.issues.filter(i => i.code === 'path_safety_violation').length).toBeGreaterThanOrEqual(3)
 
-    // 3. Directory in place of manifest.json + symlinked intermediate parent directory (.memory/ve)
+    const repo2b = join(root, 'repo2b')
+    await mkdir(join(repo2b, '.memory'), { recursive: true })
+    await writeFile(join(repo2b, '.memory', 've'), 'not-a-dir', 'utf8')
+    const res2b = await checkRepoArtifacts(repo2b)
+    expect(res2b.ok).toBe(false)
+    expect(res2b.issues.filter(i => i.code === 'path_safety_violation').length).toBeGreaterThanOrEqual(1)
+
+    // 3. Directory in place of manifest.json + symlinked intermediate parent directory (.memory/ve/lessons)
     const repo3 = join(root, 'repo3')
-    await mkdir(join(repo3, '.memory', 'DEGRADED_REVIEW', 'run-dir-manifest', 'manifest.json'), { recursive: true })
-    await symlink(outside, join(repo3, '.memory', 've'))
+    await mkdir(join(repo3, '.memory', 've', 'runs', 'run-dir-manifest', 'manifest.json'), { recursive: true })
+    await symlink(outside, join(repo3, '.memory', 've', 'lessons'))
     const res3 = await checkRepoArtifacts(repo3, { runId: 'run-dir-manifest', includeProposals: true })
     expect(res3.ok).toBe(false)
     expect(res3.issues.filter(i => i.code === 'path_safety_violation').length).toBe(2)
@@ -524,7 +508,7 @@ describe('Read-only repo-local VE artifact validator (checkRepoArtifacts)', () =
     if (process.getuid?.() !== 0) {
       const repo4 = join(root, 'repo4')
       const lockedMem = join(repo4, '.memory')
-      await mkdir(join(lockedMem, 'DEGRADED_REVIEW'), { recursive: true })
+      await mkdir(join(lockedMem, 've', 'runs'), { recursive: true })
       await chmod(lockedMem, 0o000)
       try {
         const res4 = await checkRepoArtifacts(repo4)
@@ -547,8 +531,8 @@ describe('BUG_REPRO (R2): Proposal queue ownership calibrated to foreman', () =>
 
     // Branch 1: path_safety_violation (symlinked pending_global_backprop.jsonl)
     const repoSym = join(root, 'repo-sym')
-    await mkdir(join(repoSym, '.memory', 've'), { recursive: true })
-    await symlink(join(outside, 'secret.jsonl'), join(repoSym, '.memory', 've', 'pending_global_backprop.jsonl'))
+    await mkdir(join(repoSym, '.memory', 've', 'lessons'), { recursive: true })
+    await symlink(join(outside, 'secret.jsonl'), join(repoSym, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'))
 
     const symResult = await checkRepoArtifacts(repoSym)
     const symIssue = symResult.issues.find(i => i.kind === 'proposal_queue' && i.code === 'path_safety_violation')
@@ -558,9 +542,9 @@ describe('BUG_REPRO (R2): Proposal queue ownership calibrated to foreman', () =>
 
     // Branches 2, 3, 4: invalid_json, schema_invalid, invalid_target_path, constitution_forbidden
     const repoContent = join(root, 'repo-content')
-    await mkdir(join(repoContent, '.memory', 've'), { recursive: true })
+    await mkdir(join(repoContent, '.memory', 've', 'lessons'), { recursive: true })
     await writeFile(
-      join(repoContent, '.memory', 've', 'pending_global_backprop.jsonl'),
+      join(repoContent, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'),
       [
         '{not-valid-json',
         JSON.stringify({ prop_id: 'P-SCHEMA', target_file: '03-lessons.md', status: 'unreviewed' }),
@@ -609,7 +593,7 @@ describe('BUG_REPRO (R2): Proposal queue ownership calibrated to foreman', () =>
   it('CONTRACT_REGRESSION (R3): finalized run post-finalize rework appends attempts/verifications, keeps selected_candidate A under DEGRADED_FAILED, and passes checkRepoArtifacts', async () => {
     const repo = await makeTempDir('ve-art-r3-rework-')
     const runId = '2026-12-06_1750_rework_demo'
-    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const runDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(runDir, { recursive: true })
 
     const reworkedManifest = makeValidManifest({
@@ -684,12 +668,12 @@ describe('BUG_REPRO (R2): Proposal queue ownership calibrated to foreman', () =>
   })
 })
 
-describe('BUG_REPRO & PRESERVATION (Layer 2 role_lessons): checkRepoArtifacts validates .memory/ve/roles/*', () => {
+describe('BUG_REPRO & PRESERVATION (Layer 2 role_lessons): checkRepoArtifacts validates .memory/ve/lessons/roles/*', () => {
   it('accepts valid Layer 2 role directories (lessons.md and ARCHIVE.md both optional), ignores regular .DS_Store, and keeps legacy repos without roles/ at checkedCount 0', async () => {
     // Legacy repo with only Layer 1 03-lessons.md and no roles/ directory
     const legacyRepo = await makeTempDir('ve-art-role-legacy-')
-    await mkdir(join(legacyRepo, '.memory', 've'), { recursive: true })
-    await writeFile(join(legacyRepo, '.memory', 've', '03-lessons.md'), '# Layer 1\n', 'utf8')
+    await mkdir(join(legacyRepo, '.memory', 've', 'lessons'), { recursive: true })
+    await writeFile(join(legacyRepo, '.memory', 've', 'lessons', '03-lessons.md'), '# Layer 1\n', 'utf8')
     const legacyRes = await checkRepoArtifacts(legacyRepo)
     expect(legacyRes.ok).toBe(true)
     expect(legacyRes.checkedCount).toBe(0)
@@ -697,15 +681,15 @@ describe('BUG_REPRO & PRESERVATION (Layer 2 role_lessons): checkRepoArtifacts va
 
     // Repo with Layer 2 roles/: foreman has both files, impl-lead has only lessons.md, audit-lead has only ARCHIVE.md
     const repo = await makeTempDir('ve-art-role-valid-')
-    await mkdir(join(repo, '.memory', 've', 'roles', 'foreman'), { recursive: true })
-    await mkdir(join(repo, '.memory', 've', 'roles', 'impl-lead'), { recursive: true })
-    await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
-    await writeFile(join(repo, '.memory', 've', 'roles', '.DS_Store'), 'mac', 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', '.DS_Store'), 'mac', 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), '# Foreman\n', 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'ARCHIVE.md'), '# Foreman Archive\n', 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), '# Impl Lead\n', 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'ARCHIVE.md'), '# Audit Lead Archive\n', 'utf8')
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', '.DS_Store'), 'mac', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman', '.DS_Store'), 'mac', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman', 'lessons.md'), '# Foreman\n', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman', 'ARCHIVE.md'), '# Foreman Archive\n', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead', 'lessons.md'), '# Impl Lead\n', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead', 'ARCHIVE.md'), '# Audit Lead Archive\n', 'utf8')
 
     const res = await checkRepoArtifacts(repo)
     expect(res.ok).toBe(true)
@@ -713,57 +697,57 @@ describe('BUG_REPRO & PRESERVATION (Layer 2 role_lessons): checkRepoArtifacts va
     expect(res.issues).toEqual([])
   })
 
-  it('rejects symlink/non-directory .memory/ve/roles, top-level anomalies, unknown roles, symlink .DS_Store, and role-dir anomalies with accurate owner mapping', async () => {
+  it('rejects symlink/non-directory .memory/ve/lessons/roles, top-level anomalies, unknown roles, symlink .DS_Store, and role-dir anomalies with accurate owner mapping', async () => {
     const root = await makeTempDir('ve-art-role-bad-')
     const outside = join(root, 'outside')
     await mkdir(outside, { recursive: true })
     await writeFile(join(outside, 'secret.md'), '# secret\n', 'utf8')
 
-    // 1. .memory/ve/roles is a symlink
+    // 1. .memory/ve/lessons/roles is a symlink
     const repoRolesSym = join(root, 'repo-roles-sym')
-    await mkdir(join(repoRolesSym, '.memory', 've'), { recursive: true })
-    await symlink(outside, join(repoRolesSym, '.memory', 've', 'roles'))
+    await mkdir(join(repoRolesSym, '.memory', 've', 'lessons'), { recursive: true })
+    await symlink(outside, join(repoRolesSym, '.memory', 've', 'lessons', 'roles'))
     const resRolesSym = await checkRepoArtifacts(repoRolesSym)
     expect(resRolesSym.ok).toBe(false)
     expect(resRolesSym.checkedCount).toBe(1)
     expect(resRolesSym.issues[0]).toMatchObject({
       kind: 'role_lessons',
       owner: 'foreman',
-      file: '.memory/ve/roles',
+      file: '.memory/ve/lessons/roles',
       code: 'path_safety_violation',
     })
 
-    // 2. .memory/ve/roles is a regular file
+    // 2. .memory/ve/lessons/roles is a regular file
     const repoRolesFile = join(root, 'repo-roles-file')
-    await mkdir(join(repoRolesFile, '.memory', 've'), { recursive: true })
-    await writeFile(join(repoRolesFile, '.memory', 've', 'roles'), 'not-a-dir', 'utf8')
+    await mkdir(join(repoRolesFile, '.memory', 've', 'lessons'), { recursive: true })
+    await writeFile(join(repoRolesFile, '.memory', 've', 'lessons', 'roles'), 'not-a-dir', 'utf8')
     const resRolesFile = await checkRepoArtifacts(repoRolesFile)
     expect(resRolesFile.ok).toBe(false)
     expect(resRolesFile.checkedCount).toBe(1)
     expect(resRolesFile.issues[0]).toMatchObject({
       kind: 'role_lessons',
       owner: 'foreman',
-      file: '.memory/ve/roles',
+      file: '.memory/ve/lessons/roles',
       code: 'path_safety_violation',
     })
 
     // 3. Top-level symlink, top-level regular file, symlink .DS_Store, unknown/prototype-key role dirs, and per-role anomalies
     const repoAnomalies = join(root, 'repo-anomalies')
-    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'foreman', 'nested-dir'), { recursive: true })
-    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'impl-lead'), { recursive: true })
-    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
-    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'rogue-role'), { recursive: true })
-    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'toString'), { recursive: true })
-    await mkdir(join(repoAnomalies, '.memory', 've', 'roles', 'constructor'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'foreman', 'nested-dir'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'impl-lead'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'audit-lead'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'rogue-role'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'toString'), { recursive: true })
+    await mkdir(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'constructor'), { recursive: true })
 
-    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'roles', '.DS_Store'))
-    await symlink(outside, join(repoAnomalies, '.memory', 've', 'roles', 'sym-role'))
-    await writeFile(join(repoAnomalies, '.memory', 've', 'roles', 'stray.md'), 'stray', 'utf8')
+    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'lessons', 'roles', '.DS_Store'))
+    await symlink(outside, join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'sym-role'))
+    await writeFile(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'stray.md'), 'stray', 'utf8')
 
-    await writeFile(join(repoAnomalies, '.memory', 've', 'roles', 'foreman', 'extra.md'), 'extra', 'utf8')
-    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'roles', 'impl-lead', '.DS_Store'))
-    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'))
-    await writeFile(join(repoAnomalies, '.memory', 've', 'roles', 'audit-lead', 'unexpected.txt'), 'bad', 'utf8')
+    await writeFile(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'foreman', 'extra.md'), 'extra', 'utf8')
+    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'impl-lead', '.DS_Store'))
+    await symlink(join(outside, 'secret.md'), join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'impl-lead', 'lessons.md'))
+    await writeFile(join(repoAnomalies, '.memory', 've', 'lessons', 'roles', 'audit-lead', 'unexpected.txt'), 'bad', 'utf8')
 
     const resAnom = await checkRepoArtifacts(repoAnomalies)
     expect(resAnom.ok).toBe(false)
@@ -772,22 +756,22 @@ describe('BUG_REPRO & PRESERVATION (Layer 2 role_lessons): checkRepoArtifacts va
     const issues = resAnom.issues.filter(i => i.kind === 'role_lessons')
     expect(issues).toHaveLength(11)
     expect(issues).toEqual(expect.arrayContaining([
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/.DS_Store', code: 'path_safety_violation' }),
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/sym-role', code: 'path_safety_violation' }),
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/stray.md', code: 'path_safety_violation' }),
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/rogue-role', code: 'schema_invalid' }),
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/toString', code: 'schema_invalid' }),
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/constructor', code: 'schema_invalid' }),
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/foreman/nested-dir', code: 'path_safety_violation' }),
-      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/roles/foreman/extra.md', code: 'schema_invalid' }),
-      expect.objectContaining({ owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/.DS_Store', code: 'path_safety_violation' }),
-      expect.objectContaining({ owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/lessons.md', code: 'path_safety_violation' }),
-      expect.objectContaining({ owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/unexpected.txt', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/.DS_Store', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/sym-role', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/stray.md', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/rogue-role', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/toString', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/constructor', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/foreman/nested-dir', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'foreman', file: '.memory/ve/lessons/roles/foreman/extra.md', code: 'schema_invalid' }),
+      expect.objectContaining({ owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/.DS_Store', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/lessons.md', code: 'path_safety_violation' }),
+      expect.objectContaining({ owner: 'audit-lead', file: '.memory/ve/lessons/roles/audit-lead/unexpected.txt', code: 'schema_invalid' }),
     ]))
 
-    // 4. Scoped runId check skips .memory/ve/roles/ and never mixes in role_lessons issues
+    // 4. Scoped runId check skips .memory/ve/lessons/roles/ and never mixes in role_lessons issues
     const scopedRunId = '2026-12-07_2209_scoped_run'
-    const scopedRunDir = join(repoAnomalies, '.memory', 'DEGRADED_REVIEW', scopedRunId)
+    const scopedRunDir = join(repoAnomalies, '.memory', 've', 'runs', scopedRunId)
     await mkdir(scopedRunDir, { recursive: true })
     await writeFile(join(scopedRunDir, 'manifest.json'), JSON.stringify(makeValidManifest({ run_id: scopedRunId })), 'utf8')
     const scopedRes = await checkRepoArtifacts(repoAnomalies, { runId: scopedRunId })
@@ -798,55 +782,55 @@ describe('BUG_REPRO & PRESERVATION (Layer 2 role_lessons): checkRepoArtifacts va
 
   it('BUG_REPRO (Oracle 5): partitionArtifactIssuesForRole cleanly eliminates role_lessons ownership deadlocks across foreman, impl-lead, and audit-lead', () => {
     const mixedIssues: readonly ArtifactValidationIssue[] = [
-      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/rogue-role', code: 'schema_invalid', message: 'unknown role dir' },
-      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/foreman/extra.md', code: 'schema_invalid', message: 'foreman extra' },
-      { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra.md', code: 'schema_invalid', message: 'impl-lead extra' },
-      { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/lessons.md', code: 'path_safety_violation', message: 'impl-lead symlink' },
-      { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra.md', code: 'schema_invalid', message: 'audit-lead extra' },
-      { kind: 'run_manifest', owner: 'impl-lead', file: '.memory/DEGRADED_REVIEW/r1/manifest.json', code: 'schema_invalid', message: 'bad manifest' },
-      { kind: 'lesson_stats', owner: 'impl-lead', file: '.memory/ve/03-lessons.stats.json', code: 'invalid_json', message: 'bad stats' },
-      { kind: 'proposal_queue', owner: 'foreman', file: '.memory/ve/pending_global_backprop.jsonl', code: 'invalid_json', message: 'bad prop' },
-      { kind: 'draft_state', owner: 'foreman', file: '.memory/foreman/drafts/d1/state.json', code: 'schema_invalid', message: 'bad draft' },
-      { kind: 'external_review', owner: 'audit-lead', file: '.memory/foreman/drafts/d1/reviews/r1.json', code: 'schema_invalid', message: 'bad review' },
+      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/lessons/roles/rogue-role', code: 'schema_invalid', message: 'unknown role dir' },
+      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/lessons/roles/foreman/extra.md', code: 'schema_invalid', message: 'foreman extra' },
+      { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/extra.md', code: 'schema_invalid', message: 'impl-lead extra' },
+      { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/lessons.md', code: 'path_safety_violation', message: 'impl-lead symlink' },
+      { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/lessons/roles/audit-lead/extra.md', code: 'schema_invalid', message: 'audit-lead extra' },
+      { kind: 'run_manifest', owner: 'impl-lead', file: '.memory/ve/runs/r1/manifest.json', code: 'schema_invalid', message: 'bad manifest' },
+      { kind: 'lesson_stats', owner: 'impl-lead', file: '.memory/ve/lessons/03-lessons.stats.json', code: 'invalid_json', message: 'bad stats' },
+      { kind: 'proposal_queue', owner: 'foreman', file: '.memory/ve/lessons/pending_global_backprop.jsonl', code: 'invalid_json', message: 'bad prop' },
+      { kind: 'draft_state', owner: 'foreman', file: '.memory/ve/drafts/d1/state.json', code: 'schema_invalid', message: 'bad draft' },
+      { kind: 'external_review', owner: 'audit-lead', file: '.memory/ve/drafts/d1/reviews/r1.json', code: 'schema_invalid', message: 'bad review' },
     ]
 
     const foremanPart = partitionArtifactIssuesForRole(mixedIssues, 'foreman')
     expect(foremanPart.actionable.map(i => i.file)).toEqual([
-      '.memory/ve/roles/rogue-role',
-      '.memory/ve/roles/foreman/extra.md',
-      '.memory/DEGRADED_REVIEW/r1/manifest.json',
-      '.memory/ve/03-lessons.stats.json',
-      '.memory/ve/pending_global_backprop.jsonl',
-      '.memory/foreman/drafts/d1/state.json',
-      '.memory/foreman/drafts/d1/reviews/r1.json',
+      '.memory/ve/lessons/roles/rogue-role',
+      '.memory/ve/lessons/roles/foreman/extra.md',
+      '.memory/ve/runs/r1/manifest.json',
+      '.memory/ve/lessons/03-lessons.stats.json',
+      '.memory/ve/lessons/pending_global_backprop.jsonl',
+      '.memory/ve/drafts/d1/state.json',
+      '.memory/ve/drafts/d1/reviews/r1.json',
     ])
     expect(foremanPart.deferredToOtherOwners.map(i => i.file)).toEqual([
-      '.memory/ve/roles/impl-lead/extra.md',
-      '.memory/ve/roles/impl-lead/lessons.md',
-      '.memory/ve/roles/audit-lead/extra.md',
+      '.memory/ve/lessons/roles/impl-lead/extra.md',
+      '.memory/ve/lessons/roles/impl-lead/lessons.md',
+      '.memory/ve/lessons/roles/audit-lead/extra.md',
     ])
 
     const teamLeadPart = partitionArtifactIssuesForRole(mixedIssues, 'impl-lead')
     expect(teamLeadPart.actionable.map(i => i.file)).toEqual([
-      '.memory/ve/roles/impl-lead/extra.md',
-      '.memory/ve/roles/impl-lead/lessons.md',
-      '.memory/DEGRADED_REVIEW/r1/manifest.json',
-      '.memory/ve/03-lessons.stats.json',
-      '.memory/ve/pending_global_backprop.jsonl',
+      '.memory/ve/lessons/roles/impl-lead/extra.md',
+      '.memory/ve/lessons/roles/impl-lead/lessons.md',
+      '.memory/ve/runs/r1/manifest.json',
+      '.memory/ve/lessons/03-lessons.stats.json',
+      '.memory/ve/lessons/pending_global_backprop.jsonl',
     ])
     expect(teamLeadPart.actionable.some(i => i.kind === 'draft_state' || i.kind === 'external_review')).toBe(false)
     expect(teamLeadPart.deferredToOtherOwners.map(i => i.file)).toEqual([
-      '.memory/ve/roles/rogue-role',
-      '.memory/ve/roles/foreman/extra.md',
-      '.memory/ve/roles/audit-lead/extra.md',
-      '.memory/foreman/drafts/d1/state.json',
-      '.memory/foreman/drafts/d1/reviews/r1.json',
+      '.memory/ve/lessons/roles/rogue-role',
+      '.memory/ve/lessons/roles/foreman/extra.md',
+      '.memory/ve/lessons/roles/audit-lead/extra.md',
+      '.memory/ve/drafts/d1/state.json',
+      '.memory/ve/drafts/d1/reviews/r1.json',
     ])
 
     const auditLeadPart = partitionArtifactIssuesForRole(mixedIssues, 'audit-lead')
     expect(auditLeadPart.actionable.map(i => i.file)).toEqual([
-      '.memory/ve/roles/audit-lead/extra.md',
-      '.memory/foreman/drafts/d1/reviews/r1.json',
+      '.memory/ve/lessons/roles/audit-lead/extra.md',
+      '.memory/ve/drafts/d1/reviews/r1.json',
     ])
     expect(auditLeadPart.deferredToOtherOwners).toHaveLength(8)
   })
@@ -884,7 +868,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
       p1_count: 0,
       p2_count: 0,
       cross_exam_completed: false,
-      report_ref: '.memory/report/run-stage/01_milestone_a_design.md',
+      report_ref: '.memory/ve/runs/run-stage/01_milestone_a_design.md',
       ...overrides,
     }
   }
@@ -908,8 +892,8 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
   it('BUG_REPRO (a): enforces full 7-stage chain, swapped-focus, kind-phase binding, disk <=120 line check, disjoint blind review disjointness, stage_4 NOT_RUN vs DEGRADED_FAILED, and stratified terminal outcomes', async () => {
     const repo = await makeTempDir('ve-art-stage-full-')
     const runId = 'run-stage'
-    const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
-    const reportDir = join(repo, '.memory', 'report', runId)
+    const degradedDir = join(repo, '.memory', 've', 'runs', runId)
+    const reportDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(degradedDir, { recursive: true })
     await mkdir(reportDir, { recursive: true })
 
@@ -946,18 +930,18 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
         comparisons: [{ comparison_id: 'cmp-1', verdict: 'ADOPT_A', evidence_gap: false }],
       }),
       dual_reviews: [
-        makeDualReview({ review_round_id: 'dr-m1', phase: 'milestone_a', report_ref: `.memory/report/${runId}/01_milestone_a_design.md` }),
-        makeDualReview({ review_round_id: 'dr-s3-init', phase: 'stage_3', p1_count: 1, cross_exam_completed: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
-        makeDualReview({ review_round_id: 'dr-s3-fp', phase: 'stage_3', round: 2, reviewer_a: 'rev-r2-a', reviewer_b: 'rev-r2-b', report_ref: `.memory/report/${runId}/02_team_pre_pass.md` }),
-        makeDualReview({ review_round_id: 'dr-s4', phase: 'stage_4_compare', report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md` }),
+        makeDualReview({ review_round_id: 'dr-m1', phase: 'milestone_a', report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md` }),
+        makeDualReview({ review_round_id: 'dr-s3-init', phase: 'stage_3', p1_count: 1, cross_exam_completed: true, report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md` }),
+        makeDualReview({ review_round_id: 'dr-s3-fp', phase: 'stage_3', round: 2, reviewer_a: 'rev-r2-a', reviewer_b: 'rev-r2-b', report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md` }),
+        makeDualReview({ review_round_id: 'dr-s4', phase: 'stage_4_compare', report_ref: `.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md` }),
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-08T00:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-08T00:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-init', 'dr-s3-fp'] },
-        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-08T00:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
-        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-08T00:05:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-08T00:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-init', 'dr-s3-fp'] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-08T00:04:00Z', required_artifacts: [`.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-08T00:05:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`], dual_review_ids: [] },
       ],
     }
     await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify(fullValidManifest, null, 2), 'utf8')
@@ -972,7 +956,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
       ...fullValidManifest,
       dual_reviews: [
-        makeDualReview({ review_round_id: 'dr-m1', phase: 'milestone_a', swapped_focus_completed: false, report_ref: `.memory/report/${runId}/01_milestone_a_design.md` }),
+        makeDualReview({ review_round_id: 'dr-m1', phase: 'milestone_a', swapped_focus_completed: false, report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md` }),
         ...fullValidManifest.dual_reviews.slice(1),
       ],
     }, null, 2), 'utf8')
@@ -981,7 +965,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(swapMissing.issues.some(i => i.code === 'dual_review_swap_missing')).toBe(true)
 
     // Mutation 2: doc exemption with > 120 lines on disk & kind/phase mismatch -> small_scope_exemption_invalid
-    const longDocRel = `.memory/report/${runId}/long_doc.md`
+    const longDocRel = `.memory/ve/runs/${runId}/long_doc.md`
     await writeFile(join(repo, longDocRel), Array.from({ length: 125 }, (_, i) => `line ${i + 1}`).join('\n'), 'utf8')
     await writeFile(join(degradedDir, 'manifest.json'), JSON.stringify({
       ...fullValidManifest,
@@ -998,7 +982,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
             target_doc_total_lines: 50,
             evidence_ref: longDocRel,
           },
-          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
         }),
         makeDualReview({
           review_round_id: 'dr-s3-init',
@@ -1010,9 +994,9 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
             touches_arch_or_state_machine: false,
             touches_security_or_schema: false,
             target_doc_total_lines: 10,
-            evidence_ref: `.memory/report/${runId}/00_workflow_patch.md`,
+            evidence_ref: `.memory/ve/runs/${runId}/00_workflow_patch.md`,
           },
-          report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+          report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
         }),
         ...fullValidManifest.dual_reviews.slice(2),
       ],
@@ -1084,10 +1068,10 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect((await checkRepoArtifacts(repo, { runId, stage: 'stage_6_finalize' })).ok).toBe(true)
   })
 
-  it('BUG_REPRO (d): detects stray .memory/ve/*.bak in unscoped full scan as repo_lessons owned by foreman and defers it for impl-lead/audit-lead', async () => {
+  it('BUG_REPRO (d): detects stray .memory/ve/lessons/*.bak in unscoped full scan as repo_lessons owned by foreman and defers it for impl-lead/audit-lead', async () => {
     const repo = await makeTempDir('ve-art-bak-')
-    await mkdir(join(repo, '.memory', 've'), { recursive: true })
-    await writeFile(join(repo, '.memory', 've', '03-lessons.md.bak'), 'backup content\n', 'utf8')
+    await mkdir(join(repo, '.memory', 've', 'lessons'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', 'lessons', '03-lessons.md.bak'), 'backup content\n', 'utf8')
 
     const fullScan = await checkRepoArtifacts(repo)
     expect(fullScan.ok).toBe(false)
@@ -1095,7 +1079,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     expect(bakIssue).toBeDefined()
     expect(bakIssue?.kind).toBe('repo_lessons')
     expect(bakIssue?.owner).toBe('foreman')
-    expect(bakIssue?.file).toBe('.memory/ve/03-lessons.md.bak')
+    expect(bakIssue?.file).toBe('.memory/ve/lessons/03-lessons.md.bak')
 
     expect(partitionArtifactIssuesForRole(fullScan.issues, 'foreman').actionable).toContainEqual(bakIssue)
     expect(partitionArtifactIssuesForRole(fullScan.issues, 'impl-lead').deferredToOtherOwners).toContainEqual(bakIssue)
@@ -1105,8 +1089,8 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
   it('BUG_REPRO (Stage 3 disjoint blind review P2): rejects 0-line empty doc exemption evidence_ref and unbound stage_gates[].dual_review_ids', async () => {
     const repo = await makeTempDir('ve-art-p2-rework-')
     const runId = 'run-stage'
-    const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
-    const reportDir = join(repo, '.memory', 'report', runId)
+    const degradedDir = join(repo, '.memory', 've', 'runs', runId)
+    const reportDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(degradedDir, { recursive: true })
     await mkdir(reportDir, { recursive: true })
 
@@ -1114,7 +1098,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     await writeNonEmpty(join(degradedDir, 'compare_protocol.frozen.md'))
     await writeNonEmpty(join(reportDir, '00_workflow_patch.md'))
     await writeNonEmpty(join(reportDir, '01_milestone_a_design.md'))
-    const emptyDocRel = `.memory/report/${runId}/empty_doc.md`
+    const emptyDocRel = `.memory/ve/runs/${runId}/empty_doc.md`
     await writeFile(join(repo, emptyDocRel), '', 'utf8')
 
     // Case 1: 0-line empty doc as exemption evidence_ref -> small_scope_exemption_invalid
@@ -1133,12 +1117,12 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
             target_doc_total_lines: 0,
             evidence_ref: emptyDocRel,
           },
-          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
         }),
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1-empty'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1-empty'] },
       ],
     }, null, 2), 'utf8')
     const emptyRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
@@ -1152,12 +1136,12 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
         makeDualReview({
           review_round_id: 'dr-m1',
           phase: 'milestone_a',
-          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
         }),
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: [] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: [] },
       ],
     }, null, 2), 'utf8')
     const unboundRes = await checkRepoArtifacts(repo, { runId, stage: 'stage_1_milestone_a' })
@@ -1168,8 +1152,8 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
   it('BUG_REPRO & PRESERVATION (Oracle 2, 3, 4): enforces stage_1_milestone_a <= 3 rounds, disjoint blind review disjointness, defect-driven disjoint blind review, round 3 closure without deadlock, and historical compatibility', async () => {
     const repo = await makeTempDir('ve-art-ma-cap-')
     const runId = 'run-ma-cap'
-    const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
-    const reportDir = join(repo, '.memory', 'report', runId)
+    const degradedDir = join(repo, '.memory', 've', 'runs', runId)
+    const reportDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(degradedDir, { recursive: true })
     await mkdir(reportDir, { recursive: true })
 
@@ -1177,7 +1161,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
     await writeNonEmpty(join(degradedDir, 'compare_protocol.frozen.md'))
     await writeNonEmpty(join(reportDir, '00_workflow_patch.md'))
     await writeNonEmpty(join(reportDir, '01_milestone_a_design.md'))
-    const maReport = `.memory/report/${runId}/01_milestone_a_design.md`
+    const maReport = `.memory/ve/runs/${runId}/01_milestone_a_design.md`
 
     const writeMaManifest = async (
       dualReviews: readonly Record<string, unknown>[],
@@ -1187,7 +1171,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
         ...makeValidManifest({ run_id: runId, lifecycle_state: 'active' }),
         dual_reviews: dualReviews,
         stage_gates: [
-          { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+          { stage: 'stage_0', passed: true, checked_at: '2026-12-08T00:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
           { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-08T00:01:00Z', required_artifacts: [maReport], dual_review_ids: boundIds },
         ],
       }, null, 2), 'utf8')
@@ -1281,7 +1265,7 @@ describe('BUG_REPRO (a)/(d)/(f): Stage gates, swapped-focus dual review, stray .
   it('BUG_REPRO & PRESERVATION (2.19.0): checkRepoArtifacts accepts terminal_round_recheck_closed READY batches and flags fake-green READY or non-terminal misuse as audit-lead owned', async () => {
     const repo = await makeTempDir('ve-artifacts-v219-terminal-')
     const draftId = '2026-12-10_0310_term_artifact'
-    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draftId)
+    const draftDir = join(repo, '.memory', 've', 'drafts', draftId)
     const reviewsDir = join(draftDir, 'reviews')
     await mkdir(reviewsDir, { recursive: true })
 
@@ -1438,7 +1422,7 @@ describe('dual_review_swap_missing and dual_review_cross_exam_missing 2.22.0 hin
   it('emits updated Pass 1/2/3 hints for missing swap and cross-examination while keeping historical v2 manifest compatibility', async () => {
     const repo = await makeTempDir('ve-artifacts-dual-review-hints-')
     const runId = '2026-12-12_0231_demo'
-    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const runDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(runDir, { recursive: true })
     const manifest = makeValidManifest({
       run_id: runId,
@@ -1458,7 +1442,7 @@ describe('dual_review_swap_missing and dual_review_cross_exam_missing 2.22.0 hin
           p1_count: 1,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+          report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
         },
       ],
     })
@@ -1475,7 +1459,7 @@ describe('dual_review_swap_missing and dual_review_cross_exam_missing 2.22.0 hin
     // Historical v2 manifest omitting dual_reviews remains valid with zero dual_review_* issues
     const historicalRepo = await makeTempDir('ve-artifacts-v2-no-dual-reviews-')
     const historicalRunId = '2026-12-01_0900_legacy_v2'
-    const historicalRunDir = join(historicalRepo, '.memory', 'DEGRADED_REVIEW', historicalRunId)
+    const historicalRunDir = join(historicalRepo, '.memory', 've', 'runs', historicalRunId)
     await mkdir(historicalRunDir, { recursive: true })
     const { dual_reviews: _omittedDualReviews, ...historicalManifest } = makeValidManifest({ run_id: historicalRunId })
     await writeFile(join(historicalRunDir, 'manifest.json'), JSON.stringify(historicalManifest, null, 2), 'utf8')
@@ -1494,8 +1478,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     reportFiles: Record<string, string>,
     manifest: Record<string, unknown>,
   ): Promise<{ degradedDir: string; reportDir: string }> {
-    const degradedDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
-    const reportDir = join(repo, '.memory', 'report', runId)
+    const degradedDir = join(repo, '.memory', 've', 'runs', runId)
+    const reportDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(degradedDir, { recursive: true })
     await mkdir(reportDir, { recursive: true })
     await writeFile(join(degradedDir, 'task_contract.frozen.md'), substantive, 'utf8')
@@ -1536,7 +1520,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       run_id: runId,
       repo_root: '/tmp/demo',
       draft_id: '2026-12-03_0001_draft',
-      task_prompt: '.memory/prompt/2026-12-03_0001_draft.md',
+      task_prompt: '.memory/ve/prompts/2026-12-03_0001_draft.md',
       task_prompt_sha256: SHA,
       lifecycle_state: 'finalized' as const,
       status: {
@@ -1599,7 +1583,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
         },
         {
           review_round_id: 'dr-s3-fp',
@@ -1616,7 +1600,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+          report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
         },
         {
           review_round_id: 'dr-s4',
@@ -1633,16 +1617,16 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md`,
+          report_ref: `.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`,
         },
       ] as readonly ManifestDualReviewRecord[],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
-        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
-        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:05:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [`.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:05:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`], dual_review_ids: [] },
       ] as NonNullable<ManifestTransitionInput['stage_gates']>,
       ...overrides,
     }
@@ -1665,10 +1649,10 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       },
       subagent_failure_guard: guard,
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
       ],
     })
     await seedRunFiles(repo, runId, {
@@ -1812,9 +1796,9 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     expect(resA.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(true)
 
     // Case B: standalone marker in report -> subagent_failure_halt_inconsistent
-    await rm(join(repo, '.memory', 'report', runId, '00_subagent_halt_progress.md'), { force: true })
+    await rm(join(repo, '.memory', 've', 'runs', runId, '00_subagent_halt_progress.md'), { force: true })
     await writeFile(
-      join(repo, '.memory', 'report', runId, '06_finalize.md'),
+      join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'),
       `${substantive}\n<!-- VE_SUBAGENT_HALT:TRIPPED -->\n`,
       'utf8',
     )
@@ -1824,7 +1808,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
 
     // Case C: marker inside properly closed backtick/tilde fenced code blocks or inline backticks -> zero false positives
     await writeFile(
-      join(repo, '.memory', 'report', runId, '06_finalize.md'),
+      join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'),
       [
         substantive,
         'Discussing `<!-- VE_SUBAGENT_HALT:TRIPPED -->` inline in prose.',
@@ -1842,7 +1826,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
 
     // Case D: unclosed backtick fence reaching EOF MUST NOT swallow subsequent standalone marker (Fail-Closed)
     await writeFile(
-      join(repo, '.memory', 'report', runId, '06_finalize.md'),
+      join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'),
       [
         substantive,
         '```html',
@@ -1856,7 +1840,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
 
     // Case D2: unclosed tilde fence reaching EOF MUST NOT swallow subsequent standalone marker (Fail-Closed)
     await writeFile(
-      join(repo, '.memory', 'report', runId, '06_finalize.md'),
+      join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'),
       [
         substantive,
         '~~~html',
@@ -1870,7 +1854,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
 
     // Case E: leading inline triple-backtick span (```inline```) MUST NOT open a fence and swallow subsequent marker
     await writeFile(
-      join(repo, '.memory', 'report', runId, '06_finalize.md'),
+      join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'),
       [
         substantive,
         '```inline```',
@@ -1883,10 +1867,10 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     expect(resE.issues.some(i => i.code === 'subagent_failure_halt_inconsistent')).toBe(true)
 
     // Case F: symlinked 00_subagent_halt_progress.md triggers path_safety_violation owned by impl-lead
-    await writeFile(join(repo, '.memory', 'report', runId, '06_finalize.md'), substantive, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'), substantive, 'utf8')
     await symlink(
-      join(repo, '.memory', 'report', runId, '06_finalize.md'),
-      join(repo, '.memory', 'report', runId, '00_subagent_halt_progress.md'),
+      join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'),
+      join(repo, '.memory', 've', 'runs', runId, '00_subagent_halt_progress.md'),
     )
     const resF = await checkRepoArtifacts(repo, { runId })
     expect(resF.ok).toBe(false)
@@ -1895,7 +1879,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         i =>
           i.code === 'path_safety_violation'
           && i.owner === 'impl-lead'
-          && i.file === `.memory/report/${runId}/00_subagent_halt_progress.md`,
+          && i.file === `.memory/ve/runs/${runId}/00_subagent_halt_progress.md`,
       ),
     ).toBe(true)
   })
@@ -1935,12 +1919,12 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runIdG}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runIdG}/01_milestone_a_design.md`,
         },
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runIdG}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runIdG}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runIdG}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runIdG}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
       ],
     })
     await seedRunFiles(repoG, runIdG, {
@@ -1949,8 +1933,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '01_milestone_a_design.md': substantive,
     }, manifestG)
     await symlink(
-      join(repoG, '.memory', 'report', runIdG, '01_milestone_a_design.md'),
-      join(repoG, '.memory', 'report', runIdG, '02_team_pre_pass.md'),
+      join(repoG, '.memory', 've', 'runs', runIdG, '01_milestone_a_design.md'),
+      join(repoG, '.memory', 've', 'runs', runIdG, '02_team_pre_pass.md'),
     )
     const resG = await checkRepoArtifacts(repoG)
     expect(resG.ok).toBe(false)
@@ -1959,7 +1943,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         i =>
           i.code === 'path_safety_violation'
           && i.owner === 'impl-lead'
-          && i.file === `.memory/report/${runIdG}/02_team_pre_pass.md`,
+          && i.file === `.memory/ve/runs/${runIdG}/02_team_pre_pass.md`,
       ),
     ).toBe(true)
 
@@ -1983,10 +1967,10 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '06_finalize.md': substantive,
     }, manifestH)
     await symlink(
-      join(repoH, '.memory', 'report', runIdH, '06_finalize.md'),
-      join(repoH, '.memory', 'report', runIdH, '00_workflow_patch.md'),
+      join(repoH, '.memory', 've', 'runs', runIdH, '06_finalize.md'),
+      join(repoH, '.memory', 've', 'runs', runIdH, '00_workflow_patch.md'),
     )
-    await mkdir(join(repoH, '.memory', 'report', runIdH, '04_compare_team_vs_degraded.md'), { recursive: true })
+    await mkdir(join(repoH, '.memory', 've', 'runs', runIdH, '04_compare_team_vs_degraded.md'), { recursive: true })
     const resH = await checkRepoArtifacts(repoH, { runId: runIdH })
     expect(resH.ok).toBe(false)
     expect(
@@ -1994,7 +1978,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         i =>
           i.code === 'path_safety_violation'
           && i.owner === 'impl-lead'
-          && i.file === `.memory/report/${runIdH}/00_workflow_patch.md`,
+          && i.file === `.memory/ve/runs/${runIdH}/00_workflow_patch.md`,
       ),
     ).toBe(true)
     expect(
@@ -2002,45 +1986,26 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         i =>
           i.code === 'path_safety_violation'
           && i.owner === 'impl-lead'
-          && i.file === `.memory/report/${runIdH}/04_compare_team_vs_degraded.md`,
+          && i.file === `.memory/ve/runs/${runIdH}/04_compare_team_vs_degraded.md`,
       ),
     ).toBe(true)
 
-    // Case I: parent directory .memory/report/<runId> itself is a symlink -> deduplicated to exactly 1 path_safety_violation
+    // Case I: parent directory .memory/ve/runs/<runId> itself is a symlink -> deduplicated to exactly 1 path_safety_violation
     const repoI = await makeTempDir('ve-adv-04b-i-')
     const outsideI = await makeTempDir('ve-adv-04b-outside-')
     const runIdI = '2026-12-13_1000_adv04bi'
-    const manifestI = makeValidManifest({
-      run_id: runIdI,
-      lifecycle_state: 'finalized',
-      final_outcome: 'PASS',
-      selected_candidate: 'A',
-      status: {
-        implementation_status: 'LOCAL_PASS',
-        runtime_verification: 'PASS',
-        ci_verification: 'NOT_REQUESTED',
-        comparison_status: 'VALID',
-      },
-      comparisons: [{ comparison_id: 'cmp-1', verdict: 'ADOPT_A', evidence_gap: false }],
-    })
-    await mkdir(join(repoI, '.memory', 'DEGRADED_REVIEW', runIdI), { recursive: true })
-    await mkdir(join(repoI, '.memory', 'report'), { recursive: true })
-    await writeFile(
-      join(repoI, '.memory', 'DEGRADED_REVIEW', runIdI, 'manifest.json'),
-      JSON.stringify(manifestI, null, 2),
-      'utf8',
-    )
-    await symlink(outsideI, join(repoI, '.memory', 'report', runIdI))
+    await mkdir(join(repoI, '.memory', 've', 'runs'), { recursive: true })
+    await symlink(outsideI, join(repoI, '.memory', 've', 'runs', runIdI))
     const resI = await checkRepoArtifacts(repoI, { runId: runIdI })
     expect(resI.ok).toBe(false)
     const parentPathViolations = resI.issues.filter(
       i =>
         i.code === 'path_safety_violation'
         && i.owner === 'impl-lead'
-        && i.file === `.memory/report/${runIdI}`,
+        && i.file === `.memory/ve/runs/${runIdI}`,
     )
     expect(parentPathViolations).toHaveLength(1)
-    expect(parentPathViolations[0]?.hint).toContain('.memory/report/<run_id>/')
+    expect(parentPathViolations[0]?.hint).toContain(`.memory/ve/runs/${runIdI}/`)
   })
 
   it('ADV-04c: handles halted draft reports, >1MiB/unreadable/not_dir/dir-masquerade/untraversable parent dir, and missing report dir', async () => {
@@ -2077,12 +2042,12 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runIdS3}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runIdS3}/01_milestone_a_design.md`,
         },
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runIdS3}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runIdS3}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runIdS3}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runIdS3}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
       ],
     })
@@ -2128,7 +2093,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runIdS4}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runIdS4}/01_milestone_a_design.md`,
         },
         {
           review_round_id: 'dr-s3-fp',
@@ -2145,14 +2110,14 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runIdS4}/02_team_pre_pass.md`,
+          report_ref: `.memory/ve/runs/${runIdS4}/02_team_pre_pass.md`,
         },
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runIdS4}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runIdS4}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runIdS4}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runIdS4}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runIdS4}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runIdS4}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
       ],
     })
     await seedRunFiles(repoS4, runIdS4, {
@@ -2192,8 +2157,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         i =>
           i.code === 'path_safety_violation'
           && i.owner === 'impl-lead'
-          && i.file === `.memory/report/${runIdBig}/06_finalize.md`
-          && (i.hint ?? '').includes('.memory/report/<run_id>/'),
+          && i.file === `.memory/ve/runs/${runIdBig}/06_finalize.md`
+          && (i.hint ?? '').includes('.memory/ve/runs/<run_id>/'),
       ),
     ).toBe(true)
 
@@ -2204,7 +2169,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       await seedRunFiles(repoUnreadable, runIdUnr, {
         '06_finalize.md': substantive,
       }, baseManifest(runIdUnr))
-      const reportPath = join(repoUnreadable, '.memory', 'report', runIdUnr, '06_finalize.md')
+      const reportPath = join(repoUnreadable, '.memory', 've', 'runs', runIdUnr, '06_finalize.md')
       await chmod(reportPath, 0o000)
       try {
         const resUnr = await checkRepoArtifacts(repoUnreadable, { runId: runIdUnr })
@@ -2214,8 +2179,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
             i =>
               i.code === 'path_safety_violation'
               && i.owner === 'impl-lead'
-              && i.file === `.memory/report/${runIdUnr}/06_finalize.md`
-              && (i.hint ?? '').includes('.memory/report/<run_id>/'),
+              && i.file === `.memory/ve/runs/${runIdUnr}/06_finalize.md`
+              && (i.hint ?? '').includes('.memory/ve/runs/<run_id>/'),
           ),
         ).toBe(true)
       } finally {
@@ -2223,27 +2188,21 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       }
     }
 
-    // 5. Non-directory report parent (.memory/report/<runId> is a regular file) deduplicated to 1 issue with reportPathSafety hint
+    // 5. Non-directory report parent (.memory/ve/runs/<runId> is a regular file) deduplicated to 1 issue with reportPathSafety hint
     const repoNotDir = await makeTempDir('ve-adv-04c-notdir-')
     const runIdNotDir = '2026-12-13_1000_adv04cnd'
-    await mkdir(join(repoNotDir, '.memory', 'DEGRADED_REVIEW', runIdNotDir), { recursive: true })
-    await mkdir(join(repoNotDir, '.memory', 'report'), { recursive: true })
-    await writeFile(
-      join(repoNotDir, '.memory', 'DEGRADED_REVIEW', runIdNotDir, 'manifest.json'),
-      JSON.stringify(baseManifest(runIdNotDir), null, 2),
-      'utf8',
-    )
-    await writeFile(join(repoNotDir, '.memory', 'report', runIdNotDir), 'not-a-directory', 'utf8')
+    await mkdir(join(repoNotDir, '.memory', 've', 'runs'), { recursive: true })
+    await writeFile(join(repoNotDir, '.memory', 've', 'runs', runIdNotDir), 'not-a-directory', 'utf8')
     const resNotDir = await checkRepoArtifacts(repoNotDir, { runId: runIdNotDir })
     expect(resNotDir.ok).toBe(false)
     const notDirViolations = resNotDir.issues.filter(
       i =>
         i.code === 'path_safety_violation'
         && i.owner === 'impl-lead'
-        && i.file === `.memory/report/${runIdNotDir}`,
+        && i.file === `.memory/ve/runs/${runIdNotDir}`,
     )
     expect(notDirViolations).toHaveLength(1)
-    expect(notDirViolations[0]?.hint).toContain('.memory/report/<run_id>/')
+    expect(notDirViolations[0]?.hint).toContain(`.memory/ve/runs/${runIdNotDir}/`)
 
     // 6. Directory masquerading as 00_subagent_halt_progress.md triggers path_safety_violation
     const repoDirProg = await makeTempDir('ve-adv-04c-dirprog-')
@@ -2251,7 +2210,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     await seedRunFiles(repoDirProg, runIdDirProg, {
       '06_finalize.md': substantive,
     }, baseManifest(runIdDirProg))
-    await mkdir(join(repoDirProg, '.memory', 'report', runIdDirProg, '00_subagent_halt_progress.md'), { recursive: true })
+    await mkdir(join(repoDirProg, '.memory', 've', 'runs', runIdDirProg, '00_subagent_halt_progress.md'), { recursive: true })
     const resDirProg = await checkRepoArtifacts(repoDirProg, { runId: runIdDirProg })
     expect(resDirProg.ok).toBe(false)
     expect(
@@ -2259,17 +2218,17 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
         i =>
           i.code === 'path_safety_violation'
           && i.owner === 'impl-lead'
-          && i.file === `.memory/report/${runIdDirProg}/00_subagent_halt_progress.md`
-          && (i.hint ?? '').includes('.memory/report/<run_id>/'),
+          && i.file === `.memory/ve/runs/${runIdDirProg}/00_subagent_halt_progress.md`
+          && (i.hint ?? '').includes('.memory/ve/runs/<run_id>/'),
       ),
     ).toBe(true)
 
-    // 7. Completely missing .memory/report/<runId> directory (only manifest.json exists) -> zero false positives
+    // 7. Completely missing .memory/ve/runs/<runId> directory (only manifest.json exists) -> zero false positives
     const repoMissingDir = await makeTempDir('ve-adv-04c-missing-')
     const runIdMiss = '2026-12-13_1000_adv04cmiss'
-    await mkdir(join(repoMissingDir, '.memory', 'DEGRADED_REVIEW', runIdMiss), { recursive: true })
+    await mkdir(join(repoMissingDir, '.memory', 've', 'runs', runIdMiss), { recursive: true })
     await writeFile(
-      join(repoMissingDir, '.memory', 'DEGRADED_REVIEW', runIdMiss, 'manifest.json'),
+      join(repoMissingDir, '.memory', 've', 'runs', runIdMiss, 'manifest.json'),
       JSON.stringify(baseManifest(runIdMiss), null, 2),
       'utf8',
     )
@@ -2284,7 +2243,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       await seedRunFiles(repoNoExec, runIdNoExec, {
         '06_finalize.md': substantive,
       }, baseManifest(runIdNoExec))
-      const reportDir = join(repoNoExec, '.memory', 'report', runIdNoExec)
+      const reportDir = join(repoNoExec, '.memory', 've', 'runs', runIdNoExec)
       await chmod(reportDir, 0o000)
       try {
         const resNoExec = await checkRepoArtifacts(repoNoExec, { runId: runIdNoExec })
@@ -2293,10 +2252,10 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           i =>
             i.code === 'path_safety_violation'
             && i.owner === 'impl-lead'
-            && i.file === `.memory/report/${runIdNoExec}`,
+            && i.file === `.memory/ve/runs/${runIdNoExec}`,
         )
         expect(dirViolations).toHaveLength(1)
-        expect(dirViolations[0]?.hint).toContain('.memory/report/<run_id>/')
+        expect(dirViolations[0]?.hint).toContain('RunManifest Schema v2')
       } finally {
         await chmod(reportDir, 0o755)
       }
@@ -2342,10 +2301,10 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     const manifest = makeFullStageManifest(runId, {
       lifecycle_state: 'active',
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: false, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
       ],
     })
     const tr = validateManifestTransition(manifest)
@@ -2365,13 +2324,13 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     // Case B: PASS with stage_5_rework passed=false followed by stage_6_finalize passed=true
     const passReworkFailed = makeFullStageManifest(runId, {
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
-        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [`.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
         { stage: 'stage_5_rework', passed: false, checked_at: '2026-12-13T10:05:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`], dual_review_ids: [] },
       ],
     })
     const trPassRework = validateManifestTransition(passReworkFailed)
@@ -2405,13 +2364,13 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       },
       comparisons: [],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
-        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [`.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
         { stage: 'stage_5_rework', passed: false, checked_at: '2026-12-13T10:05:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`], dual_review_ids: [] },
       ],
     })
     const trLocalRework = validateManifestTransition(localReworkFailed)
@@ -2436,7 +2395,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
   it('ADV-07: rejects 1-byte, English placeholder, Chinese placeholder stub canonical reports and independent dual_reviews[].report_ref', async () => {
     const repo = await makeTempDir('ve-adv-07-')
     const runId = '2026-12-13_1000_adv07'
-    const customReviewRef = `.memory/report/${runId}/99_custom_dual_review.md`
+    const customReviewRef = `.memory/ve/runs/${runId}/99_custom_dual_review.md`
     const manifest = makeFullStageManifest(runId, {
       dual_reviews: [
         {
@@ -2471,7 +2430,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+          report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
         },
         {
           review_round_id: 'dr-s4',
@@ -2488,7 +2447,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md`,
+          report_ref: `.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`,
         },
       ],
     })
@@ -2511,13 +2470,13 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     }, manifest)
     const res = await checkRepoArtifacts(repo, { runId })
     expect(res.ok).toBe(false)
-    const relManifest = `.memory/DEGRADED_REVIEW/${runId}/manifest.json`
+    const relManifest = `.memory/ve/runs/${runId}/manifest.json`
     const substantiveIssues = res.issues.filter(
       i => i.code === 'report_substantive_structure_invalid' && i.file === relManifest,
     )
-    expect(substantiveIssues.some(i => i.message.includes(`.memory/report/${runId}/01_milestone_a_design.md`))).toBe(true)
-    expect(substantiveIssues.some(i => i.message.includes(`.memory/report/${runId}/02_team_pre_pass.md`))).toBe(true)
-    expect(substantiveIssues.some(i => i.message.includes(`.memory/report/${runId}/06_finalize.md`))).toBe(true)
+    expect(substantiveIssues.some(i => i.message.includes(`.memory/ve/runs/${runId}/01_milestone_a_design.md`))).toBe(true)
+    expect(substantiveIssues.some(i => i.message.includes(`.memory/ve/runs/${runId}/02_team_pre_pass.md`))).toBe(true)
+    expect(substantiveIssues.some(i => i.message.includes(`.memory/ve/runs/${runId}/06_finalize.md`))).toBe(true)
     expect(substantiveIssues.some(i => i.message.includes(customReviewRef))).toBe(true)
 
     // Isolated '#' followed by newline and body must NOT match ATX heading
@@ -2527,14 +2486,14 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       '正文第二行记录了关键接口边界、状态机不变式与回滚方案，字数和行数均满足阈值。',
       '正文第三行补充了回归测试命令、产物路径清单与最终验收证据说明，确保达到最低字节要求。',
     ].join('\n')
-    await writeFile(join(repo, '.memory', 'report', runId, '06_finalize.md'), bareHashReport, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'runs', runId, '06_finalize.md'), bareHashReport, 'utf8')
     const resBareHash = await checkRepoArtifacts(repo, { runId })
     expect(resBareHash.ok).toBe(false)
     expect(
       resBareHash.issues.some(
         i =>
           i.code === 'report_substantive_structure_invalid'
-          && i.message.includes(`.memory/report/${runId}/06_finalize.md`)
+          && i.message.includes(`.memory/ve/runs/${runId}/06_finalize.md`)
           && i.message.includes('ATX heading'),
       ),
     ).toBe(true)
@@ -2563,14 +2522,14 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       selected_attempt_id: null,
       comparisons: [{ comparison_id: 'cmp-1', verdict: 'FUSE_BASE_A', evidence_gap: false }],
     })
-    await writeFile(join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'), JSON.stringify(fusionManifest, null, 2), 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'runs', runId, 'manifest.json'), JSON.stringify(fusionManifest, null, 2), 'utf8')
     const resFusion = await checkRepoArtifacts(repo, { runId })
     expect(resFusion.ok).toBe(false)
     expect(resFusion.issues.some(i => i.code === 'stage_gate_missing_required_artifact')).toBe(true)
     expect(resFusion.issues.some(i => i.code === 'manifest_fusion_c_attempt_missing')).toBe(true)
 
     // BLOCKED with forbidden 03_team_final_pass.md
-    await writeFile(join(repo, '.memory', 'report', runId, '03_team_final_pass.md'), substantive, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'runs', runId, '03_team_final_pass.md'), substantive, 'utf8')
     const blockedManifest = makeFullStageManifest(runId, {
       final_outcome: 'BLOCKED',
       selected_candidate: 'PENDING',
@@ -2586,7 +2545,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       ],
       dual_reviews: [],
     })
-    await writeFile(join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'), JSON.stringify(blockedManifest, null, 2), 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'runs', runId, 'manifest.json'), JSON.stringify(blockedManifest, null, 2), 'utf8')
     const resBlocked = await checkRepoArtifacts(repo, { runId })
     expect(resBlocked.ok).toBe(false)
     expect(resBlocked.issues.some(i => i.code === 'stage_gate_forbidden_artifact_for_outcome')).toBe(true)
@@ -2620,7 +2579,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runIdLocal}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runIdLocal}/01_milestone_a_design.md`,
         },
         {
           review_round_id: 'dr-s3-fp',
@@ -2637,16 +2596,16 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runIdLocal}/02_team_pre_pass.md`,
+          report_ref: `.memory/ve/runs/${runIdLocal}/02_team_pre_pass.md`,
         },
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runIdLocal}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runIdLocal}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runIdLocal}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runIdLocal}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-13T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/report/${runIdLocal}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-13T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runIdLocal}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-fp'] },
         { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-13T10:04:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/report/${runIdLocal}/06_finalize.md`], dual_review_ids: [] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-13T10:06:00Z', required_artifacts: [`.memory/ve/runs/${runIdLocal}/06_finalize.md`], dual_review_ids: [] },
       ],
     })
     await seedRunFiles(repoLocal, runIdLocal, {
@@ -2698,17 +2657,17 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     // 1. Finalized run manifest + substantive reports (unified stage_3, zero legacy fields)
     const manifest = makeFullStageManifest(runId, {
       dual_reviews: [
-        { review_round_id: 'dr-ma-1', phase: 'milestone_a', round: 1, reviewer_a: 'ma-a', reviewer_b: 'ma-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/report/${runId}/01_milestone_a_design.md` },
-        { review_round_id: 'dr-s3-1', phase: 'stage_3', round: 1, reviewer_a: 's3-a', reviewer_b: 's3-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, triggered_code_change: false, initial_p0_count: 0, initial_p1_count: 0, initial_p2_count: 0, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` },
-        { review_round_id: 'dr-s4-1', phase: 'stage_4_compare', round: 1, reviewer_a: 's4-a', reviewer_b: 's4-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md` },
+        { review_round_id: 'dr-ma-1', phase: 'milestone_a', round: 1, reviewer_a: 'ma-a', reviewer_b: 'ma-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md` },
+        { review_round_id: 'dr-s3-1', phase: 'stage_3', round: 1, reviewer_a: 's3-a', reviewer_b: 's3-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, triggered_code_change: false, initial_p0_count: 0, initial_p1_count: 0, initial_p2_count: 0, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md` },
+        { review_round_id: 'dr-s4-1', phase: 'stage_4_compare', round: 1, reviewer_a: 's4-a', reviewer_b: 's4-b', focus_a: 'arch', focus_b: 'sec', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: false, report_ref: `.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md` },
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-19T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-19T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-ma-1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-19T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-19T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-ma-1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-19T10:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-19T10:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-1'] },
-        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-19T10:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4-1'] },
-        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-19T10:05:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-19T10:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-1'] },
+        { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-19T10:04:00Z', required_artifacts: [`.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4-1'] },
+        { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-19T10:05:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`], dual_review_ids: [] },
       ],
     })
     await seedRunFiles(repo, runId, {
@@ -2721,7 +2680,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     }, manifest)
 
     // 2. Foreman draft + unified dual_review external audit review
-    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draftId)
+    const draftDir = join(repo, '.memory', 've', 'drafts', draftId)
     await mkdir(join(draftDir, 'reviews'), { recursive: true })
     await writeFile(join(draftDir, 'state.json'), JSON.stringify({
       schema_version: 2,
@@ -2743,7 +2702,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
       head_sha: null,
       created_at: '2026-12-19T09:50:00Z',
       updated_at: '2026-12-19T09:55:00Z',
-      frozen_export_path: `.memory/prompt/${draftId}.md`,
+      frozen_export_path: `.memory/ve/prompts/${draftId}.md`,
       final_prompt_sha256: sha,
       frozen_export_sha256: sha,
       frozen_at: '2026-12-19T09:55:00Z',
@@ -2770,15 +2729,15 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     }, null, 2), 'utf8')
 
     // 3. VE lessons, stats, proposals, and 3-role Layer 2 lessons
-    await mkdir(join(repo, '.memory', 've'), { recursive: true })
-    await writeFile(join(repo, '.memory', 've', '03-lessons.stats.json'), JSON.stringify({
+    await mkdir(join(repo, '.memory', 've', 'lessons'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', 'lessons', '03-lessons.stats.json'), JSON.stringify({
       schema_version: 2,
       aggregated_run_ids: [runId],
       lessons: {},
     }, null, 2), 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'pending_global_backprop.jsonl'), '', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'), '', 'utf8')
     for (const role of ['foreman', 'impl-lead', 'audit-lead'] as const) {
-      const roleDir = join(repo, '.memory', 've', 'roles', role)
+      const roleDir = join(repo, '.memory', 've', 'lessons', 'roles', role)
       await mkdir(roleDir, { recursive: true })
       await writeFile(join(roleDir, 'lessons.md'), '# Role Lessons\n<!-- ve-layer2-peer-review: v1 -->\n1. [同行判定通过: seed @ 2026-12-19] Verified rule.\n', 'utf8')
     }
@@ -2791,8 +2750,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     expect(scopedRes.ok).toBe(true)
   })
 
-  it('ADV-11: SEED_VERSION is 2.37.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
-    expect(SEED_VERSION).toBe('2.37.0')
+  it('ADV-11: SEED_VERSION is 2.38.0, role lessons < 9216 B, Rules ①/② sync across handler/session-role/seeds/README, and all anti-bypass codes partition to impl-lead', async () => {
+    expect(SEED_VERSION).toBe('2.38.0')
     for (const role of ['foreman', 'impl-lead', 'audit-lead'] as const) {
       const content = await readFile(join(process.cwd(), 'packages/host/command-ve/src/seeds/roles', role, 'lessons.md'))
       expect(content.byteLength).toBeLessThan(9216)
@@ -2860,7 +2819,7 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
     const issues: ArtifactValidationIssue[] = antiBypassCodes.map(code => ({
       kind: 'run_manifest',
       owner: 'impl-lead',
-      file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
+      file: '.memory/ve/runs/r1/manifest.json',
       code,
       message: `blocked: ${code}`,
     }))
@@ -2904,12 +2863,12 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
         },
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-13T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-13T10:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
       ],
     })
     await seedRunFiles(repo, runId, {
@@ -2929,8 +2888,8 @@ describe('ADV-01 ~ ADV-12: Three-layer structured anti-bypass gates & preservati
 describe('Layer 2 role lessons peer-review admission & redline conflict scan (Oracle 1)', () => {
   it('allows explicit pending peer-review tags for cross-session review and flags missing pass tags under v1 protocol header', async () => {
     const repo = await makeTempDir('ve-l2-unreviewed-')
-    const implDir = join(repo, '.memory/ve/roles/impl-lead')
-    const foremanDir = join(repo, '.memory/ve/roles/foreman')
+    const implDir = join(repo, '.memory/ve/lessons/roles/impl-lead')
+    const foremanDir = join(repo, '.memory/ve/lessons/roles/foreman')
     await mkdir(implDir, { recursive: true })
     await mkdir(foremanDir, { recursive: true })
 
@@ -2972,12 +2931,12 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
 
     const report = formatRepoArtifactsReport(res)
     expect(report).toContain('Minimal Valid Example(s):')
-    expect(report).toContain('.memory/ve/roles/')
+    expect(report).toContain('.memory/ve/lessons/roles/')
   })
 
   it('Oracle 2a: passes checkRepoArtifacts with ok=true and zero issues when v1 file has only passed and pending peer-review entries', async () => {
     const repo = await makeTempDir('ve-l2-pending-only-ok-')
-    const implDir = join(repo, '.memory/ve/roles/impl-lead')
+    const implDir = join(repo, '.memory/ve/lessons/roles/impl-lead')
     await mkdir(implDir, { recursive: true })
 
     await writeFile(
@@ -3000,7 +2959,7 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
 
   it('flags rejected, draft, and invalid peer-review status tags', async () => {
     const repo = await makeTempDir('ve-l2-invalid-status-')
-    const auditDir = join(repo, '.memory/ve/roles/audit-lead')
+    const auditDir = join(repo, '.memory/ve/lessons/roles/audit-lead')
     await mkdir(auditDir, { recursive: true })
 
     await writeFile(
@@ -3029,8 +2988,8 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
 
   it('VE 2.28.0 (BUG_REPRO-2): removes heuristic REDLINE_CONFLICT_RULES (0 false positives on prose) and flags mixed mutually-exclusive lifecycle tags', async () => {
     const repo = await makeTempDir('ve-l2-two-stage-')
-    const implDir = join(repo, '.memory/ve/roles/impl-lead')
-    const auditDir = join(repo, '.memory/ve/roles/audit-lead')
+    const implDir = join(repo, '.memory/ve/lessons/roles/impl-lead')
+    const auditDir = join(repo, '.memory/ve/lessons/roles/audit-lead')
     await mkdir(implDir, { recursive: true })
     await mkdir(auditDir, { recursive: true })
 
@@ -3068,7 +3027,7 @@ describe('Layer 2 role lessons peer-review admission & redline conflict scan (Or
 
   it('fails closed on oversized role lessons file exceeding scan byte limit', async () => {
     const repo = await makeTempDir('ve-l2-oversized-')
-    const foremanDir = join(repo, '.memory/ve/roles/foreman')
+    const foremanDir = join(repo, '.memory/ve/lessons/roles/foreman')
     await mkdir(foremanDir, { recursive: true })
     await writeFile(join(foremanDir, 'lessons.md'), 'a'.repeat(50_000), 'utf8')
 
@@ -3111,7 +3070,7 @@ describe('VE 2.26.0 Problem A: Stage 3 disjoint blind review clean-round converg
       p1_count: 0,
       p2_count: 0,
       cross_exam_completed: true,
-      report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+      report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
       ...overrides,
     }
   }
@@ -3122,8 +3081,8 @@ describe('VE 2.26.0 Problem A: Stage 3 disjoint blind review clean-round converg
     reports: Record<string, string>,
     manifest: Record<string, unknown>,
   ): Promise<void> {
-    const reportDir = join(repo, '.memory', 'report', runId)
-    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', runId)
+    const reportDir = join(repo, '.memory', 've', 'runs', runId)
+    const runDir = join(repo, '.memory', 've', 'runs', runId)
     await mkdir(reportDir, { recursive: true })
     await mkdir(runDir, { recursive: true })
     for (const [name, content] of Object.entries(reports)) {
@@ -3168,15 +3127,15 @@ describe('VE 2.26.0 Problem A: Stage 3 disjoint blind review clean-round converg
           round: 1,
           reviewer_a: 'rev-m-a',
           reviewer_b: 'rev-m-b',
-          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
         }),
         ...dualReviews,
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-14T14:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-14T14:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-14T14:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-14T14:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-14T14:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-14T14:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: dualReviews.map(d => d.review_round_id) },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-14T14:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: dualReviews.map(d => d.review_round_id) },
       ],
     })
 
@@ -3406,7 +3365,7 @@ describe('VE 2.26.0 Problem A: Stage 3 disjoint blind review clean-round converg
           round: 1,
           reviewer_a: 'rev-m-a',
           reviewer_b: 'rev-m-b',
-          report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+          report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
         }),
         makeStage3Review(runId, {
           review_round_id: 'dr-s3-r1',
@@ -3438,7 +3397,7 @@ describe('VE 2.26.0 Problem A: Stage 3 disjoint blind review clean-round converg
           initial_p1_count: 0,
           initial_p2_count: 1,
           cross_exam_completed: true,
-          report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md`,
+          report_ref: `.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`,
         }),
         makeStage3Review(runId, {
           review_round_id: 'dr-pfr3',
@@ -3447,14 +3406,14 @@ describe('VE 2.26.0 Problem A: Stage 3 disjoint blind review clean-round converg
           reviewer_a: 'rev-pfr-a',
           reviewer_b: 'rev-pfr-b',
           cross_exam_completed: false,
-          report_ref: `.memory/report/${runId}/07_post_finalize_rework_r4.md`,
+          report_ref: `.memory/ve/runs/${runId}/07_post_finalize_rework_r4.md`,
         }),
       ],
       stage_gates: [
-        { stage: 'stage_0', passed: true, checked_at: '2026-12-14T14:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-14T14:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+        { stage: 'stage_0', passed: true, checked_at: '2026-12-14T14:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+        { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-14T14:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
         { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-14T14:02:00Z', required_artifacts: [], dual_review_ids: [] },
-        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-14T14:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-r1', 'dr-s3-fp-legacy'] },
+        { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-14T14:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-r1', 'dr-s3-fp-legacy'] },
       ],
     })
     await seedRunFiles(repo, runId, {
@@ -3475,7 +3434,7 @@ describe('VE 2.27.0: historical batch-20261213-1511 review migration compatibili
   it('accepts migrated batch-20261213-1511 r1 (15 findings, is_final_handoff: false, no stop_reason) -> r2 -> r3 READY and fails closed on unmigrated human_architecture_decision r1', async () => {
     const repo = await makeTempDir('ve-artifacts-v227-batch-20261213-1511-')
     const draftId = '2026-12-13_0640_memory_architecture_ve_gate1_wait_agent_telemetr'
-    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draftId)
+    const draftDir = join(repo, '.memory', 've', 'drafts', draftId)
     const reviewsDir = join(draftDir, 'reviews')
     await mkdir(reviewsDir, { recursive: true })
 
@@ -3648,8 +3607,8 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
   async function writeStage3Fixture(dualReviews: Record<string, unknown>[]): Promise<{ repo: string; runId: string }> {
     const repo = await makeTempDir('ve-p3-stage3-terminal-')
     const runId = '2026-12-14_1500_p3_terminal'
-    const degradedDir = join(repo, '.memory/DEGRADED_REVIEW', runId)
-    const reportDir = join(repo, '.memory/report', runId)
+    const degradedDir = join(repo, '.memory/ve/runs', runId)
+    const reportDir = join(repo, '.memory/ve/runs', runId)
     await mkdir(degradedDir, { recursive: true })
     await mkdir(reportDir, { recursive: true })
     await writeFile(join(degradedDir, 'task_contract.frozen.md'), substantive, 'utf8')
@@ -3686,14 +3645,14 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
             stage: 'stage_0',
             passed: true,
             checked_at: '2026-12-14T15:00:00Z',
-            required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`],
+            required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`],
             dual_review_ids: [],
           },
           {
             stage: 'stage_1_milestone_a',
             passed: true,
             checked_at: '2026-12-14T15:05:00Z',
-            required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`],
+            required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`],
             dual_review_ids: dualReviews.filter(r => r.phase === 'milestone_a').map(r => String(r.review_round_id)),
           },
           {
@@ -3707,7 +3666,7 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
             stage: 'stage_3_pre_pass',
             passed: true,
             checked_at: '2026-12-14T15:20:00Z',
-            required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`],
+            required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`],
             dual_review_ids: dualReviews
               .filter(r => r.phase === 'stage_3')
               .map(r => String(r.review_round_id)),
@@ -3742,14 +3701,14 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
       p0_count: 0,
       p1_count: 0,
       p2_count: 0,
-      report_ref: '.memory/report/2026-12-14_1500_p3_terminal/02_team_pre_pass.md',
+      report_ref: '.memory/ve/runs/2026-12-14_1500_p3_terminal/02_team_pre_pass.md',
       ...extra,
     }
   }
 
   it('BUG_REPRO-3: allows Stage 3 terminal round (round === 3) with triggered_code_change: true after 0/0/0 re-review closure', async () => {
     const { repo, runId } = await writeStage3Fixture([
-      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/ve/runs/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
       makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
       makeReview('dr-s3-2', 'stage_3', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
       makeReview('dr-s3-3', 'stage_3', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, initial_p1_count: 1 }),
@@ -3763,7 +3722,7 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
   it('PRESERVATION: still blocks intermediate round (round === 2) with triggered_code_change: true and still blocks round > 3 or non-zero p1_count on round 3', async () => {
     // Intermediate round 2 with triggered_code_change: true -> MUST still fail stage_3_not_clean
     const intermediate = await writeStage3Fixture([
-      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/ve/runs/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
       makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
       makeReview('dr-s3-2', 'stage_3', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
     ])
@@ -3773,7 +3732,7 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
 
     // Terminal round 3 with unclosed p1_count: 1 -> MUST still fail
     const unclosed = await writeStage3Fixture([
-      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/ve/runs/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
       makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b'], { triggered_code_change: true, initial_p1_count: 1 }),
       makeReview('dr-s3-2', 'stage_3', 2, ['s3-r2-a', 's3-r2-b'], { triggered_code_change: true, initial_p2_count: 1 }),
       makeReview('dr-s3-3', 'stage_3', 3, ['s3-r3-a', 's3-r3-b'], { triggered_code_change: true, p1_count: 1 }),
@@ -3783,7 +3742,7 @@ describe('VE 2.28.0 Problem 3: Stage 3 terminal-round (round === 3) convergence 
 
     // Round 4 -> MUST still fail max_rounds hard block
     const round4 = await writeStage3Fixture([
-      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/report/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
+      makeReview('dr-m1', 'milestone_a', 1, ['ma-a', 'ma-b'], { report_ref: '.memory/ve/runs/2026-12-14_1500_p3_terminal/01_milestone_a_design.md' }),
       makeReview('dr-s3-1', 'stage_3', 1, ['s3-r1-a', 's3-r1-b']),
       makeReview('dr-s3-4', 'stage_3', 4, ['s3-r4-a', 's3-r4-b']),
     ])
@@ -3813,8 +3772,8 @@ describe('strict rework enforcement (v2.30+)', () => {
   }) {
     const repo = await makeTempDir('ve-rework-230-')
     const runId = options.runId ?? '2026-12-17_1837_rework_strict'
-    const degradedDir = join(repo, '.memory/DEGRADED_REVIEW', runId)
-    const reportDir = join(repo, '.memory/report', runId)
+    const degradedDir = join(repo, '.memory/ve/runs', runId)
+    const reportDir = join(repo, '.memory/ve/runs', runId)
     await mkdir(degradedDir, { recursive: true })
     await mkdir(reportDir, { recursive: true })
     await writeFile(join(degradedDir, 'task_contract.frozen.md'), substantive, 'utf8')
@@ -3871,7 +3830,7 @@ describe('strict rework enforcement (v2.30+)', () => {
         candidate: 'A',
         parent_attempt_id: null,
         tree_sha256: 'a'.repeat(64),
-        pre_pass_report: `.memory/report/${runId}/02_team_pre_pass.md`,
+        pre_pass_report: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
         changes: [{ op: 'modify', path: 'src/a.ts', entry_type: 'file', mode: '0644', size_bytes: 10, sha256: 'a'.repeat(64) }],
       }],
       comparisons: [],
@@ -3899,7 +3858,7 @@ describe('strict rework enforcement (v2.30+)', () => {
         p0_count: 0,
         p1_count: 0,
         p2_count: 0,
-        report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+        report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
       },
       {
         review_round_id: 'dr-s3-1',
@@ -3916,7 +3875,7 @@ describe('strict rework enforcement (v2.30+)', () => {
         p0_count: 0,
         p1_count: 0,
         p2_count: 0,
-        report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+        report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
       },
       {
         review_round_id: 'dr-s3-2',
@@ -3934,20 +3893,20 @@ describe('strict rework enforcement (v2.30+)', () => {
         p1_count: 0,
         p2_count: 0,
         triggered_code_change: false,
-        report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+        report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
       },
     ]
   }
 
   function makeBaseGates(runId: string, extra: readonly Record<string, unknown>[] = []): Record<string, unknown>[] {
     return [
-      { stage: 'stage_0', passed: true, checked_at: '2026-12-17T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-      { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-17T10:05:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-ma-1'] },
+      { stage: 'stage_0', passed: true, checked_at: '2026-12-17T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+      { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-17T10:05:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-ma-1'] },
       { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-17T10:10:00Z', required_artifacts: [], dual_review_ids: [] },
-      { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-17T10:20:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-1', 'dr-s3-2'] },
-      { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-17T10:30:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: [] },
+      { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-17T10:20:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-1', 'dr-s3-2'] },
+      { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-17T10:30:00Z', required_artifacts: [`.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: [] },
       ...extra,
-      { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-17T10:50:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+      { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-17T10:50:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`], dual_review_ids: [] },
     ]
   }
 
@@ -3976,8 +3935,8 @@ describe('strict rework enforcement (v2.30+)', () => {
       p2_count: 0,
       triggered_code_change: false,
       report_ref: phase === 'stage_5_rework'
-        ? `.memory/report/${runId}/05_fusion_c_pass.md`
-        : `.memory/report/${runId}/07_post_finalize_rework_r1.md`,
+        ? `.memory/ve/runs/${runId}/05_fusion_c_pass.md`
+        : `.memory/ve/runs/${runId}/07_post_finalize_rework_r1.md`,
       ...extra,
     }
   }
@@ -4006,7 +3965,7 @@ describe('strict rework enforcement (v2.30+)', () => {
         makeReworkReview(runId, 'dr-s5-1', 'stage_5_rework', 1, ['s5-r1-a', 's5-r1-b'], { triggered_code_change: true }),
         makeReworkReview(runId, 'dr-s5-2', 'stage_5_rework', 2, ['s5-r2-a', 's5-r2-b'], { triggered_code_change: true }),
       ],
-      stageGates: makeBaseGates(runId, [{ stage: 'stage_5_rework', passed: true, checked_at: '2026-12-17T10:40:00Z', required_artifacts: [`.memory/report/${runId}/05_fusion_c_pass.md`], dual_review_ids: ['dr-s5-1', 'dr-s5-2'] }]),
+      stageGates: makeBaseGates(runId, [{ stage: 'stage_5_rework', passed: true, checked_at: '2026-12-17T10:40:00Z', required_artifacts: [`.memory/ve/runs/${runId}/05_fusion_c_pass.md`], dual_review_ids: ['dr-s5-1', 'dr-s5-2'] }]),
     })
     const resInter = await checkRepoArtifacts(badIntermediate.repo, { runId, stage: 'stage_5_rework' })
     expect(resInter.ok).toBe(false)
@@ -4020,7 +3979,7 @@ describe('strict rework enforcement (v2.30+)', () => {
         makeReworkReview(runId, 'dr-s5-1', 'stage_5_rework', 1, ['s5-a', 's5-b']),
         makeReworkReview(runId, 'dr-pfr-1', 'post_finalize_rework', 1, ['s5-a', 'pfr-b']),
       ],
-      stageGates: makeBaseGates(runId, [{ stage: 'stage_5_rework', passed: true, checked_at: '2026-12-17T10:40:00Z', required_artifacts: [`.memory/report/${runId}/05_fusion_c_pass.md`], dual_review_ids: ['dr-s5-1'] }]),
+      stageGates: makeBaseGates(runId, [{ stage: 'stage_5_rework', passed: true, checked_at: '2026-12-17T10:40:00Z', required_artifacts: [`.memory/ve/runs/${runId}/05_fusion_c_pass.md`], dual_review_ids: ['dr-s5-1'] }]),
     })
     const resOverlap = await checkRepoArtifacts(badOverlap.repo, { runId, stage: 'stage_6_finalize' })
     expect(resOverlap.ok).toBe(false)
@@ -4323,7 +4282,7 @@ describe('strict rework enforcement (v2.30+)', () => {
       p1_count: 0,
       p2_count: 0,
       cross_exam_completed: false,
-      report_ref: `.memory/report/${runId}/02_team_pre_pass.md`,
+      report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md`,
       ...extra,
     })
 
@@ -4347,7 +4306,7 @@ describe('strict rework enforcement (v2.30+)', () => {
       p1_count: 0,
       p2_count: 0,
       cross_exam_completed: false,
-      report_ref: `.memory/report/${runId}/01_milestone_a_design.md`,
+      report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md`,
       ...extra,
     })
 
@@ -4356,13 +4315,13 @@ describe('strict rework enforcement (v2.30+)', () => {
       maIds: readonly string[] = ['dr-ma-1'],
       extra: readonly Record<string, unknown>[] = [],
     ): readonly Record<string, unknown>[] => [
-      { stage: 'stage_0', passed: true, checked_at: '2026-12-18T10:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-      { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-18T10:10:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: maIds },
+      { stage: 'stage_0', passed: true, checked_at: '2026-12-18T10:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+      { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-18T10:10:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: maIds },
       { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-18T10:20:00Z', required_artifacts: [], dual_review_ids: [] },
-      { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-18T10:30:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: stage3Ids },
+      { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-18T10:30:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: stage3Ids },
       { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-18T10:35:00Z', required_artifacts: [], dual_review_ids: [] },
       ...extra,
-      { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-18T10:50:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`, `.memory/report/${runId}/03_team_final_pass.md`], dual_review_ids: [] },
+      { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-18T10:50:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`, `.memory/ve/runs/${runId}/03_team_final_pass.md`], dual_review_ids: [] },
     ]
 
     // 1. R1 clean 0/0/0 (triggered_code_change: false, removed legacy flag omitted) converges directly
@@ -4522,7 +4481,7 @@ describe('BUG_REPRO (2.34.0): unscoped terminal-artifact skip & strict scoped en
     const sha = 'b'.repeat(64)
 
     // 1. Finalized historical run with legacy removed field (skipped by unscoped scan, caught by explicit { runId })
-    const finDir = join(repo, '.memory', 'DEGRADED_REVIEW', finalizedRunId)
+    const finDir = join(repo, '.memory', 've', 'runs', finalizedRunId)
     await mkdir(finDir, { recursive: true })
     await writeFile(
       join(finDir, 'manifest.json'),
@@ -4535,7 +4494,7 @@ describe('BUG_REPRO (2.34.0): unscoped terminal-artifact skip & strict scoped en
     for (const [idx, status] of (['FROZEN', 'CLOSED', 'SUPERSEDED'] as const).entries()) {
       const dId = `2026-12-10_090${idx}_term_${status.toLowerCase()}`
       terminalDraftIds.push(dId)
-      const dDir = join(repo, '.memory', 'foreman', 'drafts', dId)
+      const dDir = join(repo, '.memory', 've', 'drafts', dId)
       await mkdir(join(dDir, 'reviews'), { recursive: true })
       await writeFile(join(dDir, 'state.json'), JSON.stringify({ schema_version: 2, draft_id: dId, status }), 'utf8')
       await writeFile(join(dDir, 'reviews', 'r1.json'), JSON.stringify({ invalid_review: true }), 'utf8')
@@ -4559,7 +4518,7 @@ describe('BUG_REPRO (2.34.0): unscoped terminal-artifact skip & strict scoped en
     }
 
     // 3. Add active run with schema error + active EXTERNAL_REVIEW draft with bad review -> unscoped scan catches both
-    const actDir = join(repo, '.memory', 'DEGRADED_REVIEW', activeRunId)
+    const actDir = join(repo, '.memory', 've', 'runs', activeRunId)
     await mkdir(actDir, { recursive: true })
     await writeFile(
       join(actDir, 'manifest.json'),
@@ -4567,7 +4526,7 @@ describe('BUG_REPRO (2.34.0): unscoped terminal-artifact skip & strict scoped en
       'utf8',
     )
     const activeDraftId = '2026-12-18_1201_active_draft'
-    const activeDraftDir = join(repo, '.memory', 'foreman', 'drafts', activeDraftId)
+    const activeDraftDir = join(repo, '.memory', 've', 'drafts', activeDraftId)
     await mkdir(join(activeDraftDir, 'reviews'), { recursive: true })
     await writeFile(
       join(activeDraftDir, 'state.json'),

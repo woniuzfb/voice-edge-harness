@@ -290,7 +290,7 @@ describe('BUG_REPRO & ISOLATION_SENTINEL: strict VEH_HOME read/write isolation',
       })
 
       // Revise the oldest draft so its updated_at becomes the newest
-      const olderVersionPath = join(repo, '.memory', 'foreman', 'drafts', older.draft_id, older.current_version_file)
+      const olderVersionPath = join(repo, '.memory', 've', 'drafts', older.draft_id, older.current_version_file)
       await writeFile(olderVersionPath, `${CLEAN_PROMPT}\n- Revised addendum\n`, 'utf8')
       const synced = await syncManualEdit(repo, older.draft_id, new Date('2026-12-09T01:00:00.000Z'))
       expect(synced?.capturedManualEdit).toBe(true)

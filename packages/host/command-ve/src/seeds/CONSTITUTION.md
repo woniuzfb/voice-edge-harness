@@ -6,7 +6,7 @@
 
 1. **包工头严禁调用或启动 Team Lead**：包工头仅负责持久草稿多轮定稿、外部审查 Prompt 生成与跨仓提案审理。
 2. **Team Lead 严禁写入 `~/.veh/ve/`**：全局规则与统计仅由 Host Broker 在用户显式触发 `/ve review` 或 `/ve decide` 时更新。
-3. **`.memory/prompt/` 仅存冻结交付物**：仅经 `/ve freeze` 7 项门禁放行的最终任务 Prompt 及其 `archive/` 归档可进入 `.memory/prompt/`。
+3. **`.memory/ve/prompts/` 仅存冻结交付物**：仅经 `/ve freeze` 7 项门禁放行的最终任务 Prompt 及其 `archive/` 归档可进入 `.memory/ve/prompts/`。
 4. **Git 零污染与 `.memory/` 禁暂存/提交**：未经明确授权严禁执行 `git add/stage/reset/restore/commit/push/checkout/clean/stash/worktree`。
 5. **Lead 对源码/测试永久只读 + 阶段 3 全量白名单 Diff 终审**：所有源码/测试改动均由受限 Worker 完成并经白名单 Diff 核验。
 6. **阶段 0.0 Team mode Preflight 不可跳过**：未开启 Agent Teams 时立即报 `TEAM_MODE_REQUIRED` 早期停机，严禁隐式降级。

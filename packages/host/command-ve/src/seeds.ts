@@ -22,9 +22,18 @@ import type {
   SeedUpgradeAction,
   SeedUpgradeReport,
 } from './types.ts'
+import {
+  resolveVePath,
+  VE_LESSONS_DIR_SEGMENTS,
+  VE_LESSONS_ROLES_DIR_SEGMENTS,
+  VE_ROOT_SEGMENTS,
+  veRoleLessonsLockRel,
+  veRoleLessonsRel,
+  veSharedLessonsRel,
+} from './ve-paths.ts'
 
 /** Current bundled seed specification version. */
-export const SEED_VERSION = '2.37.0'
+export const SEED_VERSION = '2.38.0'
 
 /** Human-exclusive safety constitution filename permanently excluded from auto-upgrades. */
 export const CONSTITUTION_FILE = 'CONSTITUTION.md'
@@ -221,11 +230,11 @@ async function ensureSafeDirectory(dirPath: string): Promise<void> {
 }
 
 /**
- * Initialize Layer 2 repo-local role autonomous lessons under `<repoRoot>/.memory/ve/roles/`
- * under a writer lock placed outside `roles/` (`.memory/ve/.ve-role-lessons`).
+ * Initialize Layer 2 repo-local role autonomous lessons under `<repoRoot>/.memory/ve/lessons/roles/`
+ * under a writer lock placed outside `roles/` (`.memory/ve/lessons/.ve-role-lessons`).
  *
  * Rules:
- * - Safely prepares `.memory`, `.memory/ve`, `.memory/ve/roles`, and each role directory
+ * - Safely prepares `.memory`, `.memory/ve`, `.memory/ve/lessons`, `.memory/ve/lessons/roles`, and each role directory
  *   via `mkdir`-first plus unconditional non-following `lstat` (fail-closed on any symlink
  *   or non-directory).
  * - Inspects each target leaf file with non-following `lstat` (catching dangling symlinks):
@@ -246,13 +255,15 @@ export async function ensureRepoRoleLessons(
 ): Promise<RepoRoleLessonsReport> {
   const resolvedRepoRoot = resolve(repoRoot)
   const memoryDir = join(resolvedRepoRoot, '.memory')
-  const veDir = join(memoryDir, 've')
-  const targetDir = join(veDir, 'roles')
+  const veDir = resolveVePath(resolvedRepoRoot, ...VE_ROOT_SEGMENTS)
+  const lessonsDir = resolveVePath(resolvedRepoRoot, ...VE_LESSONS_DIR_SEGMENTS)
+  const targetDir = resolveVePath(resolvedRepoRoot, ...VE_LESSONS_ROLES_DIR_SEGMENTS)
 
   await ensureSafeDirectory(memoryDir)
   await ensureSafeDirectory(veDir)
+  await ensureSafeDirectory(lessonsDir)
 
-  const lockTarget = join(veDir, '.ve-role-lessons')
+  const lockTarget = resolveVePath(resolvedRepoRoot, veRoleLessonsLockRel())
 
   return withFileLock(lockTarget, async () => {
     await ensureSafeDirectory(targetDir)
@@ -263,7 +274,7 @@ export async function ensureRepoRoleLessons(
     const actions: Record<string, 'created' | 'unchanged'> = {}
 
     for (const relPath of ROLE_LESSON_SEED_FILES) {
-      const destPath = join(veDir, relPath)
+      const destPath = join(lessonsDir, relPath)
       let leafStats: Stats | null = null
       try {
         leafStats = await lstat(destPath)
@@ -313,7 +324,7 @@ export const LAYER1_LESSONS_CURATION_ENTRIES = 15
  * Best-effort wrapper around `ensureRepoRoleLessons` for write-entry call sites.
  *
  * Returns `null` when initialization fails (for example due to an illegal symlink
- * under `.memory/ve/roles/`) so callers can proceed and surface the artifact issue
+ * under `.memory/ve/lessons/roles/`) so callers can proceed and surface the artifact issue
  * for remediation instead of crashing the command.
  *
  * @param repoRoot - Absolute or relative path to the target repository root.
@@ -398,9 +409,9 @@ function decodeUtf8DropIncompleteTail(buf: Buffer): string {
 
 /**
  * Strictly read-only, non-following reader for Layer 2 repo-local role lessons
- * at `<repoRoot>/.memory/ve/roles/<role>/lessons.md`.
+ * at `<repoRoot>/.memory/ve/lessons/roles/<role>/lessons.md`.
  *
- * Performs per-segment `lstat` validation along `.memory` -> `ve` -> `roles` ->
+ * Performs per-segment `lstat` validation along `.memory` -> `ve` -> `lessons` -> `roles` ->
  * `<role>` -> `lessons.md`, opens the leaf with `O_RDONLY | O_NOFOLLOW`, validates
  * via `fh.stat()`, and performs a bounded `fh.read()` guaranteeing
  * `Buffer.byteLength(result.content, 'utf8') <= budget` for every normalized
@@ -424,8 +435,8 @@ export async function readRoleLessons(
     : MAX_ROLE_LESSONS_INJECT_BYTES
 
   const resolvedRepoRoot = resolve(repoRoot)
-  const relPath = `.memory/ve/roles/${role}/lessons.md`
-  const parentSegments = ['.memory', 've', 'roles', role] as const
+  const relPath = veRoleLessonsRel(role)
+  const parentSegments = [...VE_LESSONS_ROLES_DIR_SEGMENTS, role] as const
 
   let current = resolvedRepoRoot
   for (const [idx, segment] of parentSegments.entries()) {
@@ -907,7 +918,7 @@ export function scanRoleLessonsMarkdown(markdown: string): RoleLessonScanResult 
         unit,
         unit.invalidLineIdx,
         'role_lessons_invalid_status',
-        'Rejected, draft, or invalid peer-review status tag must not remain in active Layer 2 lessons.md (back up to .memory/ve/history/ and remove/archive).',
+        'Rejected, draft, or invalid peer-review status tag must not remain in active Layer 2 lessons.md (back up to .memory/ve/lessons/history/ and remove/archive).',
       )
       continue
     }
@@ -1107,14 +1118,15 @@ async function readLessonsFileNoFollowStrict(
   | { readonly status: 'unsafe'; readonly relPath: string; readonly reason: string }
 > {
   const resolvedRepoRoot = resolve(repoRoot)
-  const relPath = `.memory/ve/roles/${role}/lessons.md`
+  const relPath = veRoleLessonsRel(role)
   const memoryDir = join(resolvedRepoRoot, '.memory')
-  const veDir = join(memoryDir, 've')
-  const rolesDir = join(veDir, 'roles')
+  const veDir = resolveVePath(resolvedRepoRoot, ...VE_ROOT_SEGMENTS)
+  const lessonsDir = resolveVePath(resolvedRepoRoot, ...VE_LESSONS_DIR_SEGMENTS)
+  const rolesDir = resolveVePath(resolvedRepoRoot, ...VE_LESSONS_ROLES_DIR_SEGMENTS)
   const roleDir = join(rolesDir, role)
   const lessonsPath = join(roleDir, 'lessons.md')
 
-  for (const dirPath of [memoryDir, veDir, rolesDir, roleDir]) {
+  for (const dirPath of [memoryDir, veDir, lessonsDir, rolesDir, roleDir]) {
     let dirStats: Stats
     try {
       dirStats = await lstat(dirPath)
@@ -1158,7 +1170,7 @@ async function readLessonsFileNoFollowStrict(
       return { status: 'unsafe', relPath, reason: `Non-regular file descriptor at ${relPath}` }
     }
     const content = await fh.readFile('utf8')
-    return { status: 'ok', lessonsPath, veDir, relPath, content }
+    return { status: 'ok', lessonsPath, veDir: lessonsDir, relPath, content }
   } catch (error) {
     return { status: 'unsafe', relPath, reason: formatFsUnsafeReason('read', relPath, error) }
   } finally {
@@ -1238,7 +1250,7 @@ async function promoteAgreedRoleLessonsForRole(
         role,
         path: lockedRead.relPath,
         promotedCount: 0,
-        reason: formatFsUnsafeReason('ensureSafeDirectory', '.memory/ve/history', error),
+        reason: formatFsUnsafeReason('ensureSafeDirectory', '.memory/ve/lessons/history', error),
       }
     }
     const rand4 = randomBytes(2).toString('hex')
@@ -1254,7 +1266,7 @@ async function promoteAgreedRoleLessonsForRole(
       role,
       path: lockedRead.relPath,
       promotedCount,
-      backupPath: `.memory/ve/history/${backupName}`,
+      backupPath: `.memory/ve/lessons/history/${backupName}`,
     }
   })
 }
@@ -1262,16 +1274,16 @@ async function promoteAgreedRoleLessonsForRole(
 /**
  * Automatically promote peer-agreed Layer 2 role lessons (`[同行同意: <reviewer> @ <YYYY-MM-DD>]`
  * / `[Peer-Agreed: <reviewer> @ <YYYY-MM-DD>]`) to active status (`[同行判定通过: ...]` /
- * `[Peer-Reviewed: ...]`) across `.memory/ve/roles/{foreman,audit-lead,impl-lead}/lessons.md`
+ * `[Peer-Reviewed: ...]`) across `.memory/ve/lessons/roles/{foreman,audit-lead,impl-lead}/lessons.md`
  * when `ve_check_artifacts` passes `stage_6_finalize`.
  *
  * Guarantees:
  * - Pure read-only lock-free `lstat` pre-check (never creates directories on missing
  *   paths, fails closed on symlinks, and exits immediately with `noop` when no
  *   agreed blocks exist).
- * - Reuses `.memory/ve/.ve-role-lessons` lock (outside `roles/`), re-reads under
+ * - Reuses `.memory/ve/lessons/.ve-role-lessons` lock (outside `roles/`), re-reads under
  *   lock, replaces all non-code agreed tags in each valid agreed block via a
- *   callback (preventing `$` expansion), backs up to `.memory/ve/history/`, and
+ *   callback (preventing `$` expansion), backs up to `.memory/ve/lessons/history/`, and
  *   writes atomically.
  * - Strictly idempotent: a second invocation on already-promoted entries returns `noop`.
  *
@@ -1317,7 +1329,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
     const scan = scanRoleLessonsMarkdown(result.content)
     const lines = [
       `[Layer 2 ${result.role} Lessons (${result.path})]`,
-      `- STARTUP MANDATORY GATE (Two-Stage Cross-Session Lifecycle): authority precedence is \`CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md\` (conflicting Layer 2 entries are automatically invalid and forbidden to apply). Before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; back up to \`.memory/ve/history/\` before deleting/archiving any unreviewed, rejected, conflicting, or obsolete entries and keep it <= 10 KiB by archiving older items to \`.memory/ve/roles/${result.role}/ARCHIVE.md\`). For any entry in the \`[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]\` queue below (written by a prior session), judge it yourself in this independent session's STARTUP GATE: if agreed, mark it ONLY as \`[同行同意: <reviewer> @ YYYY-MM-DD]\` (NEVER jump directly to \`[同行判定通过]\` — \`ve_check_artifacts\` automatically promotes agreed entries to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\` when \`stage_6_finalize\` passes), or back up to \`.memory/ve/history/\` and delete/archive unreasonable, conflicting, or useless entries (never leave \`[同行判定驳回]\`). For any NEW or EDITED lessons written during THIS session, mark them ONLY with \`[待同行判定]\` (or \`[待同行判定: <run_id>]\`) — NEVER self-sign \`[同行同意]\` or \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent to approve your own edits; leave them for the next independent same-role session to judge. Apply ONLY active \`[同行判定通过]\` lessons below during this run (do NOT apply pending or peer-agreed entries yet), and report every agreed/deleted Layer 2 lesson with rationale to the user at session end.`,
+      `- STARTUP MANDATORY GATE (Two-Stage Cross-Session Lifecycle): authority precedence is \`CONSTITUTION.md > runtime redlines > frozen contract > Layer 2 lessons.md\` (conflicting Layer 2 entries are automatically invalid and forbidden to apply). Before entering main drafting/audit/implementation work, self-check and curate this role-exclusive Layer 2 lessons file first (read the full file if truncated; back up to \`.memory/ve/lessons/history/\` before deleting/archiving any unreviewed, rejected, conflicting, or obsolete entries and keep it <= 10 KiB by archiving older items to \`.memory/ve/lessons/roles/${result.role}/ARCHIVE.md\`). For any entry in the \`[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]\` queue below (written by a prior session), judge it yourself in this independent session's STARTUP GATE: if agreed, mark it ONLY as \`[同行同意: <reviewer> @ YYYY-MM-DD]\` (NEVER jump directly to \`[同行判定通过]\` — \`ve_check_artifacts\` automatically promotes agreed entries to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\` when \`stage_6_finalize\` passes), or back up to \`.memory/ve/lessons/history/\` and delete/archive unreasonable, conflicting, or useless entries (never leave \`[同行判定驳回]\`). For any NEW or EDITED lessons written during THIS session, mark them ONLY with \`[待同行判定]\` (or \`[待同行判定: <run_id>]\`) — NEVER self-sign \`[同行同意]\` or \`[同行判定通过]\` and NEVER spawn a same-session peer-review subagent to approve your own edits; leave them for the next independent same-role session to judge. Apply ONLY active \`[同行判定通过]\` lessons below during this run (do NOT apply pending or peer-agreed entries yet), and report every agreed/deleted Layer 2 lesson with rationale to the user at session end.`,
     ]
     if (scan.sanitizedContent.length > 0) {
       lines.push(scan.sanitizedContent)
@@ -1325,7 +1337,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
     if (scan.pendingBlocks.length > 0) {
       lines.push(
         '[PENDING PEER REVIEW — NOT ACTIVE / DO NOT APPLY]',
-        `- The following entries in ${result.path} are pending peer review from a prior session (NOT active yet — DO NOT apply as rules until promoted to \`[同行判定通过]\`). In STARTUP GATE, mark valid entries as \`[同行同意: <reviewer> @ YYYY-MM-DD]\` (\`ve_check_artifacts\` will auto-promote them to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\` when \`stage_6_finalize\` passes), or back up to \`.memory/ve/history/\` and delete/archive invalid/obsolete entries, then report all agreed and deleted entries with rationale to the user at session end:`,
+        `- The following entries in ${result.path} are pending peer review from a prior session (NOT active yet — DO NOT apply as rules until promoted to \`[同行判定通过]\`). In STARTUP GATE, mark valid entries as \`[同行同意: <reviewer> @ YYYY-MM-DD]\` (\`ve_check_artifacts\` will auto-promote them to \`[同行判定通过: <reviewer> @ YYYY-MM-DD]\` when \`stage_6_finalize\` passes), or back up to \`.memory/ve/lessons/history/\` and delete/archive invalid/obsolete entries, then report all agreed and deleted entries with rationale to the user at session end:`,
       )
       for (const block of scan.pendingBlocks) {
         const range = block.startLine === block.endLine ? `L${block.startLine}` : `L${block.startLine}-L${block.endLine}`
@@ -1347,7 +1359,7 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
         .map(b => (b.startLine === b.endLine ? `L${b.startLine}` : `L${b.startLine}-L${b.endLine}`) + ` (${b.reasons.join(', ')})`)
         .join('; ')
       lines.push(
-        `- ISOLATED UNREVIEWED / INVALID-STATUS ENTRIES (DO NOT APPLY — stripped from context; inspect ${result.path}, back up to \`.memory/ve/history/\`, and remediate/delete in Startup Gate): ${summary}`,
+        `- ISOLATED UNREVIEWED / INVALID-STATUS ENTRIES (DO NOT APPLY — stripped from context; inspect ${result.path}, back up to \`.memory/ve/lessons/history/\`, and remediate/delete in Startup Gate): ${summary}`,
       )
     }
     return lines.join('\n')
@@ -1364,9 +1376,9 @@ export function formatRoleLessonsSection(result: RoleLessonsReadResult): string 
   ].join('\n')
 }
 
-/** Read-only health inspection result for repo-local Layer 1 `.memory/ve/03-lessons.md`. */
+/** Read-only health inspection result for repo-local Layer 1 `.memory/ve/lessons/03-lessons.md`. */
 export interface Layer1LessonsHealth {
-  /** Repository-relative path (`.memory/ve/03-lessons.md`). */
+  /** Repository-relative path (`.memory/ve/lessons/03-lessons.md`). */
   readonly path: string
   /** Inspection status (`ok`, `missing`, `oversized`, or `unsafe`). */
   readonly status: 'ok' | 'missing' | 'oversized' | 'unsafe'
@@ -1374,17 +1386,17 @@ export interface Layer1LessonsHealth {
   readonly totalBytes: number
   /** Estimated lesson entry count (`null` when missing, oversized, or unsafe). */
   readonly entryCount: number | null
-  /** Whether volume warrants Foreman curation/archival into `.memory/ve/ARCHIVE.md`. */
+  /** Whether volume warrants Foreman curation/archival into `.memory/ve/lessons/ARCHIVE.md`. */
   readonly needsCuration: boolean
   /** Diagnostic reason when `status` is `oversized` or `unsafe`. */
   readonly reason?: string
 }
 
-/** Read-only health inspection result for repo-local Layer 2 `.memory/ve/roles/<role>/lessons.md`. */
+/** Read-only health inspection result for repo-local Layer 2 `.memory/ve/lessons/roles/<role>/lessons.md`. */
 export interface Layer2RoleLessonsHealth {
   /** Target Layer 2 role (`foreman`, `impl-lead`, or `audit-lead`). */
   readonly role: RoleLessonRole
-  /** Repository-relative path (`.memory/ve/roles/<role>/lessons.md`). */
+  /** Repository-relative path (`.memory/ve/lessons/roles/<role>/lessons.md`). */
   readonly path: string
   /** Inspection status (`ok`, `missing`, `oversized`, or `unsafe`). */
   readonly status: 'ok' | 'missing' | 'oversized' | 'unsafe'
@@ -1412,10 +1424,10 @@ export interface Layer2RoleLessonsHealth {
 export function formatLayer2BudgetWarning(layer2: Layer2RoleLessonsHealth | undefined): string | null {
   if (layer2 === undefined) return null
   if (layer2.status === 'oversized' || layer2.truncated) {
-    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (exceeds the ${layer2.budgetBytes}-byte inline cap and was truncated). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 9 KiB, cap 10 KiB) before entering Stage 0 / drafting / external audit.`
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (exceeds the ${layer2.budgetBytes}-byte inline cap and was truncated). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/lessons/history/\`, and compact/archive older items to \`.memory/ve/lessons/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 9 KiB, cap 10 KiB) before entering Stage 0 / drafting / external audit.`
   }
   if (layer2.nearBudget) {
-    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (nearing the ${layer2.budgetBytes}-byte inline cap, threshold ${layer2.warnBytes} bytes). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/history/\`, and compact/archive older items to \`.memory/ve/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 9 KiB, cap 10 KiB) before entering Stage 0 / drafting / external audit.`
+    return `[Layer 2 ${layer2.role} Lessons Budget Warning]: ${layer2.path} is ${layer2.totalBytes} bytes (nearing the ${layer2.budgetBytes}-byte inline cap, threshold ${layer2.warnBytes} bytes). STARTUP REQUIRED: read the full file right now, back up to \`.memory/ve/lessons/history/\`, and compact/archive older items to \`.memory/ve/lessons/roles/${layer2.role}/ARCHIVE.md\` so it stays <= ${layer2.warnBytes} bytes (<= 9 KiB, cap 10 KiB) before entering Stage 0 / drafting / external audit.`
   }
   return null
 }
@@ -1424,9 +1436,9 @@ export function formatLayer2BudgetWarning(layer2: Layer2RoleLessonsHealth | unde
 export interface RepoLessonsHealthReport {
   /** Resolved repository root path. */
   readonly repoRoot: string
-  /** Health inspection result for Layer 1 `.memory/ve/03-lessons.md`. */
+  /** Health inspection result for Layer 1 `.memory/ve/lessons/03-lessons.md`. */
   readonly layer1: Layer1LessonsHealth
-  /** Optional health inspection result for Layer 2 `.memory/ve/roles/<role>/lessons.md`. */
+  /** Optional health inspection result for Layer 2 `.memory/ve/lessons/roles/<role>/lessons.md`. */
   readonly layer2?: Layer2RoleLessonsHealth
 }
 
@@ -1526,8 +1538,8 @@ function countLessonEntries(markdown: string): number {
 }
 
 async function inspectLayer1Lessons(resolvedRepoRoot: string): Promise<Layer1LessonsHealth> {
-  const relPath = '.memory/ve/03-lessons.md'
-  const opened = await safeOpenReadOnlyNoFollow(resolvedRepoRoot, ['.memory', 've'], '03-lessons.md', relPath)
+  const relPath = veSharedLessonsRel()
+  const opened = await safeOpenReadOnlyNoFollow(resolvedRepoRoot, VE_LESSONS_DIR_SEGMENTS, '03-lessons.md', relPath)
   if (opened.status === 'missing') {
     return {
       path: relPath,
@@ -1604,8 +1616,8 @@ async function inspectLayer2RoleLessons(
   resolvedRepoRoot: string,
   role: RoleLessonRole,
 ): Promise<Layer2RoleLessonsHealth> {
-  const relPath = `.memory/ve/roles/${role}/lessons.md`
-  const opened = await safeOpenReadOnlyNoFollow(resolvedRepoRoot, ['.memory', 've', 'roles', role], 'lessons.md', relPath)
+  const relPath = veRoleLessonsRel(role)
+  const opened = await safeOpenReadOnlyNoFollow(resolvedRepoRoot, [...VE_LESSONS_ROLES_DIR_SEGMENTS, role], 'lessons.md', relPath)
   if (opened.status === 'missing') {
     return {
       role,
@@ -1664,7 +1676,7 @@ async function inspectLayer2RoleLessons(
 
 /**
  * Strictly read-only, zero-write health inspector for repo-local Layer 1
- * `.memory/ve/03-lessons.md` and optional Layer 2 `.memory/ve/roles/<role>/lessons.md`.
+ * `.memory/ve/lessons/03-lessons.md` and optional Layer 2 `.memory/ve/lessons/roles/<role>/lessons.md`.
  *
  * Enforces per-segment non-following `lstat`, leaf `O_RDONLY | O_NOFOLLOW` open,
  * `fh.stat()` regular-file verification, and a hard `<= 1_048_576`-byte read cap

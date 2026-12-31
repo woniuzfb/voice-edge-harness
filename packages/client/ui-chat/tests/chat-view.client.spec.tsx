@@ -4971,7 +4971,7 @@ describe('ChatView', () => {
   })
 
   it('[BUG_REPRO] renders clickable prompt artifact links for /ve freeze and /ve audit in collapsed and expanded views without toggling disclosure', () => {
-    const freezePath = '.memory/prompt/draft_2026-11-30.md'
+    const freezePath = '.memory/ve/prompts/draft_2026-11-30.md'
     const freezeHarness = makeHarness({
       nodes: [command({
         commandId: 'cmd-ve-freeze-link' as CommandNode['commandId'],
@@ -5006,20 +5006,20 @@ describe('ChatView', () => {
       {
         id: 'cmd-ve-audit-single',
         args: 'audit draft-a',
-        path: '.memory/foreman/drafts/draft-a/reviews/audit_prompt_v001.md',
-        text: 'Generated single-round audit prompt at .memory/foreman/drafts/draft-a/reviews/audit_prompt_v001.md (sha256: deadbeef0123).',
+        path: '.memory/ve/drafts/draft-a/reviews/audit_prompt_v001.md',
+        text: 'Generated single-round audit prompt at .memory/ve/drafts/draft-a/reviews/audit_prompt_v001.md (sha256: deadbeef0123).',
       },
       {
         id: 'cmd-ve-audit-single-manual-edit',
         args: 'audit draft-b',
-        path: '.memory/foreman/drafts/draft-b/reviews/audit_prompt_v002.md',
-        text: 'Generated single-round audit prompt at .memory/foreman/drafts/draft-b/reviews/audit_prompt_v002.md (sha256: 0123456789abcdef) (manual edit captured into new version).',
+        path: '.memory/ve/drafts/draft-b/reviews/audit_prompt_v002.md',
+        text: 'Generated single-round audit prompt at .memory/ve/drafts/draft-b/reviews/audit_prompt_v002.md (sha256: 0123456789abcdef) (manual edit captured into new version).',
       },
       {
         id: 'cmd-ve-audit-loop',
         args: 'audit draft-c --loop --max-rounds 3',
-        path: '.memory/foreman/drafts/draft-c/reviews/audit_loop_prompt_v010.md',
-        text: 'Generated loop (max_rounds=3) audit prompt at .memory/foreman/drafts/draft-c/reviews/audit_loop_prompt_v010.md (sha256: abcdef0123456789).',
+        path: '.memory/ve/drafts/draft-c/reviews/audit_loop_prompt_v010.md',
+        text: 'Generated loop (max_rounds=3) audit prompt at .memory/ve/drafts/draft-c/reviews/audit_loop_prompt_v010.md (sha256: abcdef0123456789).',
       },
     ]
     for (const item of auditCases) {
@@ -5052,7 +5052,7 @@ describe('ChatView', () => {
   })
 
   it('[BUG_REPRO] renders clickable artifact links for multiline /ve freeze, read-only/revisable /ve audit, and unique subcommand prefixes', () => {
-    const freezePath = '.memory/prompt/draft_2026-12-08.md'
+    const freezePath = '.memory/ve/prompts/draft_2026-12-08.md'
     const multilineFreezeText = [
       `Frozen draft draft_2026-12-08 -> ${freezePath}.`,
       '',
@@ -5095,26 +5095,26 @@ describe('ChatView', () => {
       {
         id: 'cmd-ve-audit-readonly',
         args: 'audit draft-ro --read-only',
-        path: '.memory/foreman/drafts/draft-ro/reviews/audit_prompt_v001.md',
-        text: 'Generated read-only (max_rounds=1) audit prompt at .memory/foreman/drafts/draft-ro/reviews/audit_prompt_v001.md (sha256: deadbeef0123).',
+        path: '.memory/ve/drafts/draft-ro/reviews/audit_prompt_v001.md',
+        text: 'Generated read-only (max_rounds=1) audit prompt at .memory/ve/drafts/draft-ro/reviews/audit_prompt_v001.md (sha256: deadbeef0123).',
       },
       {
         id: 'cmd-ve-audit-revisable',
         args: 'audit draft-rev --max-rounds 3',
-        path: '.memory/foreman/drafts/draft-rev/reviews/audit_prompt_v002.md',
-        text: 'Generated revisable (max_rounds=3) audit prompt at .memory/foreman/drafts/draft-rev/reviews/audit_prompt_v002.md (sha256: abcdef012345).\n\nExtra details',
+        path: '.memory/ve/drafts/draft-rev/reviews/audit_prompt_v002.md',
+        text: 'Generated revisable (max_rounds=3) audit prompt at .memory/ve/drafts/draft-rev/reviews/audit_prompt_v002.md (sha256: abcdef012345).\n\nExtra details',
       },
       {
         id: 'cmd-ve-freeze-prefix',
         args: 'f draft-short',
-        path: '.memory/prompt/draft-short.md',
-        text: 'Frozen draft draft-short -> .memory/prompt/draft-short.md.\n\n### Next Executable Commands\n/ve run impl draft-short',
+        path: '.memory/ve/prompts/draft-short.md',
+        text: 'Frozen draft draft-short -> .memory/ve/prompts/draft-short.md.\n\n### Next Executable Commands\n/ve run impl draft-short',
       },
       {
         id: 'cmd-ve-audit-prefix',
         args: 'A draft-short-a',
-        path: '.memory/foreman/drafts/draft-short-a/reviews/audit_prompt_v003.md',
-        text: 'Generated revisable audit prompt at .memory/foreman/drafts/draft-short-a/reviews/audit_prompt_v003.md (sha256: 1234567890ab).',
+        path: '.memory/ve/drafts/draft-short-a/reviews/audit_prompt_v003.md',
+        text: 'Generated revisable audit prompt at .memory/ve/drafts/draft-short-a/reviews/audit_prompt_v003.md (sha256: 1234567890ab).',
       },
     ]
     for (const item of modeAndPrefixCases) {
@@ -5136,7 +5136,7 @@ describe('ChatView', () => {
   })
 
   it('[BUG_REPRO] activates /ve prompt artifact links once on Enter and Space without repeat firing or toggling disclosure', () => {
-    const artifactPath = '.memory/prompt/draft-kbd.md'
+    const artifactPath = '.memory/ve/prompts/draft-kbd.md'
     const h = makeHarness({
       nodes: [command({
         commandId: 'cmd-ve-freeze-kbd' as CommandNode['commandId'],
@@ -5175,7 +5175,7 @@ describe('ChatView', () => {
         id: 'cmd-ve-freeze-error',
         name: 've',
         args: 'freeze draft-err',
-        outcome: { kind: 'error', text: 'Frozen draft draft-err -> .memory/prompt/draft-err.md.' },
+        outcome: { kind: 'error', text: 'Frozen draft draft-err -> .memory/ve/prompts/draft-err.md.' },
       },
       {
         id: 'cmd-ve-freeze-running',
@@ -5187,43 +5187,43 @@ describe('ChatView', () => {
         id: 'cmd-ve-task-preserve',
         name: 've',
         args: 'task fix issue',
-        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/ve/prompts/draft-1.md.' },
       },
       {
         id: 'cmd-ve-status-preserve',
         name: 've',
         args: 'status',
-        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/ve/prompts/draft-1.md.' },
       },
       {
         id: 'cmd-ve-review-preserve',
         name: 've',
         args: 'review draft-1',
-        outcome: { kind: 'success', text: 'Generated single-round audit prompt at .memory/foreman/drafts/draft-1/reviews/audit_prompt_v001.md (sha256: deadbeef).' },
+        outcome: { kind: 'success', text: 'Generated single-round audit prompt at .memory/ve/drafts/draft-1/reviews/audit_prompt_v001.md (sha256: deadbeef).' },
       },
       {
         id: 'cmd-ve-revise-preserve',
         name: 've',
         args: 'revise draft-1',
-        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/ve/prompts/draft-1.md.' },
       },
       {
         id: 'cmd-ve-freeze-traversal',
         name: 've',
         args: 'freeze draft-evil',
-        outcome: { kind: 'success', text: 'Frozen draft draft-evil -> .memory/prompt/a..b.md.' },
+        outcome: { kind: 'success', text: 'Frozen draft draft-evil -> .memory/ve/prompts/a..b.md.' },
       },
       {
         id: 'cmd-ve-audit-traversal',
         name: 've',
         args: 'audit draft-evil',
-        outcome: { kind: 'success', text: 'Generated single-round audit prompt at .memory/foreman/drafts/a..b/reviews/audit_prompt_v001.md (sha256: deadbeef).' },
+        outcome: { kind: 'success', text: 'Generated single-round audit prompt at .memory/ve/drafts/a..b/reviews/audit_prompt_v001.md (sha256: deadbeef).' },
       },
       {
         id: 'cmd-plan-spoof-preserve',
         name: 'plan',
         args: 'freeze draft-1',
-        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/prompt/draft-1.md.' },
+        outcome: { kind: 'success', text: 'Frozen draft draft-1 -> .memory/ve/prompts/draft-1.md.' },
       },
     ]
     for (const item of nonLinkCases) {
@@ -5248,7 +5248,7 @@ describe('ChatView', () => {
           commandId: 'cmd-ve-no-opener' as CommandNode['commandId'],
           name: 've',
           args: 'freeze draft-no-opener',
-          outcome: { kind: 'success', text: 'Frozen draft draft-no-opener -> .memory/prompt/draft-no-opener.md.' },
+          outcome: { kind: 'success', text: 'Frozen draft draft-no-opener -> .memory/ve/prompts/draft-no-opener.md.' },
         })}
         t={t}
       />,

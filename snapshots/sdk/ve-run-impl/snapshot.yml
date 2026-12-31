@@ -4,5 +4,4 @@ profile: sdk
 composition: sdk-desktop
 recording: authored
 header:
-  class: sdk-ve-run-impl
-  pin: true
+  class: sdk-desktop

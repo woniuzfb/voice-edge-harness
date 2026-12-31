@@ -280,7 +280,7 @@ export interface ManifestDualReviewRecord {
   readonly p2_count: number
   /** Whether cross-examination completed (mandatory when `p0 + p1 + p2 > 0`). */
   readonly cross_exam_completed: boolean
-  /** Relative path to the non-empty review report under `.memory/report/<run_id>/` or `.memory/DEGRADED_REVIEW/<run_id>/`. */
+  /** Relative path to the non-empty review report under `.memory/ve/runs/<run_id>/`. */
   readonly report_ref: string
   /** Whether this dual-review round triggered any code/test/doc modification (`false` = clean first-pass convergence). */
   readonly triggered_code_change?: boolean
@@ -300,7 +300,7 @@ export interface ManifestStageGateRecord {
   readonly passed: boolean
   /** ISO-8601 timestamp when the gate was checked. */
   readonly checked_at: string
-  /** Relative paths to required stage artifacts under `.memory/report/<run_id>/` or `.memory/DEGRADED_REVIEW/<run_id>/`. */
+  /** Relative paths to required stage artifacts under `.memory/ve/runs/<run_id>/`. */
   readonly required_artifacts: readonly string[]
   /** Dual-review round IDs (`dual_reviews[].review_round_id`) associated with this stage. */
   readonly dual_review_ids: readonly string[]
@@ -1062,7 +1062,7 @@ export interface StatusSnapshot {
   readonly repoRoot: string
   /** Installed seed version if `meta.json` exists, else null. */
   readonly seedVersion: string | null
-  /** Active foreman drafts found in `<repo>/.memory/foreman/drafts/`. */
+  /** Active foreman drafts found in `<repo>/.memory/ve/drafts/`. */
   readonly activeDrafts: readonly {
     /** Draft identifier. */
     readonly draftId: string
@@ -1081,7 +1081,7 @@ export interface StatusSnapshot {
   readonly deferredProposalCount: number
 }
 
-/** Role identifier for Layer 2 repo-local autonomous lessons under `.memory/ve/roles/<role>/`. */
+/** Role identifier for Layer 2 repo-local autonomous lessons under `.memory/ve/lessons/roles/<role>/`. */
 export type RoleLessonRole = 'foreman' | 'impl-lead' | 'audit-lead'
 
 /** Result of safely reading a Layer 2 role lessons file without following symlinks. */
@@ -1110,7 +1110,7 @@ export type RoleLessonsReadResult =
 export interface RepoRoleLessonsReport {
   /** Resolved repository root path. */
   readonly repoRoot: string
-  /** Target roles directory (`<repoRoot>/.memory/ve/roles`). */
+  /** Target roles directory (`<repoRoot>/.memory/ve/lessons/roles`). */
   readonly targetDir: string
   /** Per-file initialization actions keyed by `ROLE_LESSON_SEED_FILES` relative paths. */
   readonly actions: Readonly<Record<string, 'created' | 'unchanged'>>
@@ -1157,11 +1157,11 @@ export interface ArtifactIssuesPartition {
 
 /** Options for strictly read-only, lock-free repo-local artifact validation. */
 export interface CheckRepoArtifactsOptions {
-  /** Optional single-segment run ID under `.memory/DEGRADED_REVIEW/<runId>/` to scope the check. */
+  /** Optional single-segment run ID under `.memory/ve/runs/<runId>/` to scope the check. */
   readonly runId?: string
   /** Optional workflow stage gate to enforce (requires `runId`). */
   readonly stage?: WorkflowStageId
-  /** When `runId` is specified, also include `.memory/ve/pending_global_backprop.jsonl`. */
+  /** When `runId` is specified, also include `.memory/ve/lessons/pending_global_backprop.jsonl`. */
   readonly includeProposals?: boolean
 }
 

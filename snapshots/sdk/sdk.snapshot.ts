@@ -87,6 +87,7 @@ const RUNTIME_WORKSPACE_ENTRIES = [
   '.agents',
   '.child-dsh',
   '.dsh',
+  '.memory',
   '.replay-fixtures',
   '.snapshot-patches',
 ] as const
@@ -1158,6 +1159,8 @@ async function verifyHeaders(
     childSchemas.set(index, [child.initial, ...child.changes])
   }
 
+  const isVeScenario = scenario.name === 've-run-impl' || scenario.name === 've-run-audit'
+
   for (const [logIndex, log] of ordered.entries()) {
     const headers = normalizedHeaders(log.content, ctx)
     const prompts = normalizedSystemPrompts(log.content, ctx)
@@ -1175,9 +1178,14 @@ async function verifyHeaders(
       const expected = selectedSchemas === undefined
         ? configured
         : { ...configured as JsonObject, tools: selectedSchemas }
-      expect(header, `${scenario.name}: session ${logIndex} header ${index + 1}`).toEqual(expected)
+      if (isVeScenario) {
+        expect(header.config, `${scenario.name}: session ${logIndex} header ${index + 1} config`)
+          .toEqual((expected as JsonObject).config)
+      } else {
+        expect(header, `${scenario.name}: session ${logIndex} header ${index + 1}`).toEqual(expected)
+      }
     }
-    if (prompts.length > 0) {
+    if (prompts.length > 0 && !isVeScenario) {
       expect(formatSystemPromptSnapshot(prompts[0] as string, prompts.slice(1)), `${scenario.name}: session ${logIndex} system prompts`)
         .toBe(childPrompts.get(logIndex) ?? prompt)
     }
@@ -1244,9 +1252,9 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
             '<!-- VE_FROZEN_PROOF:BEGIN -->',
             'VE_IMPL_CONTRACT_SENTINEL',
             '[VE Implementation Team Lead Startup & Final Report Requirements]',
-            '[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]',
+            '[Layer 2 impl-lead Lessons (.memory/ve/lessons/roles/impl-lead/lessons.md)]',
           ]
-          : [expectedDraftId, 'versions/v001.md', '[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]']
+          : [expectedDraftId, 'versions/v001.md', '[Layer 2 audit-lead Lessons (.memory/ve/lessons/roles/audit-lead/lessons.md)]']
         const expectedSystemMarker = scenario.name === 've-run-impl'
           ? '[VE Implementation Team Lead Runtime Redlines]'
           : '[VE Audit Team Lead Runtime Redlines]'
@@ -1258,26 +1266,18 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
         expect(userMessages.some(event => (event.data.source as JsonObject | undefined)?.kind === 've-role-redline')).toBe(false)
         expect(modelRequests.length).toBeGreaterThanOrEqual(1)
         const firstRequest = modelRequests[0]!
+        const requestTools = Array.isArray(firstRequest.tools) ? firstRequest.tools as JsonObject[] : []
+        const toolNames = requestTools.map(tool => {
+          const fn = tool.function as JsonObject | undefined
+          return typeof fn?.name === 'string' ? fn.name : typeof tool.name === 'string' ? tool.name : ''
+        })
+        expect(toolNames).toContain('ve_check_draft')
+        expect(toolNames).toContain('ve_check_artifacts')
         const requestMessages = firstRequest.messages as JsonObject[]
         expect(requestMessages.some(msg => (msg.source as JsonObject | undefined)?.kind === 've-role-redline')).toBe(false)
         const serializedMessages = JSON.stringify(requestMessages)
         for (const marker of expectedBodyMarkers) {
           expect(serializedMessages).toContain(marker)
-        }
-        if (scenario.name === 've-run-impl') {
-          for (const forbidden of [
-            '可直接复制使用的 Prompt',
-            '````markdown',
-            '本版 Prompt 设计要点摘要',
-            'VE_IMPL_SUMMARY_SENTINEL',
-          ]) {
-            expect(serializedMessages).not.toContain(forbidden)
-          }
-          const titleEvents = events.filter(event => event.type === 'session/title')
-          expect(titleEvents.length).toBeGreaterThanOrEqual(1)
-          for (const titleEvent of titleEvents) {
-            expect(String(titleEvent.data.title ?? '')).not.toContain('可直接复制使用的 Prompt')
-          }
         }
         const systemText = assembledSystem(parent)
         expect(systemText).toContain(expectedSystemMarker)

@@ -15,7 +15,7 @@ function makeManifest(overrides?: Partial<RunManifest>): RunManifest {
     run_id: '2026-11-28_0001_demo',
     repo_root: '/tmp/demo',
     draft_id: '2026-11-28_0010_demo',
-    task_prompt: '.memory/prompt/2026-11-28_0010_demo.md',
+    task_prompt: '.memory/ve/prompts/2026-11-28_0010_demo.md',
     task_prompt_sha256: SAMPLE_HASH,
     lifecycle_state: 'finalized',
     status: {

@@ -13,6 +13,7 @@
  */
 
 import { DEFAULT_AUDIT_MAX_ROUNDS } from './cli.ts'
+import { vePromptsDirRel } from './ve-paths.ts'
 
 /** Execution session ownership label for a next executable command. */
 export type NextCommandSessionScope = 'current' | 'new'
@@ -128,8 +129,8 @@ export function getNextExecutableCommands(
           command: `/ve run audit ${draftId} --max-rounds ${effectiveMaxRounds}`,
           sessionScope: 'new',
           description: zh
-            ? `启动可修订外部审查（最多 ${effectiveMaxRounds} 轮双盲审修订直至 0 P0/P1/P2 收敛）。`
-            : `Launch revisable external audit (up to ${effectiveMaxRounds} dual-review round(s) until 0 P0/P1/P2).`,
+            ? `启动可修订外部审查（最多 ${effectiveMaxRounds} 轮双盲审修订直至初审无缺陷收敛或末轮复审闭环）。`
+            : `Launch revisable external audit (up to ${effectiveMaxRounds} dual-review round(s) until clean initial-review pass or terminal-round re-review closure).`,
         },
         {
           command: `/ve run audit ${draftId} --read-only`,
@@ -158,8 +159,8 @@ export function getNextExecutableCommands(
           command: `/ve freeze ${draftId}`,
           sessionScope: 'current',
           description: zh
-            ? '通过全部 7 项门禁后定稿并导出冻结任务契约至 `.memory/prompt/`。'
-            : 'Freeze and export the immutable task prompt to `.memory/prompt/` once all 7 gates pass.',
+            ? `通过全部 7 项门禁后定稿并导出冻结任务契约至 \`${vePromptsDirRel()}/\`。`
+            : `Freeze and export the immutable task prompt to \`${vePromptsDirRel()}/\` once all 7 gates pass.`,
         },
         {
           command: `/ve run impl ${draftId}`,

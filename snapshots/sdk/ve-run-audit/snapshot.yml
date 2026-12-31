@@ -4,7 +4,4 @@ profile: sdk
 composition: sdk-desktop
 recording: authored
 header:
-  class: sdk-ve-run-audit
-  pin: true
-workspace:
-  final: true
+  class: sdk-desktop

@@ -1,6 +1,6 @@
-# 团队修复实现 vs `.memory/DEGRADED_REVIEW/<run_id>/` 单模型实现深度对比评审模版（公平对称并行独立双审版）
+# 团队修复实现 vs `.memory/ve/runs/<run_id>/` 单模型实现深度对比评审模版（公平对称并行独立双审版）
 
-> **使用方式**：本文件仅作为可进化模版源存放于 `~/.veh/ve/templates/` 或 `<repo>/.memory/ve/templates/`，**严禁放入 `.memory/prompt/`**。每次任务阶段 0 冻结为 run 级只读副本 `.memory/DEGRADED_REVIEW/<run_id>/compare_protocol.frozen.md` 并记录 SHA-256。
+> **使用方式**：本文件仅作为可进化模版源存放于 `~/.veh/ve/templates/` 或 `<repo>/.memory/ve/templates/`，**严禁放入 `.memory/ve/prompts/`**。每次任务阶段 0 冻结为 run 级只读副本 `.memory/ve/runs/<run_id>/compare_protocol.frozen.md` 并记录 SHA-256。
 > **阶段与信息隔离铁律**：
 > 1. **严禁读取任何未来证据**：阶段 4 严禁读取 `03_team_final_pass.md`、`05_fusion_c_pass.md` 或 `06_finalize.md`；返工二次对比独立落盘为 `04_compare_team_vs_degraded_r2.md`，绝不覆写前序评审。
 > 2. **只出裁决、绝不改权重**：阶段 4 严禁修改任何源码、`.memory/ve/`、`~/.veh/ve/` 或 `CONSTITUTION.md`；全部流程反传统一交由阶段 6A 执行。
@@ -10,18 +10,18 @@
 ## 一、阶段 4 执行协议（由 Lead 按 `compare_protocol.frozen.md` 主持）
 
 ```markdown
-你现在担任本次 **双实现深度对比评审（团队实现 A vs `.memory/DEGRADED_REVIEW/<run_id>/` 单模型实现 B）** 的 **Lead 评审主持人（全程对源码、归档与权重文件严格只读）**。
+你现在担任本次 **双实现深度对比评审（团队实现 A vs `.memory/ve/runs/<run_id>/` 单模型实现 B）** 的 **Lead 评审主持人（全程对源码、归档与权重文件严格只读）**。
 
 > **调用参数（启动前必须冻结精确 Attempt ID，严禁按 `candidate` 模糊选择）**：
 > - `run_id = <YYYY-MM-DD_HHMM_task_slug>`
 > - `a_attempt_id = <att-aN>`（本次被审团队实现对应的唯一 Attempt ID）
 > - `b_attempt_id = <att-bN>`（本次被审单模型实现对应的唯一 Attempt ID）
-> （请先读取 `.memory/DEGRADED_REVIEW/<run_id>/manifest.json`，仅按 `a_attempt_id` 与 `b_attempt_id` 定位对应 `attempts[]` 条目、`base_a_tree_manifest_sha256`、`base_b_tree_manifest_sha256`、`task_contract.frozen.md`、`runtime_meta.agents[]` 与 `/tmp` 冻结证据目录。）
+> （请先读取 `.memory/ve/runs/<run_id>/manifest.json`，仅按 `a_attempt_id` 与 `b_attempt_id` 定位对应 `attempts[]` 条目、`base_a_tree_manifest_sha256`、`base_b_tree_manifest_sha256`、`task_contract.frozen.md`、`runtime_meta.agents[]` 与 `/tmp` 冻结证据目录。）
 
 ### 1. 前置核验、对称契约与路径安全约束
 
 1. **评审输入对象（严格按冻结 ID 定位，且限定在阶段 4 之前已产生的证据）**：
-   - **共同契约**：`.memory/DEGRADED_REVIEW/<run_id>/task_contract.frozen.md`（核验 A/B 接受同一套目标、Oracle、分型测试与门禁要求）。
+   - **共同契约**：`.memory/ve/runs/<run_id>/task_contract.frozen.md`（核验 A/B 接受同一套目标、Oracle、分型测试与门禁要求）。
    - **方案 A（由 `a_attempt_id` 唯一指定）**：按 `manifest.json` 中 **`attempts[attempt_id == a_attempt_id]`** 的 `changes[]` 与 `tree_sha256` 校验工作树授权文件、对应 `pre_pass_report`（`02_team_pre_pass*.md`）、`01_milestone_a_design.md` 与阶段 0 `Base A` 完整工作树快照。**严禁读取 `03_team_final_pass.md`、`05_fusion_c_pass.md` 或 `06_finalize.md`。**
    - **方案 B（由 `b_attempt_id` 唯一指定）**：按 **`attempts[attempt_id == b_attempt_id]`** 的 `changes[]` 与 `tree_sha256` 校验由 Lead Collector（已排除 `.ve_input/`、`.degraded_out/` 与缓存目录）采集的 `files/` 与 `degraded_review.md`；核验 `runtime_meta.agents[]` 中 `degraded-solo` 的 `spawned_children == 0`（若 > 0 直接标 `DEGRADED_PROTOCOL_VIOLATION` 并退出对比，记 `verdict: "SKIPPED"`）。
 2. **共同基线独立复核（严禁盲取 `HEAD` 或仅凭布尔值）**：
@@ -41,7 +41,7 @@
 
 ### 2. 团队分工（首轮各自 Focus 独立盲审 → 强制互换 Focus 再盲审 → 审出问题/分歧并发交叉盘问）
 
-采用 **Lead + 2 位不同 Focus 全新上下文只读对比评审员（均属于审查子代理〔Comparator / Reviewer〕：全程严格只读、禁止修改源码/测试/草稿、禁止再派生子代理，严禁与实施子代理混用；共同绑定同一对 `a_attempt_id` / `b_attempt_id`，严禁注入任何此前审查出的问题上下文，更严禁提及实现或修订过程中团队 Lead 修正过的内容或任何历史修改脉络；除 Focus 职责划分本身外，严禁额外限制、收窄、提示或引导对比审员的审查重点）**；Lead 派发对比审员后，只要仍有运行中的子代理未完成，**必须调用 `wait_agent` 持续等待且将单次 `timeout_ms` 严格限制在 `<= 45_000` ms（推荐 `30_000` ms，严禁传入 `>= 60_000` ms 尤其 `300_000` / `600_000` ms；返回 `{ timedOut: true }` 时继续循环调用直至子代理全部完成，严禁主动退出当前轮次或中断对话）**；遇 `ambiguous relay routing` 不自动降级串行。阶段 4 严格保持只读（不改源码、不改草稿与 `state.json`、不改权重），严格固化前 2 步：① 先由两位不同 Focus 评审员**互不见对方结论执行首轮各自 Focus 独立盲审**——**小改动一轮审完（Fail-Closed）**：仅当方案 A 与方案 B 双方改动规模**均**满足白名单内实质变更文件 ≤ 3 个、总变更行数（新增 + 删除，不含锁文件/自动生成产物）≤ 150 行且无跨模块架构重构、状态机枚举/迁移、权限/路径安全边界或持久化 Schema 变更时，两位对比审员免拆 Focus 各自独立完整盲审维度 1–7、一轮审完并在报告中明示量化判定依据；任一方超标即 **Fail-Closed** 走维度 1–4 / 5–7 双 Focus 且严格执行**工具调用级 Pass 1 / Pass 2 物理分轮硬红线**：Pass 1 首次并发调用 `subagent` 时，每个审员的 prompt **仅允许包含其首轮单一 Focus**，**严禁**在同一条 `subagent` prompt 内合并、拼接、夹带或预告 Pass 2（互换 Focus）的任何内容（严禁以「Pass 1 / Pass 2 两小节」单轮退化为单轮全审）；无论首轮是否审出问题，必须先通过 `wait_agent`（单次 `timeout_ms <= 45_000` ms）收齐双方完整的 Pass 1 报告后，再向同一对审员并发调用 `send_message` 单独下发 Pass 2（互换后的单一 Focus，仍互不见对方结论）；② 两轮独立盲审全部完成后，只要任一方审出任何问题（任意 `P0/P1/P2`）或双方存在任何分歧/待证实项，必须执行 **Pass 3 强制双向并发交叉质询**：Lead **必须同时向审员 A 与审员 B 两位审员并发调用 `send_message`**，互相发送对方的完整发现清单进行双向交叉确认与盘问（**严禁**仅向其中一方单向发送 `send_message` 做单向抽查、漏掉另一方的双向交叉确认），且**任何最终采信/落盘的有效问题必须经过 2 位 reviewer 同时检出或经交叉盘问达成双审确认**；后续更正修复、原 2 位审员复审与零历史问题上下文全新互斥双盲审 0 P0/P1/P2 完结闭环归属**阶段 5（对比返工）**：
+采用 **Lead + 2 位不同 Focus 全新上下文只读对比评审员（均属于审查子代理〔Comparator / Reviewer〕：全程严格只读、禁止修改源码/测试/草稿、禁止再派生子代理，严禁与实施子代理混用；共同绑定同一对 `a_attempt_id` / `b_attempt_id`，严禁注入任何此前审查出的问题上下文，更严禁提及实现或修订过程中团队 Lead 修正过的内容或任何历史修改脉络；除 Focus 职责划分本身外，严禁额外限制、收窄、提示或引导对比审员的审查重点）**；Lead 派发对比审员后，只要仍有运行中的子代理未完成，**必须调用 `wait_agent` 持续等待且将单次 `timeout_ms` 严格限制在 `<= 45_000` ms（推荐 `30_000` ms，严禁传入 `>= 60_000` ms 尤其 `300_000` / `600_000` ms；返回 `{ timedOut: true }` 时继续循环调用直至子代理全部完成，严禁主动退出当前轮次或中断对话）**；遇 `ambiguous relay routing` 不自动降级串行。阶段 4 严格保持只读（不改源码、不改草稿与 `state.json`、不改权重），严格固化前 2 步：① 先由两位不同 Focus 评审员**互不见对方结论执行首轮各自 Focus 独立盲审**——**小改动一轮审完（Fail-Closed）**：仅当方案 A 与方案 B 双方改动规模**均**满足白名单内实质变更文件 ≤ 3 个、总变更行数（新增 + 删除，不含锁文件/自动生成产物）≤ 150 行且无跨模块架构重构、状态机枚举/迁移、权限/路径安全边界或持久化 Schema 变更时，两位对比审员免拆 Focus 各自独立完整盲审维度 1–7、一轮审完并在报告中明示量化判定依据；任一方超标即 **Fail-Closed** 走维度 1–4 / 5–7 双 Focus 且严格执行**工具调用级 Pass 1 / Pass 2 物理分轮硬红线**：Pass 1 首次并发调用 `subagent` 时，每个审员的 prompt **仅允许包含其首轮单一 Focus**，**严禁**在同一条 `subagent` prompt 内合并、拼接、夹带或预告 Pass 2（互换 Focus）的任何内容（严禁以「Pass 1 / Pass 2 两小节」单轮退化为单轮全审）；无论首轮是否审出问题，必须先通过 `wait_agent`（单次 `timeout_ms <= 45_000` ms）收齐双方完整的 Pass 1 报告后，再向同一对审员并发调用 `send_message` 单独下发 Pass 2（互换后的单一 Focus，仍互不见对方结论）；② 两轮独立盲审全部完成后，只要任一方审出任何问题（任意 `P0/P1/P2`）或双方存在任何分歧/待证实项，必须执行 **Pass 3 强制双向并发交叉质询**：Lead **必须同时向审员 A 与审员 B 两位审员并发调用 `send_message`**，互相发送对方的完整发现清单进行双向交叉确认与盘问（**严禁**仅向其中一方单向发送 `send_message` 做单向抽查、漏掉另一方的双向交叉确认），且**任何最终采信/落盘的有效问题必须经过 2 位 reviewer 同时检出或经交叉盘问达成双审确认**；后续更正修复、原 2 位审员复审与零历史问题上下文全新互斥双盲审完结闭环归属**阶段 5（对比返工）**：
 
 1. **`comparator-arch-correctness`（审查子代理，只读，禁止再派生，并行唤醒）**：负责维度 1–4（冻结证据根因核验、通道/写入安全、架构与不变量深度、全链路未修改调用方边界与有界终态）。
 2. **`comparator-tests-ironrules`（审查子代理，只读，禁止再派生，并行唤醒）**：负责维度 5–7（同构沙箱实跑单元测试、类型检查与目标仓 Linter / pre-commit 等效只读静态检查、分类交叉测试三分法定性、侵入度与目标仓库 `AGENTS.md` 基线合规）。
@@ -75,7 +75,7 @@
 3. **步骤 2（审出问题或分歧时并发交叉盘问确认有效结论/问题）**：两轮独立盲审全部完成后，只要任一方审出任何问题（任意 `P0/P1/P2`）或双方存在任何分歧/待证实项，必须执行 **Pass 3 强制双向并发交叉质询**：Lead **必须同时向审员 A 与审员 B 两位审员并发调用 `send_message`**，互相发送对方的完整发现清单进行双向**交叉盘问（交叉确认）**（**严禁**仅向其中一方单向发送 `send_message` 做单向抽查；继续按 `timeout_ms <= 45_000` ms 有界循环调用 `wait_agent` 等待直至完成），双方亲自 `read` 冻结代码与交叉测试输出判定 `Confirmed` / `False Positive`；**任何最终采信/落盘的有效问题必须经过 2 位 reviewer 同时检出或经交叉盘问达成双审确认**。
 4. **步骤 3（仅落盘裁决报告与追加 `manifest.json -> comparisons[]`）**：
    - 确认工作树、Git、`.memory/ve/`、`~/.veh/ve/` 与 `CONSTITUTION.md` 100% 零改动，清理对比沙箱；
-   - 落盘 **`.memory/report/<run_id>/04_compare_team_vs_degraded.md`**（返工二次对比记 `_r2.md`，绝不覆写），包含基线双哈希复核、冻结的 **`a_attempt_id` / `b_attempt_id`**、`root_cause_verifiability` / `evidence_gap`、`runtime_meta.agents[]`、五选一裁决与阶段 5 指引、8 维总表、分类交叉测试三分法实证表、按 `P0/P1/P2` 分列的缺陷对照（**当裁决为 `ADOPT_A` / `ADOPT_B` 且存在经双审确认的未修复 `P2` 问题时，必须设独立小节逐条完整列出位置、影响面与未修复理由，供阶段 6B 透传给用户决定是否返工**）及供阶段 6A 参考的流程观察；
+   - 落盘 **`.memory/ve/runs/<run_id>/04_compare_team_vs_degraded.md`**（返工二次对比记 `_r2.md`，绝不覆写），包含基线双哈希复核、冻结的 **`a_attempt_id` / `b_attempt_id`**、`root_cause_verifiability` / `evidence_gap`、`runtime_meta.agents[]`、五选一裁决与阶段 5 指引、8 维总表、分类交叉测试三分法实证表、按 `P0/P1/P2` 分列的缺陷对照（**当裁决为 `ADOPT_A` / `ADOPT_B` 且存在经双审确认的未修复 `P2` 问题时，必须设独立小节逐条完整列出位置、影响面与未修复理由，供阶段 6B 透传给用户决定是否返工**）及供阶段 6A 参考的流程观察；
    - 原子追加 `manifest.json -> comparisons[]`（绑定 `a_attempt_id`、`b_attempt_id`、`status`、`root_cause_verifiability`、`evidence_gap`、`verdict`）并更新 `status.comparison_status`；
-   - **本阶段严格只读并到此结束（后续更正修复、原 2 位审员复审与零历史问题上下文全新互斥双盲审 0 P0/P1/P2 完结闭环归属阶段 5，全部流程反向传播统一交由阶段 6A 执行）。**
+   - **本阶段严格只读并到此结束（后续更正修复、原 2 位审员复审与零历史问题上下文全新互斥双盲审完结闭环归属阶段 5，全部流程反向传播统一交由阶段 6A 执行）。**
 ```

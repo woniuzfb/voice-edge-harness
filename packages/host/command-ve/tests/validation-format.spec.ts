@@ -66,7 +66,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
+          file: '.memory/ve/runs/r1/manifest.json',
           code: 'dual_review_invalid',
           message: 'Ensure unique review_round_id.',
           hint: 'Ensure unique review_round_id.',
@@ -74,7 +74,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
+          file: '.memory/ve/runs/r2/manifest.json',
           code: 'dual_review_invalid',
           message: 'duplicate review_round_id "x".',
           hint: 'Ensure unique review_round_id.',
@@ -112,7 +112,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         {
           kind: 'role_lessons',
           owner: 'foreman',
-          file: '.memory/ve/roles/unknown',
+          file: '.memory/ve/lessons/roles/unknown',
           code: 'schema_invalid',
           message: `Unknown role directory. ${formatAllowedValues(ROLE_LESSON_ROLES)}`,
           hint: ARTIFACT_SHARED_HINTS.roleLessonsUnknownRole,
@@ -120,7 +120,7 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         {
           kind: 'role_lessons',
           owner: 'foreman',
-          file: '.memory/ve/roles/foreman/extra.md',
+          file: '.memory/ve/lessons/roles/foreman/extra.md',
           code: 'schema_invalid',
           message: `Unexpected file. ${formatAllowedValues(ROLE_LESSON_ALLOWED_FILE_LIST)}`,
           hint: ARTIFACT_SHARED_HINTS.roleLessonsUnexpectedFile,
@@ -138,32 +138,14 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
+          file: '.memory/ve/runs/r1/manifest.json',
           code: 'manifest_missing',
-          message: 'manifest.json is missing at .memory/DEGRADED_REVIEW/r1/manifest.json.',
+          message: 'manifest.json is missing at .memory/ve/runs/r1/manifest.json.',
           hint: ARTIFACT_SHARED_HINTS.manifestMissingClean,
         },
       ],
     })
     expect(cleanMissingReport).toContain('- manifest.json (RunManifest Schema v2):')
-
-    const misplacedReport = formatRepoArtifactsReport({
-      ok: false,
-      repoRoot: '/tmp/repo',
-      checkedCount: 1,
-      issues: [
-        {
-          kind: 'run_manifest',
-          owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
-          code: 'manifest_missing',
-          message: 'manifest.json is missing at .memory/DEGRADED_REVIEW/r1/manifest.json (found misplaced file at .memory/report/r1/manifest.json).',
-          hint: 'Move .memory/report/r1/manifest.json to .memory/DEGRADED_REVIEW/r1/manifest.json.',
-        },
-      ],
-    })
-    expect(misplacedReport).toContain('.memory/report/r1/manifest.json')
-    expect(misplacedReport).not.toContain('Minimal Valid Example(s):')
 
     const customReport = formatRepoArtifactsReport({
       ok: false,
@@ -173,13 +155,13 @@ describe('validation-format [EXHAUSTIVE_CHECK_AUDIT]', () => {
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/x/manifest.json',
+          file: '.memory/ve/runs/x/manifest.json',
           code: 'custom',
           message: 'plain error',
         },
       ],
     })
-    expect(customReport).toContain('- [impl-lead/custom] .memory/DEGRADED_REVIEW/x/manifest.json: plain error')
+    expect(customReport).toContain('- [impl-lead/custom] .memory/ve/runs/x/manifest.json: plain error')
     expect(customReport).not.toContain('Fix:')
     expect(customReport).not.toContain('Minimal Valid Example(s):')
   })
@@ -488,33 +470,33 @@ describe('2.22.0 dual_review shared hints Layer 2 folding', () => {
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
+          file: '.memory/ve/runs/r1/manifest.json',
           code: 'dual_review_swap_missing',
-          message: '.memory/DEGRADED_REVIEW/r1/manifest.json: dual_reviews[0] (stage3-r1): mode "swapped_focus" requires swapped_focus_completed === true.',
+          message: '.memory/ve/runs/r1/manifest.json: dual_reviews[0] (stage3-r1): mode "swapped_focus" requires swapped_focus_completed === true.',
           hint: ARTIFACT_SHARED_HINTS.dualReviewSwapMissing,
         },
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
+          file: '.memory/ve/runs/r2/manifest.json',
           code: 'dual_review_swap_missing',
-          message: '.memory/DEGRADED_REVIEW/r2/manifest.json: dual_reviews[0] (stage3-r2): mode "swapped_focus" requires swapped_focus_completed === true.',
+          message: '.memory/ve/runs/r2/manifest.json: dual_reviews[0] (stage3-r2): mode "swapped_focus" requires swapped_focus_completed === true.',
           hint: ARTIFACT_SHARED_HINTS.dualReviewSwapMissing,
         },
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r1/manifest.json',
+          file: '.memory/ve/runs/r1/manifest.json',
           code: 'dual_review_cross_exam_missing',
-          message: '.memory/DEGRADED_REVIEW/r1/manifest.json: dual_reviews[0] (stage3-r1): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
+          message: '.memory/ve/runs/r1/manifest.json: dual_reviews[0] (stage3-r1): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
           hint: ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing,
         },
         {
           kind: 'run_manifest',
           owner: 'impl-lead',
-          file: '.memory/DEGRADED_REVIEW/r2/manifest.json',
+          file: '.memory/ve/runs/r2/manifest.json',
           code: 'dual_review_cross_exam_missing',
-          message: '.memory/DEGRADED_REVIEW/r2/manifest.json: dual_reviews[0] (stage3-r2): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
+          message: '.memory/ve/runs/r2/manifest.json: dual_reviews[0] (stage3-r2): defects found (p0=0, p1=1, p2=0) require cross_exam_completed === true.',
           hint: ARTIFACT_SHARED_HINTS.dualReviewCrossExamMissing,
         },
       ],

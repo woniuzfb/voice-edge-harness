@@ -31,6 +31,13 @@ import {
   type Validator,
 } from './schemas.ts'
 import { CONSTITUTION_FILE, readSeedMeta } from './seeds.ts'
+import {
+  resolveVePath,
+  VE_DRAFTS_DIR_SEGMENTS,
+  VE_RUNS_DIR_SEGMENTS,
+  vePendingProposalsRel,
+  veQueueLockRel,
+} from './ve-paths.ts'
 import type {
   DecideResult,
   DecisionJournalEntry,
@@ -466,7 +473,7 @@ export async function aggregateGlobalLessonStats(
 
     let newlyAggregatedRuns = 0
     for (const repo of repos) {
-      const reviewRoot = join(repo, '.memory', 'DEGRADED_REVIEW')
+      const reviewRoot = resolveVePath(repo, ...VE_RUNS_DIR_SEGMENTS)
       if (!existsSync(reviewRoot)) continue
       const runDirs = (await readdir(reviewRoot)).sort()
       for (const runDir of runDirs) {
@@ -554,7 +561,7 @@ async function scanProposalsReadOnly(
   let totalBytes = 0
 
   for (const repo of repos.slice(0, MAX_SCANNED_REPOS)) {
-    const queuePath = join(repo, '.memory', 've', 'pending_global_backprop.jsonl')
+    const queuePath = resolveVePath(repo, vePendingProposalsRel())
     const queueResult = await readJsonlSafe(queuePath, validateProposalRecord)
     warnings.push(...queueResult.warnings)
     for (const item of queueResult.items) {
@@ -644,7 +651,7 @@ async function findProposalAcrossRepos(
 ): Promise<(ProposalRecord & { readonly source_repo: string }) | null> {
   for (const repo of repos.slice(0, MAX_SCANNED_REPOS)) {
     const queueResult = await readJsonlSafe(
-      join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
+      resolveVePath(repo, vePendingProposalsRel()),
       validateProposalRecord,
     )
     const found = queueResult.items.find(entry => entry.prop_id === propId)
@@ -806,9 +813,9 @@ async function executeDecisionUnlocked(
   }
 
   // Stage 4: source_synced (only when source repo queue is reachable; preserves raw invalid lines verbatim)
-  const queuePath = join(sourceRepo, '.memory', 've', 'pending_global_backprop.jsonl')
+  const queuePath = resolveVePath(sourceRepo, vePendingProposalsRel())
   if (existsSync(queuePath)) {
-    const sourceLock = join(sourceRepo, '.memory', 've', '.ve-queue')
+    const sourceLock = resolveVePath(sourceRepo, veQueueLockRel())
     await withFileLock(sourceLock, async () => {
       const queueResult = await readJsonlSafe(queuePath, validateProposalRecord)
       const updatedLines = queueResult.rawLines.map(line => (
@@ -1161,7 +1168,7 @@ export async function getVeStatus(
   const repoRoot = await resolveRepoRoot(cwd, env)
   const meta = await readSeedMeta(veDir)
 
-  const draftsDir = join(repoRoot, '.memory', 'foreman', 'drafts')
+  const draftsDir = resolveVePath(repoRoot, ...VE_DRAFTS_DIR_SEGMENTS)
   const activeDraftEntries: SortableActiveDraftEntry[] = []
 
   if (existsSync(draftsDir)) {

@@ -19,7 +19,10 @@ import {
   VE_IMPL_REWORK_REMINDER_TEXT,
   VE_IMPL_STARTUP_PROMPT_MARKER,
 } from '../src/impl-rework-reminder.ts'
-import { buildLegacyForbiddenTermsRegex } from '../src/review-protocol-ssot.ts'
+import {
+  buildLegacyForbiddenTermsRegex,
+  buildMisleadingReviewScoreRegex,
+} from '../src/review-protocol-ssot.ts'
 import { assignVeSessionRole, recordFallbackVeSessionRoleEvent } from '../src/session-role.ts'
 import {
   installSubagentFailureReminder,
@@ -63,7 +66,7 @@ async function createTempRepoWithManifest(options: {
   }
   if (options.createDegradedReviewDir !== false) {
     const runId = options.runId ?? '2026-12-18_1200_test_run'
-    const runDir = join(repoDir, '.memory', 'DEGRADED_REVIEW', runId)
+    const runDir = join(repoDir, '.memory', 've', 'runs', runId)
     await mkdir(runDir, { recursive: true })
     if (options.rawManifestContent !== undefined) {
       await writeFile(join(runDir, 'manifest.json'), options.rawManifestContent, 'utf8')
@@ -212,8 +215,8 @@ describe('impl-rework-reminder', () => {
 
     // Bidirectional write-scope boundary (positive control-plane paths + negative deliverable/frozen-original boundary)
     expect(body).toContain('Lead MUST directly write')
-    expect(body).toContain('.memory/report/<run_id>/01_milestone_a_design_rework_r<k>.md')
-    expect(body).toContain('.memory/foreman/drafts/<draft_id>/decisions.jsonl')
+    expect(body).toContain('.memory/ve/runs/<run_id>/01_milestone_a_design_rework_r<k>.md')
+    expect(body).toContain('.memory/ve/drafts/<draft_id>/decisions.jsonl')
     expect(body).toContain('STRICTLY FORBIDDEN (Permanently read-only — no authorization exception)')
     expect(body).toContain('.memory/architecture/*.md')
     expect(body).toContain('scoped Worker')
@@ -229,7 +232,10 @@ describe('impl-rework-reminder', () => {
     expect(body).toContain('rework_batch')
     expect(body).toContain('stage_3')
     expect(body).toContain('Milestone A')
-    expect(body).toContain('0/0/0')
+    expect(body).toContain('Initial Review (初审)')
+    expect(body).toContain('Re-review (复审)')
+    expect(body).toContain('NEVER dispatch a Worker or finalize right after Round 1/2 re-review')
+    expect(body).not.toMatch(buildMisleadingReviewScoreRegex())
     expect(body).toContain('`Pass 1`')
     expect(body).toContain('`Pass 2`')
     expect(body).toContain('`Pass 3`')
@@ -320,7 +326,7 @@ describe('impl-rework-reminder', () => {
     assignVeSessionRole(sNoCwd, 'impl-lead', 'draft-other')
     expect(getReworkReminders(await runPreStep({ session: sNoCwd, turn: 2, step: 1 }))).toHaveLength(0)
 
-    // 3. Missing .memory/DEGRADED_REVIEW directory (stops at .git boundary)
+    // 3. Missing .memory/ve/runs directory (stops at .git boundary)
     const repoNoMemory = await createTempRepoWithManifest({
       createDegradedReviewDir: false,
       createGitMarker: true,
@@ -367,7 +373,7 @@ describe('impl-rework-reminder', () => {
       JSON.stringify({ schema_version: 2, draft_id: 'draft-symlink', lifecycle_state: 'finalized' }),
       'utf8',
     )
-    const symRunDir = join(repoSymlink, '.memory', 'DEGRADED_REVIEW', '2026-12-18_1200_draft-symlink')
+    const symRunDir = join(repoSymlink, '.memory', 've', 'runs', '2026-12-18_1200_draft-symlink')
     await mkdir(symRunDir, { recursive: true })
     await symlink(realManifest, join(symRunDir, 'manifest.json'))
     expect(await hasFinalizedRunForDraft(repoSymlink, 'draft-symlink')).toBe(false)
@@ -375,6 +381,26 @@ describe('impl-rework-reminder', () => {
     attachSessionCwd(sSymlink, repoSymlink)
     assignVeSessionRole(sSymlink, 'impl-lead', 'draft-symlink')
     expect(getReworkReminders(await runPreStep({ session: sSymlink, turn: 2, step: 1 }))).toHaveLength(0)
+
+    // 6c. Symlinked .memory/ve intermediate directory fails closed
+    const repoVeSymlink = await createTempRepoWithManifest({
+      createDegradedReviewDir: false,
+    })
+    const externalVeDir = join(repoVeSymlink, 'external-ve')
+    const externalRunDir = join(externalVeDir, 'runs', '2026-12-18_1200_draft-ve-symlink')
+    await mkdir(externalRunDir, { recursive: true })
+    await writeFile(
+      join(externalRunDir, 'manifest.json'),
+      JSON.stringify({ schema_version: 2, draft_id: 'draft-ve-symlink', lifecycle_state: 'finalized' }),
+      'utf8',
+    )
+    await mkdir(join(repoVeSymlink, '.memory'), { recursive: true })
+    await symlink(externalVeDir, join(repoVeSymlink, '.memory', 've'))
+    expect(await hasFinalizedRunForDraft(repoVeSymlink, 'draft-ve-symlink')).toBe(false)
+    const sVeSymlink = sessions.create(SessionId('sess-ve-symlink'), { meta: { createdAt: 8 } })
+    attachSessionCwd(sVeSymlink, repoVeSymlink)
+    assignVeSessionRole(sVeSymlink, 'impl-lead', 'draft-ve-symlink')
+    expect(getReworkReminders(await runPreStep({ session: sVeSymlink, turn: 2, step: 1 }))).toHaveLength(0)
   })
 
   it('persists role binding across Session.fromRestore and still injects on subsequent turns for finalized runs', async () => {

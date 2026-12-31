@@ -9,13 +9,13 @@ type CommandRowState = 'running' | 'ok' | 'error'
 const COMMAND_ICON = <IconApiOutlineRegular size={14} />
 const VE_COMMAND_NAME = 've'
 const VE_FREEZE_OUTCOME_PATTERN = new RegExp(
-  '^Frozen draft [a-zA-Z0-9][a-zA-Z0-9._-]* -> (\\.memory/prompt/[a-zA-Z0-9][a-zA-Z0-9._-]*\\.md)\\.(?:\\s|$)',
+  '^Frozen draft [a-zA-Z0-9][a-zA-Z0-9._-]* -> (\\.memory/ve/prompts/[a-zA-Z0-9][a-zA-Z0-9._-]*\\.md)\\.(?:\\s|$)',
   'u',
 )
 const VE_AUDIT_OUTCOME_PATTERN = new RegExp(
   [
     '^Generated (?:single-round|loop \\(max_rounds=[1-9]\\d*\\)|(?:read-only|revisable)(?: \\(max_rounds=[1-9]\\d*\\))?) audit prompt at ',
-    '(\\.memory/foreman/drafts/[a-zA-Z0-9][a-zA-Z0-9._-]*/reviews/audit(?:_loop)?_prompt_v\\d{3,}\\.md)',
+    '(\\.memory/ve/drafts/[a-zA-Z0-9][a-zA-Z0-9._-]*/reviews/audit(?:_loop)?_prompt_v\\d{3,}\\.md)',
     ' \\(sha256: [0-9a-f]+\\)(?: \\(manual edit captured into new version\\))?\\.(?:\\s|$)',
   ].join(''),
   'u',

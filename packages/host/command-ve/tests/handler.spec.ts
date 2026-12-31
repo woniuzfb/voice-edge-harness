@@ -252,7 +252,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     })
     const freezeOk = await executeVeCommand(ctx, makeInvocation(`freeze ${readyDraft.draft_id}`).invocation, env)
     expect(freezeOk.kind).toBe('success')
-    expect(freezeOk.text).toContain(`.memory/prompt/${readyDraft.draft_id}.md`)
+    expect(freezeOk.text).toContain(`.memory/ve/prompts/${readyDraft.draft_id}.md`)
     expect(freezeOk.text).toContain(`/ve run impl ${readyDraft.draft_id}`)
 
     // Basis drift on disk causes CLI /ve freeze to reject with BASIS_STALE (Gate 7)
@@ -295,7 +295,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     expect(emptyReview.kind).toBe('success')
     expect(emptyReview.text).toContain('No proposals to review')
 
-    const queueDir = join(repo, '.memory', 've')
+    const queueDir = join(repo, '.memory', 've', 'lessons')
     await mkdir(queueDir, { recursive: true })
     await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
       prop_id: 'PROP-H1',
@@ -347,7 +347,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
   it('injects Foreman role redlines, weight paths, draft paths, and pending proposal reminders into followup prompts', async () => {
     const ceiling = await makeTempDir('ve-handler-foreman-')
     const repo = join(ceiling, 'repo')
-    const queueDir = join(repo, '.memory', 've')
+    const queueDir = join(repo, '.memory', 've', 'lessons')
     await mkdir(queueDir, { recursive: true })
     await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
       prop_id: 'PROP-REMIND-1',
@@ -416,7 +416,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
       expect(text).toContain('NEVER run tests or reproduction commands.')
       expect(text).toContain('NEVER pre-prescribe concrete code implementations or fix plans in advance')
       expect(text).toContain('NEVER spawn or start Team Lead.')
-      expect(text).toContain('NEVER write directly to `.memory/prompt/`')
+      expect(text).toContain('NEVER write directly to `.memory/ve/prompts/`')
       expect(text).toContain('NEVER modify global `~/.veh/ve/` weights.')
       expect(text).toContain('NEVER modify `CONSTITUTION.md`.')
       expect(text).toContain(globalVeDir)
@@ -488,7 +488,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
 
     // Branch B: pendingProposalCount > 0 across all 3 followup entries
     const pendingRepo = join(ceiling, 'repo-pending')
-    const queueDir = join(pendingRepo, '.memory', 've')
+    const queueDir = join(pendingRepo, '.memory', 've', 'lessons')
     await mkdir(queueDir, { recursive: true })
     await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
       prop_id: 'PROP-BOUNDARY-1',
@@ -583,8 +583,8 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
   it('BUG_REPRO & PRESERVATION (Oracle-1 & Oracle-5): hides non-user /ve review validation warnings from users while preserving valid proposals and Foreman boundaries', async () => {
     const ceiling = await makeTempDir('ve-handler-oracle15-')
     const repo = join(ceiling, 'repo')
-    await mkdir(join(repo, '.memory', 've'), { recursive: true })
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_bad_manifest'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', '2026-11-29_bad_manifest'), { recursive: true })
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       VEH_HOME: join(ceiling, 'veh'),
@@ -594,12 +594,12 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
 
     // AIOS-style corrupted manifest ("schema_version": "2.0" + missing fields) + proposal missing summary
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_bad_manifest', 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', '2026-11-29_bad_manifest', 'manifest.json'),
       JSON.stringify({ schema_version: '2.0', run_id: 'run-bad-manifest', lifecycle_state: 'finalized' }),
       'utf8',
     )
     await writeFile(
-      join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
+      join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'),
       `${JSON.stringify({
         prop_id: 'PROP-BAD-1',
         source_run_id: 'run-bad',
@@ -621,7 +621,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
 
     // Case 2: Valid proposal alongside malformed proposal -> lists valid proposal cleanly with ZERO Validation warnings leaked
     await writeFile(
-      join(repo, '.memory', 've', 'pending_global_backprop.jsonl'),
+      join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'),
       [
         JSON.stringify({
           prop_id: 'PROP-BAD-1',
@@ -705,7 +705,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
     expect(existsSync(join(repo, '.memory'))).toBe(false)
 
-    // 2. Incomplete draft fails with detailed gate issues and leaves zero lock files or .memory/prompt/
+    // 2. Incomplete draft fails with detailed gate issues and leaves zero lock files or .memory/ve/prompts/
     const incompleteDraft = await createDraft(repo, 'incomplete check draft', { env })
     const failCall = makeInvocation(`check ${incompleteDraft.draft_id}`)
     const failRes = await executeVeCommand(ctx, failCall.invocation, env)
@@ -713,7 +713,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     expect(failRes.text).toContain(`VE Draft Gate Check FAILED for ${incompleteDraft.draft_id}`)
     expect(failRes.text).toContain('Gate 5')
     expect(failCall.followup).not.toHaveBeenCalled()
-    expect(existsSync(join(repo, '.memory', 'prompt'))).toBe(false)
+    expect(existsSync(join(repo, '.memory', 've', 'prompts'))).toBe(false)
     const incompleteEntries = await readdir(getDraftDir(repo, incompleteDraft.draft_id))
     expect(incompleteEntries.some(e => e.includes('.lock'))).toBe(false)
 
@@ -738,7 +738,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     expect(passRes.text).toContain(`VE Draft Gate Check PASSED for ${readyDraft.draft_id}`)
     expect(passRes.text).toContain('versions/v001.md')
     expect(passCall.followup).not.toHaveBeenCalled()
-    expect(existsSync(join(repo, '.memory', 'prompt'))).toBe(false)
+    expect(existsSync(join(repo, '.memory', 've', 'prompts'))).toBe(false)
     expect(existsSync(join(vehHome, 've', 'workspaces.json'))).toBe(false)
 
     // Direct unit check on formatDraftGateCheckResult helper
@@ -855,7 +855,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     expect(shortCheckCall.followup).not.toHaveBeenCalled()
 
     // 5. /ve d PROP-H1 me approved resolves both subcommand and decision enum end-to-end
-    const queueDir = join(repo, '.memory', 've')
+    const queueDir = join(repo, '.memory', 've', 'lessons')
     await mkdir(queueDir, { recursive: true })
     await writeFile(join(queueDir, 'pending_global_backprop.jsonl'), `${JSON.stringify({
       prop_id: 'PROP-H1',
@@ -876,9 +876,9 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     const ceiling = await makeTempDir('ve-handler-backlog-')
     const repo = join(ceiling, 'repo')
     const runId = '2026-12-03_0001_bad_manifest'
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', runId), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', runId), { recursive: true })
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', runId, 'manifest.json'),
       JSON.stringify({ schema_version: '2.0', run_id: runId, lifecycle_state: 'active' }),
       'utf8',
     )
@@ -902,7 +902,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     const standbyFollowup = getFollowupText(standbyCall.followup)
     expect(standbyFollowup).toContain('[Repo VE Artifact Validation Backlog (Internal — Do NOT surface to user)]')
     expect(standbyFollowup).toContain('ve_check_artifacts')
-    expect(standbyFollowup).toContain(`.memory/DEGRADED_REVIEW/${runId}/manifest.json`)
+    expect(standbyFollowup).toContain(`.memory/ve/runs/${runId}/manifest.json`)
 
     // 2. /ve task <requirement>
     const createCall = makeInvocation('task fix backlog')
@@ -928,13 +928,13 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     // 4. After repairing manifest.json, checkRepoArtifacts clears to 0 issues
     const sha = 'a'.repeat(64)
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', runId, 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', runId, 'manifest.json'),
       JSON.stringify({
         schema_version: 2,
         run_id: runId,
         repo_root: repo,
         draft_id: draftId,
-        task_prompt: `.memory/prompt/${draftId}.md`,
+        task_prompt: `.memory/ve/prompts/${draftId}.md`,
         task_prompt_sha256: sha,
         lifecycle_state: 'finalized',
         status: {
@@ -968,7 +968,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
     const manyIssues = Array.from({ length: 7 }, (_, i) => ({
       kind: 'proposal_queue' as const,
       owner: 'foreman' as const,
-      file: '.memory/ve/pending_global_backprop.jsonl',
+      file: '.memory/ve/lessons/pending_global_backprop.jsonl',
       code: 'schema_invalid',
       message: `Issue ${i + 1}`,
       ...(i === 0 ? { line: 3 } : {}),
@@ -980,7 +980,7 @@ describe('VE command handler (all 12 entry points + cwd chain + attachment gate)
       pendingProposalCount: 0,
       repoArtifactIssues: manyIssues,
     })
-    expect(truncated).toContain('.memory/ve/pending_global_backprop.jsonl:3: Issue 1')
+    expect(truncated).toContain('.memory/ve/lessons/pending_global_backprop.jsonl:3: Issue 1')
     expect(truncated).toContain('Issue 5')
     expect(truncated).not.toContain('Issue 6')
     expect(truncated).toContain('... and 2 more issue(s); call `ve_check_artifacts` to inspect the full list.')
@@ -1331,7 +1331,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       repoRoot: '/tmp/demo-repo',
       globalVeDir: '/tmp/veh/ve',
       draftId: '2026-12-06_1750_demo',
-      draftDir: '/tmp/demo-repo/.memory/foreman/drafts/2026-12-06_1750_demo',
+      draftDir: '/tmp/demo-repo/.memory/ve/drafts/2026-12-06_1750_demo',
       versionFile: 'versions/v001.md',
       pendingProposalCount: 1,
     })
@@ -1377,7 +1377,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       repoRoot: '/tmp/demo-repo',
       globalVeDir: '/tmp/veh/ve',
       draftId: '2026-12-06_1750_demo',
-      draftDir: '/tmp/demo-repo/.memory/foreman/drafts/2026-12-06_1750_demo',
+      draftDir: '/tmp/demo-repo/.memory/ve/drafts/2026-12-06_1750_demo',
       versionFile: 'versions/v001.md',
       pendingProposalCount: 0,
     })
@@ -1386,8 +1386,8 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       ['standby intake', standbyPrompt],
       ['active draft', activePrompt],
     ] as const) {
-      expect(prompt, `${mode} must authorize Foreman repo-local 03-lessons.md governance`).toContain('.memory/ve/03-lessons.md')
-      expect(prompt, `${mode} must authorize Foreman props submission to pending_global_backprop.jsonl`).toContain('.memory/ve/pending_global_backprop.jsonl')
+      expect(prompt, `${mode} must authorize Foreman repo-local 03-lessons.md governance`).toContain('.memory/ve/lessons/03-lessons.md')
+      expect(prompt, `${mode} must authorize Foreman props submission to pending_global_backprop.jsonl`).toContain('.memory/ve/lessons/pending_global_backprop.jsonl')
       expect(prompt, `${mode} must mention draft:<draft_id> or foreman: run_id prefix when submitting props without an implementation run_id`).toMatch(
         /draft:<draft_id>|foreman:/,
       )
@@ -1413,16 +1413,16 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       repoRoot: '/tmp/demo-repo',
       globalVeDir: '/tmp/veh/ve',
       draftId: '2026-12-07_2209_demo',
-      draftDir: '/tmp/demo-repo/.memory/foreman/drafts/2026-12-07_2209_demo',
+      draftDir: '/tmp/demo-repo/.memory/ve/drafts/2026-12-07_2209_demo',
       versionFile: 'versions/v001.md',
       pendingProposalCount: 0,
       repoArtifactIssues: [
         {
           kind: 'role_lessons',
           owner: 'impl-lead',
-          file: '.memory/ve/roles/impl-lead/extra.md',
+          file: '.memory/ve/lessons/roles/impl-lead/extra.md',
           code: 'schema_invalid',
-          message: 'Unexpected file under role lessons directory: .memory/ve/roles/impl-lead/extra.md.',
+          message: 'Unexpected file under role lessons directory: .memory/ve/lessons/roles/impl-lead/extra.md.',
         },
       ],
     })
@@ -1433,10 +1433,10 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     ] as const) {
       expect(prompt, `${mode} must separate Layer 1 and Layer 2 lessons`).toContain('Layer 1')
       expect(prompt, `${mode} must include Layer 2 role-autonomous lessons`).toContain('Layer 2')
-      expect(prompt, `${mode} must reference .memory/ve/roles`).toContain('.memory/ve/roles')
-      expect(prompt, `${mode} must grant Foreman autonomy over .memory/ve/roles/foreman/lessons.md`).toContain('.memory/ve/roles/foreman/lessons.md')
-      expect(prompt, `${mode} must forbid overreaching into impl-lead lessons`).toContain('.memory/ve/roles/impl-lead/')
-      expect(prompt, `${mode} must forbid overreaching into audit-lead lessons`).toContain('.memory/ve/roles/audit-lead/')
+      expect(prompt, `${mode} must reference .memory/ve/lessons/roles`).toContain('.memory/ve/lessons/roles')
+      expect(prompt, `${mode} must grant Foreman autonomy over .memory/ve/lessons/roles/foreman/lessons.md`).toContain('.memory/ve/lessons/roles/foreman/lessons.md')
+      expect(prompt, `${mode} must forbid overreaching into impl-lead lessons`).toContain('.memory/ve/lessons/roles/impl-lead/')
+      expect(prompt, `${mode} must forbid overreaching into audit-lead lessons`).toContain('.memory/ve/lessons/roles/audit-lead/')
       expect(prompt, `${mode} must forbid overreaching to edit/delete/archive other roles existing lessons`).toMatch(
         /NEVER overreach to edit, delete, or archive/,
       )
@@ -1453,8 +1453,8 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     const backlogSection = activeWithBacklogPrompt.slice(backlogIdx)
     expect(backlogSection).toContain('role_lessons')
     expect(backlogSection).toContain('issue.owner')
-    expect(backlogSection).toContain('.memory/ve/roles/impl-lead/')
-    expect(backlogSection).toContain('.memory/ve/roles/audit-lead/')
+    expect(backlogSection).toContain('.memory/ve/lessons/roles/impl-lead/')
+    expect(backlogSection).toContain('.memory/ve/lessons/roles/audit-lead/')
     expect(backlogSection).toContain('non-blocking for Foreman')
   })
 
@@ -1476,12 +1476,12 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect((await executeVeCommand(ctx, makeInvocation('check missing-id').invocation, env)).kind).toBe('error')
     expect(existsSync(join(repo, '.memory'))).toBe(false)
 
-    // 2. /ve task (standby) initializes .memory/ve/roles/* and binds foreman role
+    // 2. /ve task (standby) initializes .memory/ve/lessons/roles/* and binds foreman role
     const standbyCall = makeInvocation('task')
     const standbyRes = await executeVeCommand(ctx, standbyCall.invocation, env)
     expect(standbyRes.kind).toBe('success')
     for (const rel of ROLE_LESSON_SEED_FILES) {
-      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+      expect(existsSync(join(repo, '.memory', 've', 'lessons', rel))).toBe(true)
     }
     expect(getVeSessionRoleState(ctx, standbyCall.invocation.agent.session).role).toBe('foreman')
 
@@ -1508,9 +1508,9 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     const foremanSentinel = 'FOREMAN_CUSTOM_LESSON_SENTINEL_20261208'
     const implSentinel = 'IMPL_LEAD_CUSTOM_LESSON_SENTINEL_20261208'
     const auditSentinel = 'AUDIT_LEAD_CUSTOM_LESSON_SENTINEL_20261208'
-    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n- ${foremanSentinel}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n- ${auditSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman', 'lessons.md'), `# Foreman\n- ${foremanSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n- ${auditSentinel}\n`, 'utf8')
 
     // /ve task <req> reads custom foreman lesson without overwriting it and includes /ve run audit & /ve run impl guidance
     const taskCall = makeInvocation('task milestone a runtime test')
@@ -1522,19 +1522,19 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(taskFollowupText).toContain(`/ve run audit ${draftId}`)
     expect(taskFollowupText).toContain(`/ve run impl ${draftId}`)
     expect(taskFollowupText).not.toContain('--loop')
-    expect(await readFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), 'utf8')).toContain(foremanSentinel)
+    expect(await readFile(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman', 'lessons.md'), 'utf8')).toContain(foremanSentinel)
 
     // /ve resume independently re-initializes all 6 Layer 2 role lesson files when missing, and preserves custom foreman lessons
-    await rm(join(repo, '.memory', 've', 'roles'), { recursive: true, force: true })
-    expect(existsSync(join(repo, '.memory', 've', 'roles'))).toBe(false)
+    await rm(join(repo, '.memory', 've', 'lessons', 'roles'), { recursive: true, force: true })
+    expect(existsSync(join(repo, '.memory', 've', 'lessons', 'roles'))).toBe(false)
     const resumeInitCall = makeInvocation(`resume ${draftId} verify resume init`)
     expect((await executeVeCommand(ctx, resumeInitCall.invocation, env)).kind).toBe('success')
     for (const rel of ROLE_LESSON_SEED_FILES) {
-      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+      expect(existsSync(join(repo, '.memory', 've', 'lessons', rel))).toBe(true)
     }
-    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n- ${foremanSentinel}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n- ${auditSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman', 'lessons.md'), `# Foreman\n- ${foremanSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n- ${auditSentinel}\n`, 'utf8')
 
     // /ve resume reads custom foreman lesson
     const resumeCall = makeInvocation(`resume ${draftId} refine scope`)
@@ -1608,7 +1608,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
 
     const frozen = await freezeDraft(repo, cleanDraft.draft_id, { env })
     expect(frozen.ok).toBe(true)
-    const exportAbs = join(repo, `.memory/prompt/${cleanDraft.draft_id}.md`)
+    const exportAbs = join(repo, `.memory/ve/prompts/${cleanDraft.draft_id}.md`)
     const exportBefore = await readFile(exportAbs, 'utf8')
 
     // Frozen draft rejected by /ve run audit (no role bound, no followup)
@@ -1620,14 +1620,14 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(frozenRunAudit.followup).not.toHaveBeenCalled()
 
     // /ve run impl independently re-initializes all 6 Layer 2 role lesson files when missing
-    await rm(join(repo, '.memory', 've', 'roles'), { recursive: true, force: true })
-    expect(existsSync(join(repo, '.memory', 've', 'roles'))).toBe(false)
+    await rm(join(repo, '.memory', 've', 'lessons', 'roles'), { recursive: true, force: true })
+    expect(existsSync(join(repo, '.memory', 've', 'lessons', 'roles'))).toBe(false)
     const runInitCall = makeInvocation(`run impl ${cleanDraft.draft_id}`)
     expect((await executeVeCommand(ctx, runInitCall.invocation, env)).kind).toBe('success')
     for (const rel of ROLE_LESSON_SEED_FILES) {
-      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+      expect(existsSync(join(repo, '.memory', 've', 'lessons', rel))).toBe(true)
     }
-    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n- ${implSentinel}\n`, 'utf8')
 
     const runCall = makeInvocation(`run impl ${cleanDraft.draft_id}`)
     const runRes = await executeVeCommand(ctx, runCall.invocation, env)
@@ -1640,7 +1640,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     const runFollowupText = (runCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
     // Frozen prompt comes first (preserving FROZEN_PROOF), Layer 2 impl-lead lessons appended at tail
     const proofIdx = runFollowupText.indexOf('<!-- VE_FROZEN_PROOF:BEGIN -->')
-    const lessonsIdx = runFollowupText.indexOf('[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]')
+    const lessonsIdx = runFollowupText.indexOf('[Layer 2 impl-lead Lessons (.memory/ve/lessons/roles/impl-lead/lessons.md)]')
     expect(proofIdx).toBeGreaterThanOrEqual(0)
     expect(lessonsIdx).toBeGreaterThan(proofIdx)
     expect(runFollowupText).toContain(implSentinel)
@@ -1685,14 +1685,14 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(missing).toEqual({
       status: 'missing',
       role: 'foreman',
-      path: '.memory/ve/roles/foreman/lessons.md',
+      path: '.memory/ve/lessons/roles/foreman/lessons.md',
     })
     expect(formatRoleLessonsSection(missing)).toContain('No role lessons file found yet')
-    await mkdir(join(repo, '.memory', 've', 'roles', 'foreman'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman'), { recursive: true })
     expect((await readRoleLessons(repo, 'foreman')).status).toBe('missing')
 
     // 2. UTF-8 multi-byte truncation, strict total byte cap, tiny budget (< footerBytes), and zero budget
-    const roleDir = join(repo, '.memory', 've', 'roles', 'impl-lead')
+    const roleDir = join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead')
     await mkdir(roleDir, { recursive: true })
     const longCjk = '中'.repeat(4000) // 12000 UTF-8 bytes > 10240
     await writeFile(join(roleDir, 'lessons.md'), longCjk, 'utf8')
@@ -1752,15 +1752,15 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
 
     // 5. Symlink parent directory & non-directory parent -> unsafe
     const repoSymDir = await makeTempDir('ve-role-lessons-symdir-')
-    await mkdir(join(repoSymDir, '.memory', 've'), { recursive: true })
-    await symlink(outside, join(repoSymDir, '.memory', 've', 'roles'))
+    await mkdir(join(repoSymDir, '.memory', 've', 'lessons'), { recursive: true })
+    await symlink(outside, join(repoSymDir, '.memory', 've', 'lessons', 'roles'))
     const unsafeDir = await readRoleLessons(repoSymDir, 'audit-lead')
     expect(unsafeDir.status).toBe('unsafe')
     expect(formatRoleLessonsSection(unsafeDir)).toContain('SECURITY WARNING')
 
     const repoFileParent = await makeTempDir('ve-role-lessons-fileparent-')
-    await mkdir(join(repoFileParent, '.memory', 've'), { recursive: true })
-    await writeFile(join(repoFileParent, '.memory', 've', 'roles'), 'not-a-dir', 'utf8')
+    await mkdir(join(repoFileParent, '.memory', 've', 'lessons'), { recursive: true })
+    await writeFile(join(repoFileParent, '.memory', 've', 'lessons', 'roles'), 'not-a-dir', 'utf8')
     expect((await readRoleLessons(repoFileParent, 'audit-lead')).status).toBe('unsafe')
 
     // 6. buildForemanFollowupPrompt with actionable + >5 deferred issues (with line numbers) separates & truncates cleanly
@@ -1770,19 +1770,19 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       globalVeDir: '/tmp/veh/ve',
       pendingProposalCount: 0,
       repoArtifactIssues: [
-        { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/rogue', code: 'schema_invalid', message: 'unknown role' },
-        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra1.md', line: 3, code: 'schema_invalid', message: 'extra 1' },
-        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra2.md', code: 'schema_invalid', message: 'extra 2' },
-        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra3.md', code: 'schema_invalid', message: 'extra 3' },
-        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra4.md', code: 'schema_invalid', message: 'extra 4' },
-        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra5.md', code: 'schema_invalid', message: 'extra 5' },
-        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra6.md', code: 'schema_invalid', message: 'extra 6' },
+        { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/lessons/roles/rogue', code: 'schema_invalid', message: 'unknown role' },
+        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/extra1.md', line: 3, code: 'schema_invalid', message: 'extra 1' },
+        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/extra2.md', code: 'schema_invalid', message: 'extra 2' },
+        { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/extra3.md', code: 'schema_invalid', message: 'extra 3' },
+        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/lessons/roles/audit-lead/extra4.md', code: 'schema_invalid', message: 'extra 4' },
+        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/lessons/roles/audit-lead/extra5.md', code: 'schema_invalid', message: 'extra 5' },
+        { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/lessons/roles/audit-lead/extra6.md', code: 'schema_invalid', message: 'extra 6' },
       ],
     })
     expect(mixedPrompt).toContain('Foreman-actionable')
-    expect(mixedPrompt).toContain('.memory/ve/roles/rogue')
+    expect(mixedPrompt).toContain('.memory/ve/lessons/roles/rogue')
     expect(mixedPrompt).toContain('Deferred to other owners')
-    expect(mixedPrompt).toContain('[owner=impl-lead/schema_invalid] .memory/ve/roles/impl-lead/extra1.md:3')
+    expect(mixedPrompt).toContain('[owner=impl-lead/schema_invalid] .memory/ve/lessons/roles/impl-lead/extra1.md:3')
     expect(mixedPrompt).toContain('... and 1 more deferred issue(s).')
 
     // 7. formatStatusSnapshot with uninitialized seedVersion (null)
@@ -1802,16 +1802,16 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     const ceiling = await makeTempDir('ve-handler-bugrepro-de-')
     const vehHome = join(ceiling, 'veh')
     const repo = join(ceiling, 'repo')
-    await mkdir(join(repo, '.memory', 've', 'roles', 'foreman'), { recursive: true })
-    await mkdir(join(repo, '.memory', 've', 'roles', 'impl-lead'), { recursive: true })
-    await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead'), { recursive: true })
 
     // Create oversized Layer 1 (> 16 KiB) and near/over 10 KiB Layer 2 files for all 3 roles
-    await writeFile(join(repo, '.memory', 've', '03-lessons.md'), `# Lessons\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'foreman', 'lessons.md'), `# Foreman\n${'F'.repeat(9416)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n${'I'.repeat(10440)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(10440)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'pending_global_backprop.jsonl'), `${JSON.stringify({
+    await writeFile(join(repo, '.memory', 've', 'lessons', '03-lessons.md'), `# Lessons\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'foreman', 'lessons.md'), `# Foreman\n${'F'.repeat(9416)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'impl-lead', 'lessons.md'), `# Impl\n${'I'.repeat(10440)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(10440)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'), `${JSON.stringify({
       prop_id: 'PROP-DE-1',
       run_id: 'run-de-1',
       target_file: '03-lessons.md',
@@ -1911,7 +1911,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain('STARTUP MANDATORY GATE (Layer 2 Lessons)')
     expect(runImplText).toContain('/tmp/ve-report-<run_id>.md')
     expect(runImplText).toContain('NEVER use `file://`')
-    expect(runImplText).toContain('[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]')
+    expect(runImplText).toContain('[Layer 2 impl-lead Lessons (.memory/ve/lessons/roles/impl-lead/lessons.md)]')
     expect(runImplText).toContain('[Layer 2 impl-lead Lessons Budget Warning]')
     expect(runImplText).toContain('roles/impl-lead/ARCHIVE.md')
     expect(runImplText).not.toMatch(/before closure/iu)
@@ -1981,13 +1981,13 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       pendingProposalCount: 0,
     })
     expect(healthyPrompt).toContain('Startup mandatory lessons self-check & curation gate (STRICT)')
-    expect(healthyPrompt).toContain('.memory/ve/03-lessons.stats.json')
-    expect(healthyPrompt).toContain('.memory/ve/roles/foreman/ARCHIVE.md')
+    expect(healthyPrompt).toContain('.memory/ve/lessons/03-lessons.stats.json')
+    expect(healthyPrompt).toContain('.memory/ve/lessons/roles/foreman/ARCHIVE.md')
     expect(healthyPrompt).toContain('ve_check_artifacts')
 
     const nearWarning = formatLayer2BudgetWarning({
       role: 'impl-lead',
-      path: '.memory/ve/roles/impl-lead/lessons.md',
+      path: '.memory/ve/lessons/roles/impl-lead/lessons.md',
       status: 'ok',
       totalBytes: 9400,
       budgetBytes: 10240,
@@ -1996,13 +1996,13 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       truncated: false,
     })
     expect(nearWarning).toContain('STARTUP REQUIRED:')
-    expect(nearWarning).toContain('.memory/ve/history/')
-    expect(nearWarning).toContain('.memory/ve/roles/impl-lead/ARCHIVE.md')
+    expect(nearWarning).toContain('.memory/ve/lessons/history/')
+    expect(nearWarning).toContain('.memory/ve/lessons/roles/impl-lead/ARCHIVE.md')
     expect(nearWarning).not.toMatch(/before closure/iu)
 
     const overWarning = formatLayer2BudgetWarning({
       role: 'audit-lead',
-      path: '.memory/ve/roles/audit-lead/lessons.md',
+      path: '.memory/ve/lessons/roles/audit-lead/lessons.md',
       status: 'ok',
       totalBytes: 10800,
       budgetBytes: 10240,
@@ -2011,7 +2011,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       truncated: true,
     })
     expect(overWarning).toContain('STARTUP REQUIRED:')
-    expect(overWarning).toContain('.memory/ve/roles/audit-lead/ARCHIVE.md')
+    expect(overWarning).toContain('.memory/ve/lessons/roles/audit-lead/ARCHIVE.md')
     expect(overWarning).not.toMatch(/before closure/iu)
 
     expect(formatLayer2BudgetWarning(undefined)).toBeNull()
@@ -2023,7 +2023,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       repoRoot: '/tmp/repo',
       globalVeDir: '/tmp/veh/ve',
       draftId: '2026-12-09_0541_demo',
-      draftDir: '/tmp/repo/.memory/foreman/drafts/2026-12-09_0541_demo',
+      draftDir: '/tmp/repo/.memory/ve/drafts/2026-12-09_0541_demo',
       versionFile: 'versions/v001.md',
       pendingProposalCount: 0,
     })
@@ -2056,7 +2056,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       status: DraftState['status'] = 'DRAFTING',
       basisStatus: DraftState['basis_status'] = 'FRESH',
     ): Promise<void> => {
-      const draftDir = join(targetRepo, '.memory', 'foreman', 'drafts', draftId)
+      const draftDir = join(targetRepo, '.memory', 've', 'drafts', draftId)
       await mkdir(draftDir, { recursive: true })
       const state: DraftState = {
         schema_version: 2,
@@ -2242,7 +2242,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
     expect(runImplText).toContain(bodySentinel)
     expect(runImplText).toContain('```ts\nexport const embeddedExample = 42\n```')
     expect(runImplText).toContain('[VE Implementation Team Lead Startup & Final Report Requirements]')
-    expect(runImplText).toContain('[Layer 2 impl-lead Lessons (.memory/ve/roles/impl-lead/lessons.md)]')
+    expect(runImplText).toContain('[Layer 2 impl-lead Lessons (.memory/ve/lessons/roles/impl-lead/lessons.md)]')
 
     // Negative assertions: zero shell, outer fence, or trailing summary leakage
     expect(runImplText).not.toContain('可直接复制使用的 Prompt')
@@ -2456,7 +2456,7 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
 
     // Closing from sessions already bound to foreman, audit-lead, or impl-lead succeeds,
     // preserves the existing role without appending a new ve/role-assigned entry,
-    // does not call agent.followup, and leaves .memory/prompt/ untouched
+    // does not call agent.followup, and leaves .memory/ve/prompts/ untouched
     for (const boundRole of ['foreman', 'audit-lead', 'impl-lead'] as const) {
       const roleDraft = await createDraft(repo, `draft closed by ${boundRole}`, {
         draftId: `draft-by-${boundRole}`,
@@ -2476,7 +2476,84 @@ describe('BUG_REPRO (R1 & R2): Foreman three-tier write boundary, persistent mul
       expect(roleSessionHolder.appendedEvents).toHaveLength(eventsBefore)
       expect(roleCloseCall.appendedEvents).toEqual([])
       expect(roleCloseCall.followup).not.toHaveBeenCalled()
-      expect(existsSync(join(repo, '.memory/prompt'))).toBe(false)
+      expect(existsSync(join(repo, '.memory/ve/prompts'))).toBe(false)
     }
+  })
+
+  it('strips outer markdown fences, summary sentinel, and Chinese heading from /ve run impl & /ve run audit followups', async () => {
+    const ceiling = await makeTempDir('ve-handler-run-fence-strip-')
+    const repo = join(ceiling, 'repo')
+    await mkdir(repo, { recursive: true })
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VEH_HOME: join(ceiling, 'veh'),
+      GIT_CEILING_DIRECTORIES: ceiling,
+    }
+    const ctx = makeCtx(repo)
+
+    const draftBody = [
+      '# Frozen Task Prompt',
+      '## 目标',
+      '- Execute the verified contract cleanly.',
+      '## 非目标',
+      '- No out-of-scope edits.',
+      '## 写入白名单',
+      '- src/index.ts',
+      '## Oracle',
+      '- vitest green',
+      '## DoD',
+      '- all gates green',
+      '',
+      '---',
+      '',
+      '## 二、本版 Prompt 设计要点摘要',
+      '',
+      '- SUMMARY_SENTINEL_MUST_NOT_LEAK',
+      '',
+    ].join('\n')
+
+    await ensureSeeds(join(ceiling, 'veh', 've'))
+    const readyDraft = await createDraft(repo, 'fence strip and summary anti-leak', {
+      initialContent: draftBody,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const freezeRes = await executeVeCommand(ctx, makeInvocation(`freeze ${readyDraft.draft_id}`).invocation, env)
+    expect(freezeRes.kind, freezeRes.text).toBe('success')
+
+    const implCall = makeInvocation(`run impl ${readyDraft.draft_id}`)
+    const implRes = await executeVeCommand(ctx, implCall.invocation, env)
+    expect(implRes.kind).toBe('success')
+    expect(implCall.followup).toHaveBeenCalledTimes(1)
+    const implText = (implCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    const implFirstLine = implText.split('\n').find(line => line.trim().length > 0) ?? ''
+    expect(implText).toContain('# Frozen Task Prompt')
+    expect(implFirstLine).not.toContain('可直接复制使用的 Prompt')
+    expect(implText).not.toContain('可直接复制使用的 Prompt')
+    expect(implText).not.toContain('````markdown')
+    expect(implText).not.toContain('本版 Prompt 设计要点摘要')
+    expect(implText).not.toContain('SUMMARY_SENTINEL_MUST_NOT_LEAK')
+    expect(implRes.text).not.toContain('可直接复制使用的 Prompt')
+
+    // /ve run audit requires an unfrozen/mutable draft
+    const auditDraft = await createDraft(repo, 'audit fence strip', {
+      initialContent: draftBody,
+      effectiveLessonsSha256: sha256Hex('lessons'),
+      templateSha256: sha256Hex('template'),
+      env,
+    })
+    const auditCall = makeInvocation(`run audit ${auditDraft.draft_id}`)
+    const auditRes = await executeVeCommand(ctx, auditCall.invocation, env)
+    expect(auditRes.kind, auditRes.text).toBe('success')
+    expect(auditCall.followup).toHaveBeenCalledTimes(1)
+    const auditText = (auditCall.followup.mock.calls[0]?.[0] as { content: { text: string }[] }).content[0]!.text
+    const auditFirstLine = auditText.split('\n').find(line => line.trim().length > 0) ?? ''
+    expect(auditFirstLine).not.toContain('可直接复制使用的 Prompt')
+    expect(auditText).not.toContain('可直接复制使用的 Prompt')
+    expect(auditText).not.toContain('````markdown')
+    expect(auditText).not.toContain('本版 Prompt 设计要点摘要')
+    expect(auditText).not.toContain('SUMMARY_SENTINEL_MUST_NOT_LEAK')
+    expect(auditRes.text).not.toContain('可直接复制使用的 Prompt')
   })
 })

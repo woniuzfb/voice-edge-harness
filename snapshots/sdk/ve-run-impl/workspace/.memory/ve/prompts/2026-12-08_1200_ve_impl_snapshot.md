@@ -5,7 +5,7 @@
 > **FROZEN_PROOF**
 > - `draft_id`: `2026-12-08_1200_ve_impl_snapshot`
 > - `task_slug`: `ve_impl_snapshot`
-> - `final_prompt_path`: `.memory/prompt/2026-12-08_1200_ve_impl_snapshot.md`
+> - `final_prompt_path`: `.memory/ve/prompts/2026-12-08_1200_ve_impl_snapshot.md`
 > - `final_prompt_sha256`: `9999753071a0a9e32d5d1bebc2bb6a91cb464dde7cc09f454947939c06428797`
 > - `frozen_at`: `2026-12-08T12:00:00.000Z`
 <!-- VE_FROZEN_PROOF:END -->

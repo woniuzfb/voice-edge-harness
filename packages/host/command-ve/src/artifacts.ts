@@ -30,6 +30,24 @@ import {
   scanRoleLessonsMarkdown,
 } from './seeds.ts'
 import { validateManifestTransition } from './state-machine.ts'
+import {
+  VE_DRAFTS_DIR_SEGMENTS,
+  VE_LESSONS_DIR_SEGMENTS,
+  VE_LESSONS_ROLES_DIR_SEGMENTS,
+  VE_ROOT_SEGMENTS,
+  VE_RUNS_DIR_SEGMENTS,
+  veDraftReviewsDirRel,
+  veDraftStateRel,
+  veDraftsDirRel,
+  veLessonsDirRel,
+  vePendingProposalsRel,
+  veRoleLessonsDirRel,
+  veRunDirRel,
+  veRunManifestRel,
+  veRunReportRel,
+  veRunsDirRel,
+  veSharedLessonsStatsRel,
+} from './ve-paths.ts'
 import type {
   ArtifactIssuesPartition,
   ArtifactOwnerRole,
@@ -178,11 +196,6 @@ function extractAttemptInputs(
     result.push(item)
   }
   return result
-}
-
-async function hasMisplacedReportManifest(resolvedRepoRoot: string, runId: string): Promise<boolean> {
-  const misplaced = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'report', runId], 'manifest.json')
-  return misplaced.kind === 'ok' && misplaced.stats.isFile()
 }
 
 const DOC_EXEMPTION_PHASES: ReadonlySet<DualReviewPhase> = new Set([
@@ -380,13 +393,12 @@ async function verifySubstantiveReportFile(
   const lexical = normalizeStrictRepoRelPath(relPath)
   if (!lexical.ok) return { ok: false, kind: 'missing_or_invalid', reason: lexical.reason }
 
-  const reportPrefix = `.memory/report/${runId}/`
-  const degradedPrefix = `.memory/DEGRADED_REVIEW/${runId}/`
-  if (!lexical.normalized.startsWith(reportPrefix) && !lexical.normalized.startsWith(degradedPrefix)) {
+  const runPrefix = `${veRunDirRel(runId)}/`
+  if (!lexical.normalized.startsWith(runPrefix)) {
     return {
       ok: false,
       kind: 'missing_or_invalid',
-      reason: `Path "${relPath}" must stay strictly inside ${reportPrefix} or ${degradedPrefix}.`,
+      reason: `Path "${relPath}" must stay strictly inside ${runPrefix}.`,
     }
   }
 
@@ -524,18 +536,18 @@ async function validateSubagentFailureGuardArtifacts(
 
   const progressFile = await inspectMemoryPath(
     resolvedRepoRoot,
-    ['.memory', 'report', runId],
+    [...VE_RUNS_DIR_SEGMENTS, runId],
     SUBAGENT_HALT_PROGRESS_FILE,
   )
   if (
     !reportUnsafeMemoryPath(progressFile, 'subagent halt progress artifact', reportedUnsafePaths, issues)
     && progressFile.kind === 'ok'
   ) {
-    haltSignals.push(`.memory/report/${runId}/${SUBAGENT_HALT_PROGRESS_FILE}`)
+    haltSignals.push(veRunReportRel(runId, SUBAGENT_HALT_PROGRESS_FILE))
   }
 
   for (const spec of CANONICAL_REPORT_SPECS) {
-    const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'report', runId], spec.fileName)
+    const inspected = await inspectMemoryPath(resolvedRepoRoot, [...VE_RUNS_DIR_SEGMENTS, runId], spec.fileName)
     inspectedCanonicalReports.set(spec.fileName, inspected)
     if (reportUnsafeMemoryPath(inspected, `canonical report "${spec.fileName}"`, reportedUnsafePaths, issues)) {
       continue
@@ -543,7 +555,7 @@ async function validateSubagentFailureGuardArtifacts(
     if (inspected.kind !== 'ok') continue
     const readResult = await readBoundedMemoryFileUtf8(inspected.absPath, MAX_REPORT_READ_BYTES)
     if (!readResult.ok) {
-      const reportRelPath = `.memory/report/${runId}/${spec.fileName}`
+      const reportRelPath = veRunReportRel(runId, spec.fileName)
       if (!reportedUnsafePaths.has(reportRelPath)) {
         reportedUnsafePaths.add(reportRelPath)
         issues.push({
@@ -558,7 +570,7 @@ async function validateSubagentFailureGuardArtifacts(
       continue
     }
     if (hasStandaloneSubagentHaltMarker(readResult.content)) {
-      haltSignals.push(`.memory/report/${runId}/${spec.fileName} (standalone VE_SUBAGENT_HALT:TRIPPED marker)`)
+      haltSignals.push(`${veRunReportRel(runId, spec.fileName)} (standalone VE_SUBAGENT_HALT:TRIPPED marker)`)
     }
   }
 
@@ -625,7 +637,7 @@ async function validateSubagentFailureGuardArtifacts(
         owner: 'impl-lead',
         file: relManifestPath,
         code: 'subagent_failure_halt_forged_report',
-        message: `${relManifestPath}: canonical report ".memory/report/${runId}/${spec.fileName}" (stage "${spec.stage}") exists past halted_at_stage "${guard.halted_at_stage}" while subagent_failure_guard is tripped.`,
+        message: `${relManifestPath}: canonical report "${veRunReportRel(runId, spec.fileName)}" (stage "${spec.stage}") exists past halted_at_stage "${guard.halted_at_stage}" while subagent_failure_guard is tripped.`,
         hint: ARTIFACT_SHARED_HINTS.subagentFailureHaltForgedReport,
       })
     }
@@ -653,7 +665,7 @@ async function inferActiveTargetStage(
     if (!spec.downstreamForActiveInference) continue
     const idx = STAGE_INDEX_MAP.get(spec.stage) ?? -1
     if (haltedIdx !== -1 && idx >= haltedIdx) continue
-    const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'report', runId], spec.fileName)
+    const inspected = await inspectMemoryPath(resolvedRepoRoot, [...VE_RUNS_DIR_SEGMENTS, runId], spec.fileName)
     if (inspected.kind === 'ok' && inspected.stats.isFile()) {
       if (idx > maxStageIdx) maxStageIdx = idx
     }
@@ -793,12 +805,11 @@ async function verifyScopedMemoryFile(
   const lexical = normalizeStrictRepoRelPath(relPath)
   if (!lexical.ok) return lexical
 
-  const reportPrefix = `.memory/report/${runId}/`
-  const degradedPrefix = `.memory/DEGRADED_REVIEW/${runId}/`
-  if (!lexical.normalized.startsWith(reportPrefix) && !lexical.normalized.startsWith(degradedPrefix)) {
+  const runPrefix = `${veRunDirRel(runId)}/`
+  if (!lexical.normalized.startsWith(runPrefix)) {
     return {
       ok: false,
-      reason: `Path "${relPath}" must stay strictly inside ${reportPrefix} or ${degradedPrefix}.`,
+      reason: `Path "${relPath}" must stay strictly inside ${runPrefix}.`,
     }
   }
 
@@ -1318,7 +1329,7 @@ async function validateManifestDualReviewsAndStageGates(
           file: relManifestPath,
           code: 'stage_gate_defects_open',
           message: `${relManifestPath}: stage "${stageId}" final round "${dr.review_round_id}" (round ${dr.round}) for phase "${phase}" has non-zero defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}).`,
-          hint: `Resolve all P0/P1/P2 findings and record a clean 0/0/0 final dual-review round for "${phase}".`,
+          hint: `Resolve all P0/P1/P2 findings and record a final dual-review round with zero open defects for "${phase}".`,
         })
       }
       if (stageGate !== undefined && !stageGate.dual_review_ids.includes(dr.review_round_id)) {
@@ -1434,7 +1445,7 @@ async function validateManifestDualReviewsAndStageGates(
             file: relManifestPath,
             code: 'stage_gate_defects_open',
             message: `${relManifestPath}: stage "${stageId}" final round "${dr.review_round_id}" (${formatRoundLabel(batch, dr.round)}) for phase "${phase}" has non-zero defects (p0=${dr.p0_count}, p1=${dr.p1_count}, p2=${dr.p2_count}).`,
-            hint: `Resolve all P0/P1/P2 findings and record a clean 0/0/0 final dual-review round for "${phase}"${parenBatchSuffix}.`,
+            hint: `Resolve all P0/P1/P2 findings and record a final dual-review round with zero open defects for "${phase}"${parenBatchSuffix}.`,
           })
         }
         const initialTotal = (dr.initial_p0_count ?? 0) + (dr.initial_p1_count ?? 0) + (dr.initial_p2_count ?? 0)
@@ -1446,7 +1457,7 @@ async function validateManifestDualReviewsAndStageGates(
             file: relManifestPath,
             code: 'stage_gate_dual_review_invalid',
             message: `${relManifestPath}: ${stageId} final dual-review round "${dr.review_round_id}" (${formatRoundLabel(batch, dr.round)}) triggered code changes or detected initial defects (triggered_code_change=${String(dr.triggered_code_change ?? false)}, initial_defects=${initialTotal}) and cannot serve as a clean convergence round.`,
-            hint: `After fixing defects and passing original-2-reviewer re-review, dispatch two new mutually disjoint blind reviewers with zero prior-findings context (round ${dr.round + 1}, <= ${maxRounds})${withinBatchSuffix} until a round passes cleanly with 0/0/0 and triggered_code_change: false (or close on terminal round ${maxRounds} after original-2-reviewer re-review confirms 0/0/0 closure).`,
+            hint: `After fixing defects and passing original-2-reviewer re-review, dispatch two new mutually disjoint blind reviewers with zero prior-findings context (round ${dr.round + 1}, <= ${maxRounds})${withinBatchSuffix} until an initial review finds no defects with triggered_code_change: false (or close on terminal round ${maxRounds} after original-2-reviewer re-review confirms all fixes are closed).`,
           })
         }
       }
@@ -1519,16 +1530,16 @@ async function validateManifestDualReviewsAndStageGates(
 
     switch (stageId) {
       case 'stage_0': {
-        await requireScopedFile('stage_0', `.memory/DEGRADED_REVIEW/${runId}/task_contract.frozen.md`)
-        await requireScopedFile('stage_0', `.memory/DEGRADED_REVIEW/${runId}/compare_protocol.frozen.md`)
-        await requireScopedFile('stage_0', `.memory/report/${runId}/00_workflow_patch.md`)
+        await requireScopedFile('stage_0', veRunReportRel(runId, 'task_contract.frozen.md'))
+        await requireScopedFile('stage_0', veRunReportRel(runId, 'compare_protocol.frozen.md'))
+        await requireScopedFile('stage_0', veRunReportRel(runId, '00_workflow_patch.md'))
         requireStagePassedRecord('stage_0')
         return
       }
 
       case 'stage_1_milestone_a': {
         await enforceStage('stage_0')
-        await requireSubstantiveReport('stage_1_milestone_a', `.memory/report/${runId}/01_milestone_a_design.md`, 400)
+        await requireSubstantiveReport('stage_1_milestone_a', veRunReportRel(runId, '01_milestone_a_design.md'), 400)
         const milestoneARounds = dualReviews.filter(dr => dr.phase === 'milestone_a')
         const finalRounds = requireFinalRoundDualReview(
           'stage_1_milestone_a',
@@ -1629,7 +1640,7 @@ async function validateManifestDualReviewsAndStageGates(
 
       case 'stage_3_pre_pass': {
         await enforceStage('stage_2_milestone_b')
-        await requireSubstantiveReport('stage_3_pre_pass', `.memory/report/${runId}/02_team_pre_pass.md`, 300)
+        await requireSubstantiveReport('stage_3_pre_pass', veRunReportRel(runId, '02_team_pre_pass.md'), 300)
         const hasCandidateA = manifest.attempts.some(att => isPlainRecord(att) && att.candidate === 'A')
         if (!hasCandidateA) {
           issues.push({
@@ -1671,7 +1682,7 @@ async function validateManifestDualReviewsAndStageGates(
             hint: 'Complete Stage 4 A/B comparison (or record DEGRADED_FAILED / DEGRADED_PROTOCOL_VIOLATION) before passing stage_4_compare.',
           })
         } else if (cmpStatus !== 'DEGRADED_FAILED' && cmpStatus !== 'DEGRADED_PROTOCOL_VIOLATION') {
-          await requireSubstantiveReport('stage_4_compare', `.memory/report/${runId}/04_compare_team_vs_degraded.md`, 200)
+          await requireSubstantiveReport('stage_4_compare', veRunReportRel(runId, '04_compare_team_vs_degraded.md'), 200)
           if (manifest.comparisons.length === 0) {
             issues.push({
               kind: 'run_manifest',
@@ -1739,14 +1750,14 @@ async function validateManifestDualReviewsAndStageGates(
 
         if (outcome === 'BLOCKED' || outcome === 'TEAM_MODE_REQUIRED') {
           for (const forbiddenReport of ['03_team_final_pass.md', '05_fusion_c_pass.md'] as const) {
-            const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'report', runId], forbiddenReport)
+            const inspected = await inspectMemoryPath(resolvedRepoRoot, [...VE_RUNS_DIR_SEGMENTS, runId], forbiddenReport)
             if (inspected.kind === 'ok' && inspected.stats.isFile()) {
               issues.push({
                 kind: 'run_manifest',
                 owner: 'impl-lead',
                 file: relManifestPath,
                 code: 'stage_gate_forbidden_artifact_for_outcome',
-                message: `${relManifestPath}: terminal outcome "${outcome}" forbids pass report ".memory/report/${runId}/${forbiddenReport}".`,
+                message: `${relManifestPath}: terminal outcome "${outcome}" forbids pass report "${veRunReportRel(runId, forbiddenReport)}".`,
                 hint: ARTIFACT_SHARED_HINTS.stageGateForbiddenArtifactForOutcome,
               })
             }
@@ -1767,7 +1778,7 @@ async function validateManifestDualReviewsAndStageGates(
           if (FUSION_C_OUTCOMES.has(outcome)) {
             await requireSubstantiveReport(
               'stage_6_finalize',
-              `.memory/report/${runId}/05_fusion_c_pass.md`,
+              veRunReportRel(runId, '05_fusion_c_pass.md'),
               200,
               'stage_gate_missing_required_artifact',
               ARTIFACT_SHARED_HINTS.stageGateMissingRequiredArtifact,
@@ -1775,13 +1786,13 @@ async function validateManifestDualReviewsAndStageGates(
           } else {
             await requireSubstantiveReport(
               'stage_6_finalize',
-              `.memory/report/${runId}/03_team_final_pass.md`,
+              veRunReportRel(runId, '03_team_final_pass.md'),
               200,
               'stage_gate_missing_required_artifact',
               ARTIFACT_SHARED_HINTS.stageGateMissingRequiredArtifact,
             )
           }
-          await requireSubstantiveReport('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`, 200)
+          await requireSubstantiveReport('stage_6_finalize', veRunReportRel(runId, '06_finalize.md'), 200)
           requireStagePassedRecord('stage_6_finalize')
           return
         }
@@ -1795,7 +1806,7 @@ async function validateManifestDualReviewsAndStageGates(
             await enforceStage('stage_5_rework')
           }
           enforceStrictReworkForFinalize()
-          await requireSubstantiveReport('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`, 200)
+          await requireSubstantiveReport('stage_6_finalize', veRunReportRel(runId, '06_finalize.md'), 200)
           return
         }
 
@@ -1836,7 +1847,7 @@ async function validateManifestDualReviewsAndStageGates(
             }
           }
         }
-        await requireSubstantiveReport('stage_6_finalize', `.memory/report/${runId}/06_finalize.md`, 200)
+        await requireSubstantiveReport('stage_6_finalize', veRunReportRel(runId, '06_finalize.md'), 200)
       }
     }
   }
@@ -1851,23 +1862,17 @@ async function validateRunDirectory(
   requestedStage?: WorkflowStageId,
   options?: { readonly skipFinalized?: boolean },
 ): Promise<number> {
-  const relManifestPath = `.memory/DEGRADED_REVIEW/${runId}/manifest.json`
-  const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'DEGRADED_REVIEW', runId], 'manifest.json')
+  const relManifestPath = veRunManifestRel(runId)
+  const inspected = await inspectMemoryPath(resolvedRepoRoot, [...VE_RUNS_DIR_SEGMENTS, runId], 'manifest.json')
 
   if (inspected.kind === 'missing') {
-    const misplaced = await hasMisplacedReportManifest(resolvedRepoRoot, runId)
-    const misplacedPath = `.memory/report/${runId}/manifest.json`
     issues.push({
       kind: 'run_manifest',
       owner: 'impl-lead',
       file: relManifestPath,
       code: 'manifest_missing',
-      message: misplaced
-        ? `manifest.json is missing at ${relManifestPath} (found misplaced file at ${misplacedPath}).`
-        : `manifest.json is missing at ${relManifestPath}.`,
-      hint: misplaced
-        ? `Move ${misplacedPath} to ${relManifestPath}, fix any Schema v2 violations (integer schema_version=2, nested status object), and re-run ve_check_artifacts.`
-        : ARTIFACT_SHARED_HINTS.manifestMissingClean,
+      message: `manifest.json is missing at ${relManifestPath}.`,
+      hint: ARTIFACT_SHARED_HINTS.manifestMissingClean,
     })
     return 1
   }
@@ -1975,8 +1980,8 @@ async function checkProposalQueue(
   resolvedRepoRoot: string,
   issues: ArtifactValidationIssue[],
 ): Promise<number> {
-  const relPath = '.memory/ve/pending_global_backprop.jsonl'
-  const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 've'], 'pending_global_backprop.jsonl')
+  const relPath = vePendingProposalsRel()
+  const inspected = await inspectMemoryPath(resolvedRepoRoot, VE_LESSONS_DIR_SEGMENTS, 'pending_global_backprop.jsonl')
   if (inspected.kind === 'missing') return 0
   if (inspected.kind !== 'ok' || !inspected.stats.isFile()) {
     issues.push({
@@ -2043,8 +2048,8 @@ async function checkLessonStats(
   resolvedRepoRoot: string,
   issues: ArtifactValidationIssue[],
 ): Promise<number> {
-  const relPath = '.memory/ve/03-lessons.stats.json'
-  const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 've'], '03-lessons.stats.json')
+  const relPath = veSharedLessonsStatsRel()
+  const inspected = await inspectMemoryPath(resolvedRepoRoot, VE_LESSONS_DIR_SEGMENTS, '03-lessons.stats.json')
   if (inspected.kind === 'missing') return 0
   if (inspected.kind !== 'ok' || !inspected.stats.isFile()) {
     issues.push({
@@ -2095,23 +2100,23 @@ async function checkRepoLessonsArtifacts(
   resolvedRepoRoot: string,
   issues: ArtifactValidationIssue[],
 ): Promise<number> {
-  const veDir = await inspectMemoryPath(resolvedRepoRoot, ['.memory'], 've')
-  if (veDir.kind !== 'ok' || !veDir.stats.isDirectory()) return 0
+  const lessonsDir = await inspectMemoryPath(resolvedRepoRoot, VE_ROOT_SEGMENTS, 'lessons')
+  if (lessonsDir.kind !== 'ok' || !lessonsDir.stats.isDirectory()) return 0
 
   let checked = 0
-  const entries = (await readdir(veDir.absPath)).sort()
+  const entries = (await readdir(lessonsDir.absPath)).sort()
   for (const entry of entries) {
     if (!entry.endsWith('.bak')) continue
     checked += 1
-    const relPath = `.memory/ve/${entry}`
-    const inspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 've'], entry)
+    const relPath = `${veLessonsDirRel()}/${entry}`
+    const inspected = await inspectMemoryPath(resolvedRepoRoot, VE_LESSONS_DIR_SEGMENTS, entry)
     if (inspected.kind === 'symlink') {
       issues.push({
         kind: 'repo_lessons',
         owner: 'foreman',
         file: relPath,
         code: 'path_safety_violation',
-        message: `Stray symlink backup file in .memory/ve/ root is forbidden: ${relPath}.`,
+        message: `Stray symlink backup file in ${veLessonsDirRel()}/ is forbidden: ${relPath}.`,
         hint: ARTIFACT_SHARED_HINTS.strayBackupSymlink,
       })
       continue
@@ -2121,7 +2126,7 @@ async function checkRepoLessonsArtifacts(
       owner: 'foreman',
       file: relPath,
       code: 'stray_backup_file',
-      message: `Stray .bak file detected in .memory/ve/ root: ${relPath}.`,
+      message: `Stray .bak file detected in ${veLessonsDirRel()}/: ${relPath}.`,
       hint: ARTIFACT_SHARED_HINTS.strayBackupFile,
     })
   }
@@ -2132,10 +2137,10 @@ async function checkRoleLessons(
   resolvedRepoRoot: string,
   issues: ArtifactValidationIssue[],
 ): Promise<number> {
-  const veDir = await inspectMemoryPath(resolvedRepoRoot, ['.memory'], 've')
-  if (veDir.kind !== 'ok' || !veDir.stats.isDirectory()) return 0
+  const lessonsDir = await inspectMemoryPath(resolvedRepoRoot, VE_ROOT_SEGMENTS, 'lessons')
+  if (lessonsDir.kind !== 'ok' || !lessonsDir.stats.isDirectory()) return 0
 
-  const rolesDir = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 've'], 'roles')
+  const rolesDir = await inspectMemoryPath(resolvedRepoRoot, VE_LESSONS_DIR_SEGMENTS, 'roles')
   if (rolesDir.kind === 'missing') return 0
   if (rolesDir.kind !== 'ok' || !rolesDir.stats.isDirectory()) {
     issues.push({
@@ -2143,8 +2148,8 @@ async function checkRoleLessons(
       owner: 'foreman',
       file: rolesDir.relPath,
       code: 'path_safety_violation',
-      message: 'Unsafe or non-directory path at .memory/ve/roles.',
-      hint: 'Ensure .memory/ve/roles is a real directory inside the repository.',
+      message: `Unsafe or non-directory path at ${veLessonsDirRel()}/roles.`,
+      hint: `Ensure ${veLessonsDirRel()}/roles is a real directory inside the repository.`,
     })
     return 1
   }
@@ -2152,7 +2157,7 @@ async function checkRoleLessons(
   let checked = 0
   const roleEntries = (await readdir(rolesDir.absPath)).sort()
   for (const entry of roleEntries) {
-    const entryInspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 've', 'roles'], entry)
+    const entryInspected = await inspectMemoryPath(resolvedRepoRoot, VE_LESSONS_ROLES_DIR_SEGMENTS, entry)
     if (entry === '.DS_Store' && entryInspected.kind === 'ok' && entryInspected.stats.isFile()) {
       continue
     }
@@ -2161,9 +2166,9 @@ async function checkRoleLessons(
       issues.push({
         kind: 'role_lessons',
         owner: 'foreman',
-        file: `.memory/ve/roles/${entry}`,
+        file: veRoleLessonsDirRel(entry),
         code: 'path_safety_violation',
-        message: `Unsafe or non-directory entry under .memory/ve/roles: .memory/ve/roles/${entry}.`,
+        message: `Unsafe or non-directory entry under ${veLessonsDirRel()}/roles: ${veRoleLessonsDirRel(entry)}.`,
         hint: ARTIFACT_SHARED_HINTS.roleLessonsUnsafeDirEntry,
       })
       continue
@@ -2175,9 +2180,9 @@ async function checkRoleLessons(
       issues.push({
         kind: 'role_lessons',
         owner: 'foreman',
-        file: `.memory/ve/roles/${entry}`,
+        file: veRoleLessonsDirRel(entry),
         code: 'schema_invalid',
-        message: `Unknown role directory under .memory/ve/roles: "${entry}". ${formatAllowedValues(ROLE_LESSON_ROLES)}`,
+        message: `Unknown role directory under ${veLessonsDirRel()}/roles: "${entry}". ${formatAllowedValues(ROLE_LESSON_ROLES)}`,
         hint: ARTIFACT_SHARED_HINTS.roleLessonsUnknownRole,
       })
       continue
@@ -2185,10 +2190,10 @@ async function checkRoleLessons(
 
     const fileEntries = (await readdir(entryInspected.absPath)).sort()
     for (const fileName of fileEntries) {
-      const fileRelPath = `.memory/ve/roles/${entry}/${fileName}`
+      const fileRelPath = `${veRoleLessonsDirRel(entry)}/${fileName}`
       const fileInspected = await inspectMemoryPath(
         resolvedRepoRoot,
-        ['.memory', 've', 'roles', entry],
+        [...VE_LESSONS_ROLES_DIR_SEGMENTS, entry],
         fileName,
       )
       if (fileName === '.DS_Store' && fileInspected.kind === 'ok' && fileInspected.stats.isFile()) {
@@ -2279,7 +2284,7 @@ async function checkForemanDrafts(
   resolvedRepoRoot: string,
   issues: ArtifactValidationIssue[],
 ): Promise<number> {
-  const draftsRoot = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'foreman'], 'drafts')
+  const draftsRoot = await inspectMemoryPath(resolvedRepoRoot, VE_ROOT_SEGMENTS, 'drafts')
   if (draftsRoot.kind === 'missing') return 0
   if (draftsRoot.kind !== 'ok' || !draftsRoot.stats.isDirectory()) {
     issues.push({
@@ -2287,8 +2292,8 @@ async function checkForemanDrafts(
       owner: 'foreman',
       file: draftsRoot.relPath,
       code: 'path_safety_violation',
-      message: 'Unsafe or non-directory path at .memory/foreman/drafts.',
-      hint: 'Ensure .memory/foreman/drafts is a real directory inside the repository.',
+      message: `Unsafe or non-directory path at ${veDraftsDirRel()}.`,
+      hint: `Ensure ${veDraftsDirRel()} is a real directory inside the repository.`,
     })
     return 1
   }
@@ -2296,7 +2301,7 @@ async function checkForemanDrafts(
   let checked = 0
   const draftEntries = (await readdir(draftsRoot.absPath)).sort()
   for (const draftId of draftEntries) {
-    const draftDir = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'foreman', 'drafts'], draftId)
+    const draftDir = await inspectMemoryPath(resolvedRepoRoot, VE_DRAFTS_DIR_SEGMENTS, draftId)
     if (draftDir.kind === 'symlink') {
       checked += 1
       issues.push({
@@ -2305,17 +2310,17 @@ async function checkForemanDrafts(
         file: draftDir.relPath,
         code: 'path_safety_violation',
         message: `Symlink draft directory is forbidden: ${draftDir.relPath}.`,
-        hint: 'Remove the symlink and keep only real draft directories under .memory/foreman/drafts/.',
+        hint: `Remove the symlink and keep only real draft directories under ${veDraftsDirRel()}/.`,
       })
       continue
     }
     if (draftDir.kind !== 'ok' || !draftDir.stats.isDirectory()) continue
 
     // 1. Validate state.json
-    const stateRelPath = `.memory/foreman/drafts/${draftId}/state.json`
+    const stateRelPath = veDraftStateRel(draftId)
     const stateInspected = await inspectMemoryPath(
       resolvedRepoRoot,
-      ['.memory', 'foreman', 'drafts', draftId],
+      [...VE_DRAFTS_DIR_SEGMENTS, draftId],
       'state.json',
     )
     let currentVersionSha256: string | undefined
@@ -2384,7 +2389,7 @@ async function checkForemanDrafts(
     // 2. Validate reviews/*.json
     const reviewsDir = await inspectMemoryPath(
       resolvedRepoRoot,
-      ['.memory', 'foreman', 'drafts', draftId],
+      [...VE_DRAFTS_DIR_SEGMENTS, draftId],
       'reviews',
     )
     if (reviewsDir.kind === 'missing') continue
@@ -2395,7 +2400,7 @@ async function checkForemanDrafts(
         owner: 'audit-lead',
         file: reviewsDir.relPath,
         code: 'path_safety_violation',
-        message: `Unsafe or non-directory path at .memory/foreman/drafts/${draftId}/reviews.`,
+        message: `Unsafe or non-directory path at ${veDraftReviewsDirRel(draftId)}.`,
         hint: ARTIFACT_SHARED_HINTS.externalReviewDirPathSafety,
       })
       continue
@@ -2406,10 +2411,10 @@ async function checkForemanDrafts(
       .sort()
     const validReviews: { readonly sourceLabel: string; readonly record: ExternalReviewRecord }[] = []
     for (const reviewFile of reviewFiles) {
-      const reviewRelPath = `.memory/foreman/drafts/${draftId}/reviews/${reviewFile}`
+      const reviewRelPath = `${veDraftReviewsDirRel(draftId)}/${reviewFile}`
       const reviewInspected = await inspectMemoryPath(
         resolvedRepoRoot,
-        ['.memory', 'foreman', 'drafts', draftId, 'reviews'],
+        [...VE_DRAFTS_DIR_SEGMENTS, draftId, 'reviews'],
         reviewFile,
       )
       checked += 1
@@ -2479,13 +2484,13 @@ async function checkForemanDrafts(
  * Strictly read-only, lock-free validator for repo-local VE artifacts under `<repoRoot>/.memory/`.
  *
  * Checks:
- * 1. `.memory/DEGRADED_REVIEW/<run_id>/manifest.json` (missing/misplaced, JSON, Schema v2, and finalized state machine;
+ * 1. `.memory/ve/runs/<run_id>/manifest.json` (presence, JSON, Schema v2, and finalized state machine;
  *    unscoped full-repo scans skip `lifecycle_state === 'finalized'` runs after path-safety and JSON checks, while
  *    explicit `runId` calls enforce finalized runs strictly).
- * 2. `.memory/ve/pending_global_backprop.jsonl` (JSONL syntax, `ProposalRecord`, path safety, and `CONSTITUTION.md` guard).
- * 3. `.memory/ve/03-lessons.stats.json` (JSON syntax and `LessonStatsFile` v2).
- * 4. `.memory/ve/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md}` (non-following path safety and role/file whitelist).
- * 5. `.memory/foreman/drafts/<draft_id>/{state.json, reviews/*.json}` (active mutable drafts only during unscoped scans;
+ * 2. `.memory/ve/lessons/pending_global_backprop.jsonl` (JSONL syntax, `ProposalRecord`, path safety, and `CONSTITUTION.md` guard).
+ * 3. `.memory/ve/lessons/03-lessons.stats.json` (JSON syntax and `LessonStatsFile` v2).
+ * 4. `.memory/ve/lessons/roles/{foreman,impl-lead,audit-lead}/{lessons.md,ARCHIVE.md}` (non-following path safety and role/file whitelist).
+ * 5. `.memory/ve/drafts/<draft_id>/{state.json, reviews/*.json}` (active mutable drafts only during unscoped scans;
  *    terminal `FROZEN`/`CLOSED`/`SUPERSEDED` drafts are skipped after path-safety and JSON checks and remain strictly
  *    validated by `ve_check_draft` / `/ve check`).
  *
@@ -2509,7 +2514,7 @@ export async function checkRepoArtifacts(
       issues.push({
         kind: 'run_manifest',
         owner: 'impl-lead',
-        file: '.memory/DEGRADED_REVIEW',
+        file: veRunsDirRel(),
         code: 'stage_gate_invalid_request',
         message: `Invalid stage "${String(options.stage)}". ${formatAllowedValues(WORKFLOW_STAGE_IDS)}`,
         hint: 'Pass one of the allowed WorkflowStageId values together with a non-empty run_id.',
@@ -2527,7 +2532,7 @@ export async function checkRepoArtifacts(
       issues.push({
         kind: 'run_manifest',
         owner: 'impl-lead',
-        file: '.memory/DEGRADED_REVIEW',
+        file: veRunsDirRel(),
         code: 'stage_gate_invalid_request',
         message: `Stage gate check for "${options.stage}" requires a non-empty run_id.`,
         hint: 'Provide run_id together with stage when invoking ve_check_artifacts.',
@@ -2549,10 +2554,10 @@ export async function checkRepoArtifacts(
       issues.push({
         kind: 'run_manifest',
         owner: 'impl-lead',
-        file: '.memory/DEGRADED_REVIEW',
+        file: veRunsDirRel(),
         code: 'invalid_run_id',
         message: `Invalid run_id "${options.runId}": must be a non-empty single path segment without slashes, NUL bytes, or dot traversal.`,
-        hint: 'Pass a valid single-segment run directory name under .memory/DEGRADED_REVIEW/.',
+        hint: `Pass a valid single-segment run directory name under ${veRunsDirRel()}/.`,
       })
       return {
         ok: false,
@@ -2564,32 +2569,26 @@ export async function checkRepoArtifacts(
       }
     }
 
-    const runDir = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'DEGRADED_REVIEW'], options.runId)
-    if (runDir.kind === 'symlink') {
+    const runDir = await inspectMemoryPath(resolvedRepoRoot, VE_RUNS_DIR_SEGMENTS, options.runId)
+    if (runDir.kind === 'symlink' || runDir.kind === 'not_dir' || (runDir.kind === 'ok' && !runDir.stats.isDirectory())) {
       checkedCount += 1
       issues.push({
         kind: 'run_manifest',
         owner: 'impl-lead',
         file: runDir.relPath,
         code: 'path_safety_violation',
-        message: `Symlink run directory is forbidden: ${runDir.relPath}.`,
-        hint: `Use a real directory at .memory/DEGRADED_REVIEW/${options.runId}/.`,
+        message: `Unsafe or non-directory run path is forbidden: ${runDir.relPath}.`,
+        hint: `Use a real directory at ${veRunDirRel(options.runId)}/.`,
       })
-    } else if (runDir.kind !== 'ok' || !runDir.stats.isDirectory()) {
+    } else if (runDir.kind !== 'ok') {
       checkedCount += 1
-      const misplaced = await hasMisplacedReportManifest(resolvedRepoRoot, options.runId)
-      const misplacedPath = `.memory/report/${options.runId}/manifest.json`
       issues.push({
         kind: 'run_manifest',
         owner: 'impl-lead',
-        file: `.memory/DEGRADED_REVIEW/${options.runId}`,
+        file: veRunDirRel(options.runId),
         code: 'run_dir_missing',
-        message: misplaced
-          ? `Run directory .memory/DEGRADED_REVIEW/${options.runId} does not exist (found misplaced manifest at ${misplacedPath}).`
-          : `Run directory .memory/DEGRADED_REVIEW/${options.runId} does not exist.`,
-        hint: misplaced
-          ? `Create .memory/DEGRADED_REVIEW/${options.runId}/ and move ${misplacedPath} into it.`
-          : `Verify run_id or initialize .memory/DEGRADED_REVIEW/${options.runId}/manifest.json.`,
+        message: `Run directory ${veRunDirRel(options.runId)} does not exist.`,
+        hint: `Verify run_id or initialize ${veRunManifestRel(options.runId)}.`,
       })
     } else {
       checkedCount += await validateRunDirectory(resolvedRepoRoot, options.runId, issues, validatedStage)
@@ -2610,22 +2609,22 @@ export async function checkRepoArtifacts(
   }
 
   // Unscoped full repo-local VE artifact scan
-  const degradedRoot = await inspectMemoryPath(resolvedRepoRoot, ['.memory'], 'DEGRADED_REVIEW')
-  if (degradedRoot.kind !== 'missing') {
-    if (degradedRoot.kind !== 'ok' || !degradedRoot.stats.isDirectory()) {
+  const runsRoot = await inspectMemoryPath(resolvedRepoRoot, VE_ROOT_SEGMENTS, 'runs')
+  if (runsRoot.kind !== 'missing') {
+    if (runsRoot.kind !== 'ok' || !runsRoot.stats.isDirectory()) {
       checkedCount += 1
       issues.push({
         kind: 'run_manifest',
         owner: 'impl-lead',
-        file: degradedRoot.relPath,
+        file: runsRoot.relPath,
         code: 'path_safety_violation',
-        message: 'Unsafe or non-directory path at .memory/DEGRADED_REVIEW.',
-        hint: 'Ensure .memory/DEGRADED_REVIEW is a real directory inside the repository.',
+        message: `Unsafe or non-directory path at ${veRunsDirRel()}.`,
+        hint: `Ensure ${veRunsDirRel()} is a real directory inside the repository.`,
       })
     } else {
-      const entries = (await readdir(degradedRoot.absPath)).sort()
+      const entries = (await readdir(runsRoot.absPath)).sort()
       for (const entry of entries) {
-        const entryInspected = await inspectMemoryPath(resolvedRepoRoot, ['.memory', 'DEGRADED_REVIEW'], entry)
+        const entryInspected = await inspectMemoryPath(resolvedRepoRoot, VE_RUNS_DIR_SEGMENTS, entry)
         if (entryInspected.kind === 'symlink') {
           checkedCount += 1
           issues.push({
@@ -2633,8 +2632,8 @@ export async function checkRepoArtifacts(
             owner: 'impl-lead',
             file: entryInspected.relPath,
             code: 'path_safety_violation',
-            message: `Symlink entry under .memory/DEGRADED_REVIEW is forbidden: ${entryInspected.relPath}.`,
-            hint: 'Remove the symlink and keep only real run directories under .memory/DEGRADED_REVIEW/.',
+            message: `Symlink entry under ${veRunsDirRel()} is forbidden: ${entryInspected.relPath}.`,
+            hint: `Remove the symlink and keep only real run directories under ${veRunsDirRel()}/.`,
           })
           continue
         }
@@ -2665,7 +2664,7 @@ export async function checkRepoArtifacts(
  *
  * Ownership rules:
  * - `'foreman'`: all non-`role_lessons` issues plus `role_lessons` with `owner === 'foreman'`
- *   (top-level `.memory/ve/roles/` structure, unknown role directories, and `foreman/`);
+ *   (top-level `.memory/ve/lessons/roles/` structure, unknown role directories, and `foreman/`);
  *   all other `role_lessons` (`impl-lead/`, `audit-lead/`) are deferred.
  * - `'impl-lead'`: `role_lessons` with `owner === 'impl-lead'` plus non-`role_lessons`
  *   issues where `owner === 'impl-lead'` or `kind === 'proposal_queue'` (never `draft_state`

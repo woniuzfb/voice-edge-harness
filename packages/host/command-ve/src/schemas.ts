@@ -1819,7 +1819,7 @@ export function validateExternalReviewBatches(
           violations.push({
             sourceLabel: item.sourceLabel,
             code: 'audit_post_convergence_round_forbidden',
-            message: `audit_batch_id "${batchId}" dispatched round ${round} after dual_review already converged with 0 P0/P1/P2 in round ${earliestConvergedRound}. Remove the redundant post-convergence round or start a new audit_batch_id.`,
+            message: `audit_batch_id "${batchId}" dispatched round ${round} after dual_review already converged with zero defects in round ${earliestConvergedRound}. Remove the redundant post-convergence round or start a new audit_batch_id.`,
           })
         }
       }

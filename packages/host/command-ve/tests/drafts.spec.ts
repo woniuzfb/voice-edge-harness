@@ -149,7 +149,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(readOnlyRes.readOnly).toBe(true)
       expect(readOnlyRes.maxRounds).toBe(2)
       expect(readOnlyRes.promptPath).toContain('reviews/audit_prompt_v001.md')
-      expect(readOnlyRes.promptPath.startsWith('.memory/prompt/')).toBe(false)
+      expect(readOnlyRes.promptPath.startsWith('.memory/ve/prompts/')).toBe(false)
       const content = await readFile(join(repo, readOnlyRes.promptPath), 'utf8')
       expect(readOnlyRes.content).toBe(content)
       expect(content).toContain(draft.current_version_sha256)
@@ -175,7 +175,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
       expect(content).toContain('max_rounds: `3`')
       expect(content).toContain('PROMPT_HASH_MISMATCH')
       expect(content).toContain('concurrent cross-examination')
-      expect(content).toContain('independent blind recheck 0 P0/P1/P2')
+      expect(content).toContain('Re-review (复审) vs. next-round blind review')
       expect(content).toContain('REJECTED / DEFERRED')
       expect(content).toContain('ve_check_draft')
       expect(content).toContain(`draft_id: "${draft.draft_id}"`)
@@ -492,7 +492,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     if (superseded.ok) {
       expect(superseded.capturedManualEdit).toBe(false)
       expect(superseded.supersededFrom).toBe(draft.draft_id)
-      expect(superseded.archivedExportPath).toBe(`.memory/prompt/archive/${draft.draft_id}_superseded_${shortSha}.md`)
+      expect(superseded.archivedExportPath).toBe(`.memory/ve/prompts/archive/${draft.draft_id}_superseded_${shortSha}.md`)
       expect(existsSync(join(repo, superseded.archivedExportPath!))).toBe(true)
       expect(existsSync(join(repo, frozenState.frozen_export_path!))).toBe(false)
       expect(superseded.state.status).toBe('DRAFTING')
@@ -617,7 +617,7 @@ describe('Durable foreman drafts, audit loops & freeze gates (Oracle 1 & 4)', ()
     const supNull = await resumeDraft(repo, draft.draft_id, { instruction: revPath, env })
     expect(supNull.ok).toBe(true)
     if (supNull.ok) {
-      const expectedArchivePath = `.memory/prompt/archive/${draft.draft_id}_superseded_${draft.current_version_sha256.slice(0, 8)}.md`
+      const expectedArchivePath = `.memory/ve/prompts/archive/${draft.draft_id}_superseded_${draft.current_version_sha256.slice(0, 8)}.md`
       expect(supNull.archivedExportPath).toBe(expectedArchivePath)
       const v1Content = await readFile(join(draftDir, 'versions/v001.md'), 'utf8')
       expect(await readFile(join(repo, supNull.archivedExportPath!), 'utf8')).toBe(v1Content)
@@ -752,7 +752,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
     if (!frozen.ok) return
 
     // Export path uses draft_id, and v001.md is byte-for-byte immutable
-    expect(frozen.exportPath).toBe(`.memory/prompt/${draft.draft_id}.md`)
+    expect(frozen.exportPath).toBe(`.memory/ve/prompts/${draft.draft_id}.md`)
     expect(await readFile(join(draftDir, 'versions/v001.md'), 'utf8')).toBe(v1BeforeFreeze)
 
     const exported = await readFile(join(repo, frozen.exportPath), 'utf8')
@@ -875,7 +875,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
     const legacyState: DraftState = {
       ...draft,
       status: 'FROZEN',
-      frozen_export_path: `.memory/prompt/${draft.draft_id}.md`,
+      frozen_export_path: `.memory/ve/prompts/${draft.draft_id}.md`,
       frozen_at: '2026-11-28T16:01:00Z',
     }
     delete (legacyState as { frozen_export_sha256?: string | null }).frozen_export_sha256
@@ -911,7 +911,7 @@ describe('Oracle-2 & Oracle-3: freezeDraft export, FROZEN_PROOF, hash consistenc
     })
     expect(supMissing.ok).toBe(true)
     if (supMissing.ok) {
-      const expectedArchivePath = `.memory/prompt/archive/${draft.draft_id}_superseded_${draft.current_version_sha256.slice(0, 8)}.md`
+      const expectedArchivePath = `.memory/ve/prompts/archive/${draft.draft_id}_superseded_${draft.current_version_sha256.slice(0, 8)}.md`
       expect(supMissing.archivedExportPath).toBe(expectedArchivePath)
       expect(existsSync(join(repo, supMissing.archivedExportPath!))).toBe(true)
       const v1Content = await readFile(join(draftDir, 'versions/v001.md'), 'utf8')
@@ -1071,10 +1071,10 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     expect(single.ok).toBe(true)
     if (!single.ok) return
     expect(single.capturedManualEdit).toBe(true)
-    expect(single.promptPath).toBe(`.memory/foreman/drafts/${draft.draft_id}/reviews/audit_prompt_v002.md`)
+    expect(single.promptPath).toBe(`.memory/ve/drafts/${draft.draft_id}/reviews/audit_prompt_v002.md`)
     expect(single.promptSha256).toBe(sha256Hex(editedV1))
     const singleText = await readFile(join(repo, single.promptPath), 'utf8')
-    expect(singleText).toContain(`target_prompt_path: \`.memory/foreman/drafts/${draft.draft_id}/versions/v002.md\``)
+    expect(singleText).toContain(`target_prompt_path: \`.memory/ve/drafts/${draft.draft_id}/versions/v002.md\``)
     expect(singleText).toContain(`prompt_sha256: \`${sha256Hex(editedV1)}\``)
     const afterSingle = (await readDraftState(repo, draft.draft_id))!
     expect(afterSingle.revision).toBe(2)
@@ -1088,7 +1088,7 @@ describe('Oracle-2 & Oracle-3: /ve audit hash drift ingestion, version conflict 
     expect(loop.ok).toBe(true)
     if (!loop.ok) return
     expect(loop.capturedManualEdit).toBe(true)
-    expect(loop.promptPath).toBe(`.memory/foreman/drafts/${draft.draft_id}/reviews/audit_prompt_v003.md`)
+    expect(loop.promptPath).toBe(`.memory/ve/drafts/${draft.draft_id}/reviews/audit_prompt_v003.md`)
     expect(loop.promptSha256).toBe(sha256Hex(editedV2))
     const loopText = await readFile(join(repo, loop.promptPath), 'utf8')
     expect(loopText).toContain('target_version: `versions/v003.md`')
@@ -1771,7 +1771,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: revisable audit Schema lock, validateEx
     if (loopAudit.ok) {
       const loopText = await readFile(join(repo, loopAudit.promptPath), 'utf8')
       expect(loopText).toContain('concurrent cross-examination')
-      expect(loopText).toContain('BOTH original-focus and swapped-focus blind reviews finish with 0 P0/P1/P2')
+      expect(loopText).toContain('BOTH original-focus and swapped-focus blind reviews finish with zero P0/P1/P2')
       expect(loopText).not.toContain('skip cross-examination and converge immediately')
     }
 
@@ -1802,7 +1802,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: revisable audit Schema lock, validateEx
     const proof = formatFrozenProof({
       draftId: 'd-nl',
       taskSlug: 'nl_test',
-      finalPromptPath: '.memory/prompt/d-nl.md',
+      finalPromptPath: '.memory/ve/prompts/d-nl.md',
       finalPromptSha256: sha256Hex('# Body\n'),
       frozenAt: '2026-11-29T00:00:00Z',
     })
@@ -1915,7 +1915,7 @@ describe('Oracle-4, Oracle-5 & Oracle-6: revisable audit Schema lock, validateEx
     const proof = formatFrozenProof({
       draftId: 'd-sum',
       taskSlug: 'sum_test',
-      finalPromptPath: '.memory/prompt/d-sum.md',
+      finalPromptPath: '.memory/ve/prompts/d-sum.md',
       finalPromptSha256: sha256Hex('# Body\n'),
       frozenAt: '2026-11-29T12:00:00Z',
     })
@@ -2330,7 +2330,7 @@ describe('unwrapDraftContractFence & single-layer frozen export (BUG_REPRO, PRES
     const legacyProof = formatFrozenProof({
       draftId: '2026-11-29_2300_historical_double_fence',
       taskSlug: 'historical_double_fence',
-      finalPromptPath: '.memory/prompt/2026-11-29_2300_historical_double_fence.md',
+      finalPromptPath: '.memory/ve/prompts/2026-11-29_2300_historical_double_fence.md',
       finalPromptSha256: sha256Hex(legacyDoubleInnerBody),
       frozenAt: '2026-11-29T23:18:35.387Z',
     })
@@ -2358,7 +2358,7 @@ describe('Gate 1 precision placeholder detection, diagnostic details & read-only
       '# Task Prompt: Technical Protocol & Generics',
       '',
       '## 目标',
-      '- Write report to `.memory/report/<run_id>/00_workflow_patch.md` and `.memory/ve/history/YYYYMMDD_HHMMSS_<rand4>_<file>`.',
+      '- Write report to `.memory/ve/runs/<run_id>/00_workflow_patch.md` and `.memory/ve/lessons/history/YYYYMMDD_HHMMSS_<rand4>_<file>`.',
       '- Dispatch `worker-<scope>` and `reviewer-arch-r<k>` bound to <a_attempt_id> / <b_attempt_id> and <run_id>.',
       '- Keep Promise<DraftState> and Record<string, unknown> signatures unchanged.',
       '- Support <br> line breaks, <details open><summary>Notes</summary></details>, and <https://example.com/docs> or <mailto:ve@example.com>.',
@@ -2573,10 +2573,10 @@ describe('Gate 1 precision placeholder detection, diagnostic details & read-only
     expect(checkFail.current_version_sha256).toBe(failingDraft.current_version_sha256)
     expect(checkFail.failures.some(f => f.startsWith('Gate 1 failed:') && f.includes('<待与用户确认非目标>'))).toBe(true)
 
-    // Strict zero-write verification: no lock file, no state/version mutation, no .memory/prompt/
+    // Strict zero-write verification: no lock file, no state/version mutation, no .memory/ve/prompts/
     expect(existsSync(join(failingDir, '.draft.lock'))).toBe(false)
     expect(existsSync(join(failingDir, '.draft'))).toBe(false)
-    expect(existsSync(join(repo, '.memory/prompt'))).toBe(false)
+    expect(existsSync(join(repo, '.memory/ve/prompts'))).toBe(false)
     expect(await readFile(join(failingDir, 'state.json'), 'utf8')).toBe(stateBefore)
     expect(await readFile(join(failingDir, 'versions/v001.md'), 'utf8')).toBe(v1Before)
 
@@ -2609,7 +2609,7 @@ describe('Gate 1 precision placeholder detection, diagnostic details & read-only
     expect(cleanCheck.ok).toBe(true)
     expect(cleanCheck.failures).toEqual([])
     expect(existsSync(join(cleanDir, '.draft.lock'))).toBe(false)
-    expect(existsSync(join(repo, '.memory/prompt', `${cleanDraft.draft_id}.md`))).toBe(false)
+    expect(existsSync(join(repo, '.memory/ve/prompts', `${cleanDraft.draft_id}.md`))).toBe(false)
 
     const frozen = await freezeDraft(repo, cleanDraft.draft_id, { env })
     expect(frozen.ok).toBe(true)
@@ -2657,10 +2657,10 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(frozen.ok).toBe(true)
     if (!frozen.ok) return
     const shortSha = frozen.state.frozen_export_sha256!.slice(0, 8)
-    const firstArchiveRel = `.memory/prompt/archive/${draft.draft_id}_superseded_${shortSha}.md`
+    const firstArchiveRel = `.memory/ve/prompts/archive/${draft.draft_id}_superseded_${shortSha}.md`
 
     // Pre-seed an existing archive file at the base name to verify collision-safe _2.md allocation without overwriting history
-    await mkdir(join(repo, '.memory', 'prompt', 'archive'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'prompts', 'archive'), { recursive: true })
     await writeFile(join(repo, firstArchiveRel), '# Prior archived history\n', 'utf8')
 
     const revised = await resumeDraft(repo, draft.draft_id, {
@@ -2671,7 +2671,7 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(revised.ok).toBe(true)
     if (!revised.ok) return
 
-    const expectedSecondArchive = `.memory/prompt/archive/${draft.draft_id}_superseded_${shortSha}_2.md`
+    const expectedSecondArchive = `.memory/ve/prompts/archive/${draft.draft_id}_superseded_${shortSha}_2.md`
     expect(revised.capturedManualEdit).toBe(false)
     expect(revised.supersededFrom).toBe(draft.draft_id)
     expect(revised.archivedExportPath).toBe(expectedSecondArchive)
@@ -2840,7 +2840,7 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(lexicalImport.ok).toBe(true)
   })
 
-  it('BUG_REPRO (Oracle 6 & 7): read-only and revisable audit prompts enforce wait_agent discipline, mandatory swapped-focus blind review, cross-examination, original-2-reviewer re-review, and independent blind recheck 0 P0/P1/P2 closure', async () => {
+  it('BUG_REPRO (Oracle 6 & 7): read-only and revisable audit prompts enforce wait_agent discipline, mandatory swapped-focus blind review, cross-examination, original-2-reviewer re-review, and zero-defect clean Initial Review / terminal-round closure', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
     const draft = await createDraft(repo, 'blind review protocol check', {
@@ -2873,7 +2873,8 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(loopText).toContain('original 2 reviewers')
     expect(loopText).toContain('zero prior-findings context')
     expect(loopText).toContain('严禁注入任何此前审查出的问题上下文')
-    expect(loopText).toContain('0 P0/P1/P2')
+    expect(loopText).toContain('Initial Review (初审)')
+    expect(loopText).toContain('zero defects, triggers zero draft edits')
     // Preserve Gate 3 machine gate description (v3: historical reviews never block newer versions)
     expect(loopText).toContain('Historical reviews on older versions never block a newer draft version.')
     expect(loopText).toContain('Gate 3 with all P0/P1 closed and zero `NEEDS_RECONFIRM`')
@@ -2896,7 +2897,7 @@ describe('Oracle 3/6/7: unified resumeDraft, archive collision safety, path secu
     expect(singleGuardrails).toContain('交叉确认')
     expect(singleGuardrails).toContain('STRICTLY READ-ONLY')
     expect(singleGuardrails).toContain('原 2 位审员复审')
-    expect(singleGuardrails).toContain('0 P0/P1/P2')
+    expect(singleGuardrails).toContain('clean Initial Review with zero defects and zero draft edits')
     expect(singleGuardrails).toContain('严禁注入任何此前审查出的问题上下文')
     expect(singleGuardrails).toContain('/ve resume')
     expect(singleGuardrails).toContain(`/ve run audit ${draft.draft_id}`)
@@ -3004,14 +3005,14 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       ['revisable prompt', loopText],
     ] as const) {
       // Whitelisted repo-local lessons + pre-write history backup
-      expect(content, `${label} must whitelist .memory/ve/03-lessons.md`).toContain('.memory/ve/03-lessons.md')
-      expect(content, `${label} must require pre-write backup to .memory/ve/history/`).toContain('.memory/ve/history/')
+      expect(content, `${label} must whitelist .memory/ve/lessons/03-lessons.md`).toContain('.memory/ve/lessons/03-lessons.md')
+      expect(content, `${label} must require pre-write backup to .memory/ve/lessons/history/`).toContain('.memory/ve/lessons/history/')
 
       // Must NOT blanket-forbid all of .memory/ve/
       expect(content, `${label} must not blanket-forbid all of .memory/ve/`).not.toContain('never modify repository source code, `.memory/ve/`')
 
       // Must still strictly forbid other .memory/ve/ files and global ~/.veh/ve/
-      expect(content, `${label} must still forbid .memory/ve/pending_global_backprop.jsonl`).toContain('pending_global_backprop.jsonl')
+      expect(content, `${label} must still forbid .memory/ve/lessons/pending_global_backprop.jsonl`).toContain('pending_global_backprop.jsonl')
       expect(content, `${label} must still forbid 03-lessons.stats.json`).toContain('03-lessons.stats.json')
       expect(content, `${label} must still forbid ARCHIVE.md`).toContain('ARCHIVE.md')
       expect(content, `${label} must still forbid ~/.veh/ve/`).toContain('~/.veh/ve/')
@@ -3020,8 +3021,8 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       const reworkIdx = content.indexOf('Post-completion rework protocol')
       expect(reworkIdx, `${label} must contain Post-completion rework protocol section`).toBeGreaterThan(0)
       const regularSection = content.slice(0, reworkIdx)
-      expect(regularSection, `${label} regular closure must require appending detailed lessons to .memory/ve/03-lessons.md`).toMatch(
-        /(?:MUST|必须)[\s\S]{0,360}\.memory\/ve\/03-lessons\.md/,
+      expect(regularSection, `${label} regular closure must require appending detailed lessons to .memory/ve/lessons/03-lessons.md`).toMatch(
+        /(?:MUST|必须)[\s\S]{0,360}\.memory\/ve\/lessons\/03-lessons\.md/,
       )
       expect(regularSection, `${label} regular closure lessons must include context and review/version links`).toMatch(
         /reviews\/<review_id>\.md[\s\S]{0,80}versions\/vNNN\.md/,
@@ -3063,7 +3064,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       expect(reworkSection, `${label} rework must distinguish False Positive`).toMatch(/False Positive/)
       expect(reworkSection, `${label} rework must hard-block FROZEN drafts and direct user to /ve resume`).toMatch(/FROZEN[\s\S]{0,260}\/ve resume/)
       expect(reworkSection, `${label} rework must specify False Positive writes only .md and forbids new .json`).toMatch(/False Positive[\s\S]{0,240}\.md[\s\S]{0,160}\.json/)
-      expect(reworkSection, `${label} rework must mandate appending post-rework lesson to .memory/ve/03-lessons.md`).toContain('.memory/ve/03-lessons.md')
+      expect(reworkSection, `${label} rework must mandate appending post-rework lesson to .memory/ve/lessons/03-lessons.md`).toContain('.memory/ve/lessons/03-lessons.md')
       expect(reworkSection, `${label} rework lesson must include review/version doc links`).toMatch(/reviews\/<review_id>\.md[\s\S]{0,80}versions\/vNNN\.md/)
     }
   })
@@ -3212,13 +3213,13 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       const reworkSection = content.slice(reworkIdx)
 
       // Regular section: Layer 2 audit-lead autonomy + anti-overreach + Layer 1 03-lessons.md preserved
-      expect(regularSection, `${label} must grant Layer 2 audit-lead autonomy`).toContain('.memory/ve/roles/audit-lead/')
-      expect(regularSection, `${label} must forbid overreaching into foreman lessons`).toContain('.memory/ve/roles/foreman/')
-      expect(regularSection, `${label} must forbid overreaching into impl-lead lessons`).toContain('.memory/ve/roles/impl-lead/')
+      expect(regularSection, `${label} must grant Layer 2 audit-lead autonomy`).toContain('.memory/ve/lessons/roles/audit-lead/')
+      expect(regularSection, `${label} must forbid overreaching into foreman lessons`).toContain('.memory/ve/lessons/roles/foreman/')
+      expect(regularSection, `${label} must forbid overreaching into impl-lead lessons`).toContain('.memory/ve/lessons/roles/impl-lead/')
       expect(regularSection, `${label} must forbid editing/deleting/archiving other roles lessons`).toMatch(
         /NEVER overreach to edit, delete, or archive/,
       )
-      expect(regularSection, `${label} must preserve Layer 1 .memory/ve/03-lessons.md channel`).toContain('.memory/ve/03-lessons.md')
+      expect(regularSection, `${label} must preserve Layer 1 .memory/ve/lessons/03-lessons.md channel`).toContain('.memory/ve/lessons/03-lessons.md')
       expect(regularSection, `${label} must keep Layer 1 ARCHIVE.md forbidden`).toContain('ARCHIVE.md')
 
       // Rework section (b) FROZEN branch: on Confirmed defects also mandates interrogating original 2 reviewers first
@@ -3242,10 +3243,10 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
         '禁止此步新开审查子代理替代质问',
       )
       expect(reworkSection, `${label} rework must distill Audit miss-cause lesson to Layer 2 audit-lead/lessons.md`).toContain(
-        '.memory/ve/roles/audit-lead/lessons.md',
+        '.memory/ve/lessons/roles/audit-lead/lessons.md',
       )
-      expect(reworkSection, `${label} rework must keep Layer 1 .memory/ve/03-lessons.md cross-role feedback`).toContain(
-        '.memory/ve/03-lessons.md',
+      expect(reworkSection, `${label} rework must keep Layer 1 .memory/ve/lessons/03-lessons.md cross-role feedback`).toContain(
+        '.memory/ve/lessons/03-lessons.md',
       )
     }
   })
@@ -3294,13 +3295,13 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(loaded.ok).toBe(true)
     if (loaded.ok) {
       expect(loaded.state.draft_id).toBe(draft.draft_id)
-      expect(loaded.exportRelPath).toBe(`.memory/prompt/${draft.draft_id}.md`)
+      expect(loaded.exportRelPath).toBe(`.memory/ve/prompts/${draft.draft_id}.md`)
       expect(loaded.rawExport).toContain('<!-- VE_FROZEN_PROOF:BEGIN -->')
       expect(loaded.canonicalBody).not.toContain('<!-- VE_FROZEN_PROOF:BEGIN -->')
     }
 
     // 4. Tampered export file -> hash mismatch rejected
-    const exportAbs = join(repo, `.memory/prompt/${draft.draft_id}.md`)
+    const exportAbs = join(repo, `.memory/ve/prompts/${draft.draft_id}.md`)
     const originalExport = await readFile(exportAbs, 'utf8')
     await writeFile(exportAbs, `${originalExport}\nTAMPERED\n`, 'utf8')
     const tamperedExport = await loadFrozenDraftForRun(repo, draft.draft_id)
@@ -3408,7 +3409,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     if (!symlinkState.ok) {
       expect(symlinkState.error).toContain('Symlink')
     }
-    await writeFile(join(repo, '.memory', 'foreman', 'drafts', 'not-a-dir'), 'file', 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'drafts', 'not-a-dir'), 'file', 'utf8')
     expect((await loadFrozenDraftForRun(repo, 'not-a-dir')).ok).toBe(false)
   })
 
@@ -3422,26 +3423,26 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       env,
     })
 
-    // Missing draft fails without creating .memory/ve/roles
+    // Missing draft fails without creating .memory/ve/lessons/roles
     expect((await generateAuditPrompt(repo, 'nonexistent')).ok).toBe(false)
-    expect(existsSync(join(repo, '.memory', 've', 'roles'))).toBe(false)
+    expect(existsSync(join(repo, '.memory', 've', 'lessons', 'roles'))).toBe(false)
 
     // Read-only audit initializes all 6 Layer 2 role lesson files
     const singleRes = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(singleRes.ok).toBe(true)
     for (const rel of ROLE_LESSON_SEED_FILES) {
-      expect(existsSync(join(repo, '.memory', 've', rel))).toBe(true)
+      expect(existsSync(join(repo, '.memory', 've', 'lessons', rel))).toBe(true)
     }
 
     // Write a non-default custom lesson for audit-lead and verify both read-only & default revisable prompts absorb it
     const customAuditSentinel = 'AUDIT_LEAD_CUSTOM_SENTINEL_20261208: Always verify non-following lstat on frozen exports.'
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Custom Audit Lessons\n- ${customAuditSentinel}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead', 'lessons.md'), `# Custom Audit Lessons\n- ${customAuditSentinel}\n`, 'utf8')
 
     const singleWithCustom = await generateAuditPrompt(repo, draft.draft_id, { readOnly: true })
     expect(singleWithCustom.ok).toBe(true)
     if (singleWithCustom.ok) {
       const content = await readFile(join(repo, singleWithCustom.promptPath), 'utf8')
-      expect(content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+      expect(content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/lessons/roles/audit-lead/lessons.md)]')
       expect(content).toContain(customAuditSentinel)
     }
 
@@ -3449,7 +3450,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(loopWithCustom.ok).toBe(true)
     if (loopWithCustom.ok) {
       const content = await readFile(join(repo, loopWithCustom.promptPath), 'utf8')
-      expect(content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+      expect(content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/lessons/roles/audit-lead/lessons.md)]')
       expect(content).toContain(customAuditSentinel)
     }
   })
@@ -3567,9 +3568,9 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(f1Frozen.ok).toBe(true)
     if (f1Frozen.ok) {
       const shortSha = sha256Hex(await readFile(join(repo, f1Frozen.exportPath), 'utf8')).slice(0, 8)
-      await mkdir(join(repo, '.memory/prompt/archive'), { recursive: true })
-      await writeFile(join(repo, `.memory/prompt/archive/${f1.draft_id}_superseded_${shortSha}.md`), '1', 'utf8')
-      await writeFile(join(repo, `.memory/prompt/archive/${f1.draft_id}_superseded_${shortSha}_2.md`), '2', 'utf8')
+      await mkdir(join(repo, '.memory/ve/prompts/archive'), { recursive: true })
+      await writeFile(join(repo, `.memory/ve/prompts/archive/${f1.draft_id}_superseded_${shortSha}.md`), '1', 'utf8')
+      await writeFile(join(repo, `.memory/ve/prompts/archive/${f1.draft_id}_superseded_${shortSha}_2.md`), '2', 'utf8')
       const supEmpty = await resumeDraft(repo, f1.draft_id, { newContent: `${cleanPrompt}\n- empty-new\n` })
       expect(supEmpty.ok).toBe(true)
       if (supEmpty.ok) {
@@ -3857,9 +3858,9 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
   it('BUG_REPRO (Oracle 2, 3, 5): generateAuditPrompt defaults max_rounds=3, enforces startup Layer 2 gate + /tmp report link on both revisable and read-only paths, and injects Layer 2 budget warning without leaking Layer 1', async () => {
     const repo = await makeRepo()
     const env = await makeIsolatedEnv()
-    await mkdir(join(repo, '.memory', 've', 'roles', 'audit-lead'), { recursive: true })
-    await writeFile(join(repo, '.memory', 've', '03-lessons.md'), `# Layer 1\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
-    await writeFile(join(repo, '.memory', 've', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(10440)}\n`, 'utf8')
+    await mkdir(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', 'lessons', '03-lessons.md'), `# Layer 1\n${'- repo:L-item detail '.repeat(1200)}\n`, 'utf8')
+    await writeFile(join(repo, '.memory', 've', 'lessons', 'roles', 'audit-lead', 'lessons.md'), `# Audit\n${'A'.repeat(10440)}\n`, 'utf8')
 
     const draft = await createDraft(repo, 'oracle 2 3 5 audit prompt check', {
       initialContent: CLEAN_PROMPT,
@@ -3880,7 +3881,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(revisable.content).toContain('Pass 3 mandatory bidirectional concurrent cross-examination (STRICT)')
     expect(revisable.content).toContain(`/tmp/ve-audit-report-${draft.draft_id}.md`)
     expect(revisable.content).toContain('NEVER use `file://`')
-    expect(revisable.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+    expect(revisable.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/lessons/roles/audit-lead/lessons.md)]')
     expect(revisable.content).toContain('[Layer 2 audit-lead Lessons Budget Warning]')
     expect(revisable.content).not.toMatch(/before closure/iu)
     expect(revisable.content).not.toContain('CURATION REQUIRED')
@@ -3924,7 +3925,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(readOnly.content).toContain('STRICTLY FORBIDDEN to send a one-sided `send_message` to only one reviewer for spot-checking')
     expect(readOnly.content).toContain(`/tmp/ve-audit-report-${draft.draft_id}.md`)
     expect(readOnly.content).toContain('NEVER use `file://`')
-    expect(readOnly.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/roles/audit-lead/lessons.md)]')
+    expect(readOnly.content).toContain('[Layer 2 audit-lead Lessons (.memory/ve/lessons/roles/audit-lead/lessons.md)]')
     expect(readOnly.content).toContain('[Layer 2 audit-lead Lessons Budget Warning]')
     expect(readOnly.content).not.toMatch(/before closure/iu)
     expect(readOnly.content).not.toContain('CURATION REQUIRED')
@@ -4064,7 +4065,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     expect(sha256Hex(loaded.canonicalBody)).toBe(loaded.state.final_prompt_sha256)
 
     // 2. Legacy ## wrapper, no-summary export, and legacy unwrapped export all yield clean executablePrompt
-    const stateAbs = join(repo, '.memory', 'foreman', 'drafts', richDraft.draft_id, 'state.json')
+    const stateAbs = join(repo, '.memory', 've', 'drafts', richDraft.draft_id, 'state.json')
     const exportAbs = join(repo, frozen.exportPath)
     const baseState = JSON.parse(await readFile(stateAbs, 'utf8')) as DraftState
 
@@ -4231,7 +4232,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     }
 
     // 2. Live basis hash drift -> basisStale: true without mutating state.json on disk
-    const stateAbs = join(repo, '.memory/foreman/drafts', draft.draft_id, 'state.json')
+    const stateAbs = join(repo, '.memory/ve/drafts', draft.draft_id, 'state.json')
     const beforeStateRaw = await readFile(stateAbs, 'utf8')
     await writeFile(join(vehHome, 've', '01-prompt-spec.md'), '# Drifted 01-prompt-spec\n', 'utf8')
     const driftedHashes = await computeBasisHashes(repo, env)
@@ -4315,7 +4316,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     })
     const freezeRes = await freezeDraft(repo, frozenDraft.draft_id, { env })
     expect(freezeRes.ok).toBe(true)
-    const frozenStateAbs = join(repo, '.memory/foreman/drafts', frozenDraft.draft_id, 'state.json')
+    const frozenStateAbs = join(repo, '.memory/ve/drafts', frozenDraft.draft_id, 'state.json')
     const frozenState = JSON.parse(await readFile(frozenStateAbs, 'utf8')) as typeof frozenDraft
     await writeFile(
       frozenStateAbs,
@@ -4406,7 +4407,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     }
 
     // Simulate v001 -> v002 -> v003 -> v004 across rounds 1, 2, 3 (max_rounds = 3)
-    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draft.draft_id)
+    const draftDir = join(repo, '.memory', 've', 'drafts', draft.draft_id)
     const versionsDir = join(draftDir, 'versions')
     const v1Sha = draft.current_version_sha256
     const v2Content = normalizeDraftContent(`${CLEAN_PROMPT}\n- v2 fix\n`)
@@ -4431,7 +4432,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
     const v3State = { revision: 3 }
     const v4State = { current_version_sha256: v4Sha }
 
-    const reviewsDir = join(repo, '.memory', 'foreman', 'drafts', draft.draft_id, 'reviews')
+    const reviewsDir = join(repo, '.memory', 've', 'drafts', draft.draft_id, 'reviews')
     await mkdir(reviewsDir, { recursive: true })
 
     await writeFile(
@@ -4983,7 +4984,7 @@ describe('BUG_REPRO (R2, R3, R4): Audit prompt lessons whitelist, post-completio
       expect(await readFile(join(draftDir, 'versions/v001.md'), 'utf8')).toBe(v1Before)
       expect(await readFile(join(draftDir, 'reviews/r001-a.md'), 'utf8')).toBe(reviewBefore)
       expect(await readFile(join(draftDir, 'decisions.jsonl'), 'utf8')).toBe('{"id":"d1"}\n')
-      expect(existsSync(join(repo, '.memory/prompt'))).toBe(false)
+      expect(existsSync(join(repo, '.memory/ve/prompts'))).toBe(false)
     }
 
     // Downstream commands reject CLOSED draft

@@ -438,7 +438,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       run_id: '2026-12-03_0001_demo',
       repo_root: '/tmp/demo',
       draft_id: '2026-12-03_0001_draft',
-      task_prompt: '.memory/prompt/2026-12-03_0001_draft.md',
+      task_prompt: '.memory/ve/prompts/2026-12-03_0001_draft.md',
       task_prompt_sha256: SHA,
       lifecycle_state: 'finalized',
       status: {
@@ -628,7 +628,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       run_id: '2026-12-08_2104_demo',
       repo_root: '/tmp/demo',
       draft_id: '2026-12-08_2104_draft',
-      task_prompt: '.memory/prompt/2026-12-08_2104_draft.md',
+      task_prompt: '.memory/ve/prompts/2026-12-08_2104_draft.md',
       task_prompt_sha256: SHA,
       lifecycle_state: 'active',
       status: {
@@ -675,7 +675,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: '.memory/report/2026-12-08_2104_demo/01_milestone_a_design.md',
+          report_ref: '.memory/ve/runs/2026-12-08_2104_demo/01_milestone_a_design.md',
         },
       ],
       stage_gates: [
@@ -683,7 +683,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
           stage: 'stage_1_milestone_a',
           passed: true,
           checked_at: '2026-12-08T21:04:00Z',
-          required_artifacts: ['.memory/report/2026-12-08_2104_demo/01_milestone_a_design.md'],
+          required_artifacts: ['.memory/ve/runs/2026-12-08_2104_demo/01_milestone_a_design.md'],
           dual_review_ids: ['dr-m1-r1'],
         },
       ],
@@ -1379,7 +1379,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       run_id: '2026-12-14_1200_schema_tool_whitelist',
       repo_root: '/tmp/demo',
       draft_id: '2026-12-14_1141_schema_tool_whitelist',
-      task_prompt: '.memory/prompt/2026-12-14_1141_schema_tool_whitelist.md',
+      task_prompt: '.memory/ve/prompts/2026-12-14_1141_schema_tool_whitelist.md',
       task_prompt_sha256: SHA,
       lifecycle_state: 'active',
       status: {
@@ -1449,7 +1449,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       run_id: '2026-12-18_1547_rework_batch_schema',
       repo_root: '/tmp/repo',
       draft_id: '2026-12-18_1547_rework_batch_schema',
-      task_prompt: '.memory/prompt/draft.md',
+      task_prompt: '.memory/ve/prompts/draft.md',
       task_prompt_sha256: SHA,
       lifecycle_state: 'active',
       status: {
@@ -1491,7 +1491,7 @@ describe('Runtime JSON/JSONL schema defense (Oracle-1)', () => {
       p1_count: 0,
       p2_count: 0,
       cross_exam_completed: false,
-      report_ref: '.memory/report/2026-12-18_1547_rework_batch_schema/07_post_finalize_rework_r1.md',
+      report_ref: '.memory/ve/runs/2026-12-18_1547_rework_batch_schema/07_post_finalize_rework_r1.md',
       ...overrides,
     })
 

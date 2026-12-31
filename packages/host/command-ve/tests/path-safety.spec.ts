@@ -35,7 +35,7 @@ describe('Four-layer path & symlink safety validator (Oracle 5)', () => {
     expect(validateRelativePath('./src/a.ts')).toMatchObject({ valid: false })
     expect(validateRelativePath('src//a.ts')).toMatchObject({ valid: false })
     expect(validateRelativePath('.git/config')).toMatchObject({ valid: false })
-    expect(validateRelativePath('.memory/prompt/x.md')).toMatchObject({ valid: false })
+    expect(validateRelativePath('.memory/ve/prompts/x.md')).toMatchObject({ valid: false })
 
     expect(validateRelativePath('packages/host/command-ve/src/index.ts', ['packages/host/command-ve/'])).toEqual({
       valid: true,

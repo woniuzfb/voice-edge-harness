@@ -77,7 +77,7 @@ function makeValidManifest(overrides: Record<string, unknown> = {}): Record<stri
     run_id: '2026-12-09_test_run',
     repo_root: '/tmp/repo',
     draft_id: '2026-12-09_draft',
-    task_prompt: '.memory/prompt/2026-12-09_draft.md',
+    task_prompt: '.memory/ve/prompts/2026-12-09_draft.md',
     task_prompt_sha256: 'a'.repeat(64),
     lifecycle_state: 'active',
     status: {
@@ -180,7 +180,7 @@ describe('validation-contract [BUG_REPRO]', () => {
             p1_count: 0,
             p2_count: 0,
             cross_exam_completed: false,
-            report_ref: '.memory/report/r/x.md',
+            report_ref: '.memory/ve/runs/r/x.md',
           },
         ],
         stage_gates: [
@@ -388,8 +388,8 @@ describe('validation-contract [BUG_REPRO]', () => {
     expect(countOccurrences(stageReport, 'stage_1_milestone_a')).toBe(1)
 
     // 2. Cross-issue + cross-file deduplication for manifests with repeated enum & key errors
-    const run1Dir = join(repo, '.memory', 'DEGRADED_REVIEW', 'run-1')
-    const run2Dir = join(repo, '.memory', 'DEGRADED_REVIEW', 'run-2')
+    const run1Dir = join(repo, '.memory', 've', 'runs', 'run-1')
+    const run2Dir = join(repo, '.memory', 've', 'runs', 'run-2')
     await mkdir(run1Dir, { recursive: true })
     await mkdir(run2Dir, { recursive: true })
 
@@ -412,7 +412,7 @@ describe('validation-contract [BUG_REPRO]', () => {
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: '.memory/report/run-1/r.md',
+          report_ref: '.memory/ve/runs/run-1/r.md',
         },
         {
           review_round_id: 'd2',
@@ -429,7 +429,7 @@ describe('validation-contract [BUG_REPRO]', () => {
           p1_count: 0,
           p2_count: 0,
           cross_exam_completed: false,
-          report_ref: '.memory/report/run-1/r.md',
+          report_ref: '.memory/ve/runs/run-1/r.md',
         },
       ],
     })
@@ -462,7 +462,7 @@ describe('validation-contract [BUG_REPRO]', () => {
 
     // Create a draft with multiple Gate 4 missing sections and invalid review schema
     const draft = await createDraft(repo, 'Test draft requirement', { env })
-    const draftDir = join(repo, '.memory', 'foreman', 'drafts', draft.draft_id)
+    const draftDir = join(repo, '.memory', 've', 'drafts', draft.draft_id)
     const minimalContent = '<!-- DRAFT_ONLY -->\n## 一、Team Lead 执行任务契约\nOnly intro text without required sections.\n'
     await writeFile(join(draftDir, draft.current_version_file), minimalContent, 'utf8')
     const statePath = join(draftDir, 'state.json')
@@ -517,7 +517,7 @@ describe('validation-contract [BUG_REPRO]', () => {
     const issues: ArtifactValidationIssue[] = Array.from({ length: 6 }, (_, i) => ({
       kind: 'run_manifest',
       owner: 'impl-lead',
-      file: `.memory/DEGRADED_REVIEW/r${i + 1}/manifest.json`,
+      file: `.memory/ve/runs/r${i + 1}/manifest.json`,
       code: 'schema_invalid',
       message: 'field "phase" invalid. Allowed: milestone_a | stage_3.',
       hint: 'Shared remediation hint for manifest.',
@@ -538,7 +538,7 @@ describe('validation-contract [BUG_REPRO]', () => {
 describe('validation-contract [PRESERVATION]', () => {
   it('preserves ok:true for valid artifacts, Fail-Closed for invalid artifacts, owner partitioning, and strict output.schema keys', async () => {
     const repo = await makeTempDir('ve-preserve-valid-')
-    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', 'run-ok')
+    const runDir = join(repo, '.memory', 've', 'runs', 'run-ok')
     await mkdir(runDir, { recursive: true })
     await writeFile(join(runDir, 'manifest.json'), JSON.stringify(makeValidManifest({ run_id: 'run-ok' }), null, 2), 'utf8')
 
@@ -549,9 +549,9 @@ describe('validation-contract [PRESERVATION]', () => {
 
     // Owner partitioning preserved across foreman / impl-lead / audit-lead
     const mixedIssues: ArtifactValidationIssue[] = [
-      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/roles/foreman/extra.txt', code: 'schema_invalid', message: 'm1' },
-      { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/roles/impl-lead/extra.txt', code: 'schema_invalid', message: 'm2' },
-      { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/roles/audit-lead/extra.txt', code: 'schema_invalid', message: 'm3' },
+      { kind: 'role_lessons', owner: 'foreman', file: '.memory/ve/lessons/roles/foreman/extra.txt', code: 'schema_invalid', message: 'm1' },
+      { kind: 'role_lessons', owner: 'impl-lead', file: '.memory/ve/lessons/roles/impl-lead/extra.txt', code: 'schema_invalid', message: 'm2' },
+      { kind: 'role_lessons', owner: 'audit-lead', file: '.memory/ve/lessons/roles/audit-lead/extra.txt', code: 'schema_invalid', message: 'm3' },
     ]
     expect(partitionArtifactIssuesForRole(mixedIssues, 'foreman').actionable).toHaveLength(1)
     expect(partitionArtifactIssuesForRole(mixedIssues, 'impl-lead').actionable).toHaveLength(1)
@@ -591,7 +591,7 @@ describe('validation-contract [PRESERVATION]', () => {
     const env = { ...process.env, VEH_HOME: vehHome }
 
     // Seed invalid repo artifact
-    const runDir = join(repo, '.memory', 'DEGRADED_REVIEW', 'run-bad')
+    const runDir = join(repo, '.memory', 've', 'runs', 'run-bad')
     await mkdir(runDir, { recursive: true })
     await writeFile(join(runDir, 'manifest.json'), '{"schema_version": 99}', 'utf8')
 

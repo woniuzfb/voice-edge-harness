@@ -20,6 +20,7 @@ import {
   buildImplReworkReminderText,
 } from './review-protocol-ssot.ts'
 import { getVeSessionRoleState } from './session-role.ts'
+import { resolveVePath, VE_ROOT_SEGMENTS, VE_RUNS_DIR_SEGMENTS } from './ve-paths.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -95,8 +96,8 @@ function resolveSessionCwd(ctx: Context, session: { readonly header: unknown }):
 
 /**
  * Walk upward from `startDir` (zero child processes, never falling back to `process.cwd()`)
- * to locate the nearest repository root containing a real non-symlink `.memory/DEGRADED_REVIEW`
- * directory. Stops and returns `undefined` if `.git` is reached without `.memory/DEGRADED_REVIEW`.
+ * to locate the nearest repository root containing a real non-symlink `.memory/ve/runs`
+ * directory. Stops and returns `undefined` if `.git` is reached without `.memory/ve/runs`.
  *
  * @param startDir - Directory path from which upward traversal begins.
  * @returns Resolved repository root path, or `undefined` if none is found.
@@ -108,7 +109,8 @@ export async function resolveMemoryRepoRoot(startDir: string): Promise<string | 
   while (true) {
     if (
       await isRealDirectory(join(current, '.memory'))
-      && await isRealDirectory(join(current, '.memory', 'DEGRADED_REVIEW'))
+      && await isRealDirectory(resolveVePath(current, ...VE_ROOT_SEGMENTS))
+      && await isRealDirectory(resolveVePath(current, ...VE_RUNS_DIR_SEGMENTS))
     ) {
       return current
     }
@@ -124,11 +126,11 @@ export async function resolveMemoryRepoRoot(startDir: string): Promise<string | 
 }
 
 /**
- * Check whether `.memory/DEGRADED_REVIEW/` under `repoRoot` contains a real, non-symlink
+ * Check whether `.memory/ve/runs/` under `repoRoot` contains a real, non-symlink
  * `manifest.json` (`<= 1 MiB`) whose `draft_id === draftId` and `lifecycle_state === 'finalized'`.
  * Fail-Closed: returns `false` on any missing directory, symlink, malformed JSON, or I/O error.
  *
- * @param repoRoot - Repository root directory containing `.memory/DEGRADED_REVIEW`.
+ * @param repoRoot - Repository root directory containing `.memory/ve/runs`.
  * @param draftId - Foreman draft identifier to match against run manifests.
  * @returns `true` if a finalized manifest for `draftId` exists; otherwise `false`.
  */
@@ -136,14 +138,19 @@ export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string)
   const trimmedDraftId = draftId.trim()
   if (trimmedDraftId.length === 0) return false
   const memoryDir = join(repoRoot, '.memory')
-  const degradedDir = join(memoryDir, 'DEGRADED_REVIEW')
-  if (!(await isRealDirectory(memoryDir)) || !(await isRealDirectory(degradedDir))) {
+  const veDir = resolveVePath(repoRoot, ...VE_ROOT_SEGMENTS)
+  const runsDir = resolveVePath(repoRoot, ...VE_RUNS_DIR_SEGMENTS)
+  if (
+    !(await isRealDirectory(memoryDir))
+    || !(await isRealDirectory(veDir))
+    || !(await isRealDirectory(runsDir))
+  ) {
     return false
   }
 
   let entries: Dirent[]
   try {
-    entries = await readdir(degradedDir, { withFileTypes: true })
+    entries = await readdir(runsDir, { withFileTypes: true })
   } catch {
     return false
   }
@@ -162,7 +169,7 @@ export async function hasFinalizedRunForDraft(repoRoot: string, draftId: string)
   dirNames.sort((a, b) => priorityOf(a) - priorityOf(b))
 
   for (const dirName of dirNames) {
-    const manifestPath = join(degradedDir, dirName, 'manifest.json')
+    const manifestPath = join(runsDir, dirName, 'manifest.json')
     try {
       const st = await lstat(manifestPath)
       if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_MANIFEST_BYTES) continue

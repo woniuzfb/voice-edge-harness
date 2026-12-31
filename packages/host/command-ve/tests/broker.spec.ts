@@ -60,7 +60,7 @@ async function snapshotTree(rootDir: string): Promise<Record<string, { mtimeMs: 
 }
 
 async function writePendingProposals(repoRoot: string, items: readonly ProposalRecord[]): Promise<void> {
-  const dir = join(repoRoot, '.memory', 've')
+  const dir = join(repoRoot, '.memory', 've', 'lessons')
   await mkdir(dir, { recursive: true })
   const body = `${items.map(i => JSON.stringify(i)).join('\n')}\n`
   await writeFile(join(dir, 'pending_global_backprop.jsonl'), body, 'utf8')
@@ -72,14 +72,14 @@ async function writeManifest(
   lifecycleState: 'active' | 'finalized',
   lessons: RunManifest['applied_lessons'],
 ): Promise<void> {
-  const dir = join(repoRoot, '.memory', 'DEGRADED_REVIEW', runId)
+  const dir = join(repoRoot, '.memory', 've', 'runs', runId)
   await mkdir(dir, { recursive: true })
   const manifest: RunManifest = {
     schema_version: 2,
     run_id: runId,
     repo_root: repoRoot,
     draft_id: 'draft-1',
-    task_prompt: '.memory/prompt/2026-11-28_0010_demo.md',
+    task_prompt: '.memory/ve/prompts/2026-11-28_0010_demo.md',
     task_prompt_sha256: SAMPLE_HASH,
     lifecycle_state: lifecycleState,
     status: {
@@ -169,7 +169,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     // Case 2: initialized VEH_HOME + draft + proposal -> status preserves exact file list, mtimes, and SHA-256
     await ensureSeeds(getGlobalVeDir(env))
     await createDraft(repo, 'readonly status test', { env })
-    await mkdir(join(repo, '.memory', 'foreman', 'drafts', 'empty-dir'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'drafts', 'empty-dir'), { recursive: true })
     await writePendingProposals(repo, [{
       prop_id: 'PROP-RO',
       run_id: 'run-ro',
@@ -390,7 +390,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
       { namespaced_id: 'global:L-002', ring: '02', origin_sha256: SAMPLE_HASH, outcome: 'EFFECTIVE' },
     ])
     // Directory without manifest.json is skipped cleanly
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', 'empty-run'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', 'empty-run'), { recursive: true })
 
     const first = await aggregateGlobalLessonStats(env)
     expect(first.newlyAggregatedRuns).toBe(2)
@@ -544,7 +544,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
 
     // Create a SUPERSEDED draft in repoB to verify getVeStatus skips terminal drafts
     const d = await createDraft(repoB, 'terminal draft', { env })
-    const statePath = join(repoB, '.memory', 'foreman', 'drafts', d.draft_id, 'state.json')
+    const statePath = join(repoB, '.memory', 've', 'drafts', d.draft_id, 'state.json')
     await writeFile(statePath, JSON.stringify({ ...d, status: 'SUPERSEDED' }, null, 2))
     const statusSnap = await getVeStatus(repoB, env)
     expect(statusSnap.activeDrafts).toEqual([])
@@ -754,7 +754,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     const summary = await reconcileDecisionJournal(env, new Date('2026-11-28T02:00:00Z'))
     expect(summary).toEqual({ reconciled: 2, pending: 2 })
 
-    const updatedQueue = (await readFile(join(repoOnline, '.memory', 've', 'pending_global_backprop.jsonl'), 'utf8'))
+    const updatedQueue = (await readFile(join(repoOnline, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'), 'utf8'))
       .trim()
       .split('\n')
       .map(line => JSON.parse(line) as ProposalRecord)
@@ -863,11 +863,11 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     const ceiling = await makeTempDir('ve-oracle1-defense-')
     const vehHome = join(ceiling, 'veh')
     const repo = join(ceiling, 'repo')
-    await mkdir(join(repo, '.memory', 've'), { recursive: true })
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_active_run'), { recursive: true })
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_bad_json'), { recursive: true })
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_missing_applied'), { recursive: true })
-    await mkdir(join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_valid_run'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'lessons'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', '2026-11-29_active_run'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', '2026-11-29_bad_json'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', '2026-11-29_missing_applied'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'runs', '2026-11-29_valid_run'), { recursive: true })
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       VEH_HOME: vehHome,
@@ -878,25 +878,25 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
 
     // 1. Active manifest without applied_lessons -> zero noise warnings
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_active_run', 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', '2026-11-29_active_run', 'manifest.json'),
       JSON.stringify({ schema_version: 2, run_id: 'run-active', lifecycle_state: 'active' }),
       'utf8',
     )
     // 2. Corrupted JSON manifest -> warning, does not throw
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_bad_json', 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', '2026-11-29_bad_json', 'manifest.json'),
       '{not-json',
       'utf8',
     )
     // 3. Finalized manifest missing applied_lessons -> warning, does NOT throw "manifest.applied_lessons is not iterable"
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_missing_applied', 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', '2026-11-29_missing_applied', 'manifest.json'),
       JSON.stringify({ schema_version: 2, run_id: 'run-missing', lifecycle_state: 'finalized' }),
       'utf8',
     )
     // 4. Valid finalized manifest -> aggregated cleanly
     await writeFile(
-      join(repo, '.memory', 'DEGRADED_REVIEW', '2026-11-29_valid_run', 'manifest.json'),
+      join(repo, '.memory', 've', 'runs', '2026-11-29_valid_run', 'manifest.json'),
       JSON.stringify({
         schema_version: 2,
         run_id: 'run-valid-1',
@@ -929,7 +929,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
       patch: '- good lesson',
       status: 'unreviewed',
     })
-    const queuePath = join(repo, '.memory', 've', 'pending_global_backprop.jsonl')
+    const queuePath = join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl')
     await writeFile(queuePath, `${rawBadPropLine}\n${validPropLine}\n`, 'utf8')
 
     // Review isolates bad manifest & bad proposal into warnings and returns valid proposal
@@ -1014,11 +1014,11 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     expect(await readFile(wsPath, 'utf8')).toBe(badWsRaw)
 
     // getVeStatus Fail-Soft skips corrupted draft state.json (bad JSON and invalid schema) without throwing or writing
-    await mkdir(join(repo, '.memory', 'foreman', 'drafts', 'bad-json-draft'), { recursive: true })
-    await mkdir(join(repo, '.memory', 'foreman', 'drafts', 'bad-schema-draft'), { recursive: true })
-    await writeFile(join(repo, '.memory', 'foreman', 'drafts', 'bad-json-draft', 'state.json'), '{bad', 'utf8')
+    await mkdir(join(repo, '.memory', 've', 'drafts', 'bad-json-draft'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'drafts', 'bad-schema-draft'), { recursive: true })
+    await writeFile(join(repo, '.memory', 've', 'drafts', 'bad-json-draft', 'state.json'), '{bad', 'utf8')
     await writeFile(
-      join(repo, '.memory', 'foreman', 'drafts', 'bad-schema-draft', 'state.json'),
+      join(repo, '.memory', 've', 'drafts', 'bad-schema-draft', 'state.json'),
       JSON.stringify({ schema_version: 99, draft_id: '' }),
       'utf8',
     )
@@ -1226,7 +1226,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     const globalLessons = await readFile(join(getGlobalVeDir(env), '03-lessons.md'), 'utf8')
     expect(globalLessons).toContain('global:L-999')
 
-    const localQueue = await readFile(join(repo, '.memory', 've', 'pending_global_backprop.jsonl'), 'utf8')
+    const localQueue = await readFile(join(repo, '.memory', 've', 'lessons', 'pending_global_backprop.jsonl'), 'utf8')
     const syncedLine = JSON.parse(localQueue.trim()) as ProposalRecord
     expect(syncedLine.status).toBe('merged_global')
     expect(syncedLine.decision_id).toBeTruthy()
@@ -1243,7 +1243,7 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
       readonly basis_status?: DraftState['basis_status']
     },
   ): Promise<void> {
-    const draftDir = join(repoRoot, '.memory', 'foreman', 'drafts', draftId)
+    const draftDir = join(repoRoot, '.memory', 've', 'drafts', draftId)
     await mkdir(draftDir, { recursive: true })
     const revision = overrides.revision ?? 1
     const state: DraftState = {
@@ -1414,15 +1414,15 @@ describe('Host Broker (Oracle 2 & Oracle 3)', () => {
     })
 
     // Corrupted JSON and invalid schema (must Fail-Soft skip without throwing)
-    await mkdir(join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1000_corrupt_json'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'drafts', '2026-12-09_1000_corrupt_json'), { recursive: true })
     await writeFile(
-      join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1000_corrupt_json', 'state.json'),
+      join(repo, '.memory', 've', 'drafts', '2026-12-09_1000_corrupt_json', 'state.json'),
       '{not-valid-json',
       'utf8',
     )
-    await mkdir(join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1001_invalid_schema'), { recursive: true })
+    await mkdir(join(repo, '.memory', 've', 'drafts', '2026-12-09_1001_invalid_schema'), { recursive: true })
     await writeFile(
-      join(repo, '.memory', 'foreman', 'drafts', '2026-12-09_1001_invalid_schema', 'state.json'),
+      join(repo, '.memory', 've', 'drafts', '2026-12-09_1001_invalid_schema', 'state.json'),
       JSON.stringify({ schema_version: 99, draft_id: '' }),
       'utf8',
     )

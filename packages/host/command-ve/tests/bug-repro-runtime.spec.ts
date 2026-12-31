@@ -320,8 +320,8 @@ describe('BUG_REPRO-1: Stateless runtime subagent failure reminder (zero tool gu
 describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & read-only isolation', () => {
   async function writeValidFinalizedRun(repo: string, runId: string) {
     const sha = 'a'.repeat(64)
-    const runDir = join(repo, '.memory/DEGRADED_REVIEW', runId)
-    const reportDir = join(repo, '.memory/report', runId)
+    const runDir = join(repo, '.memory/ve/runs', runId)
+    const reportDir = join(repo, '.memory/ve/runs', runId)
     await mkdir(runDir, { recursive: true })
     await mkdir(reportDir, { recursive: true })
     const substantive = [
@@ -347,7 +347,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
         run_id: runId,
         repo_root: repo,
         draft_id: '2026-12-14_1500_draft',
-        task_prompt: '.memory/prompt/2026-12-14_1500_draft.md',
+        task_prompt: '.memory/ve/prompts/2026-12-14_1500_draft.md',
         task_prompt_sha256: sha,
         lifecycle_state: 'finalized',
         status: {
@@ -384,18 +384,18 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
         applied_lessons: [],
         new_proposal_ids: [],
         stage_gates: [
-          { stage: 'stage_0', passed: true, checked_at: '2026-12-14T15:00:00Z', required_artifacts: [`.memory/report/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
-          { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-14T15:01:00Z', required_artifacts: [`.memory/report/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
+          { stage: 'stage_0', passed: true, checked_at: '2026-12-14T15:00:00Z', required_artifacts: [`.memory/ve/runs/${runId}/00_workflow_patch.md`], dual_review_ids: [] },
+          { stage: 'stage_1_milestone_a', passed: true, checked_at: '2026-12-14T15:01:00Z', required_artifacts: [`.memory/ve/runs/${runId}/01_milestone_a_design.md`], dual_review_ids: ['dr-m1'] },
           { stage: 'stage_2_milestone_b', passed: true, checked_at: '2026-12-14T15:02:00Z', required_artifacts: [], dual_review_ids: [] },
-          { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-14T15:03:00Z', required_artifacts: [`.memory/report/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-1', 'dr-s3-2'] },
-          { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-14T15:04:00Z', required_artifacts: [`.memory/report/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
-          { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-14T15:05:00Z', required_artifacts: [`.memory/report/${runId}/06_finalize.md`], dual_review_ids: [] },
+          { stage: 'stage_3_pre_pass', passed: true, checked_at: '2026-12-14T15:03:00Z', required_artifacts: [`.memory/ve/runs/${runId}/02_team_pre_pass.md`], dual_review_ids: ['dr-s3-1', 'dr-s3-2'] },
+          { stage: 'stage_4_compare', passed: true, checked_at: '2026-12-14T15:04:00Z', required_artifacts: [`.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md`], dual_review_ids: ['dr-s4'] },
+          { stage: 'stage_6_finalize', passed: true, checked_at: '2026-12-14T15:05:00Z', required_artifacts: [`.memory/ve/runs/${runId}/06_finalize.md`], dual_review_ids: [] },
         ],
         dual_reviews: [
-          { review_round_id: 'dr-m1', phase: 'milestone_a', round: 1, reviewer_a: 'ma-a', reviewer_b: 'ma-b', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/report/${runId}/01_milestone_a_design.md` },
-          { review_round_id: 'dr-s3-1', phase: 'stage_3', round: 1, reviewer_a: 's3-a', reviewer_b: 's3-b', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, triggered_code_change: true, initial_p0_count: 0, initial_p1_count: 1, initial_p2_count: 0, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` },
-          { review_round_id: 'dr-s3-2', phase: 'stage_3', round: 2, reviewer_a: 's3-c', reviewer_b: 's3-d', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, triggered_code_change: false, initial_p0_count: 0, initial_p1_count: 0, initial_p2_count: 0, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/report/${runId}/02_team_pre_pass.md` },
-          { review_round_id: 'dr-s4', phase: 'stage_4_compare', round: 1, reviewer_a: 's4-a', reviewer_b: 's4-b', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/report/${runId}/04_compare_team_vs_degraded.md` },
+          { review_round_id: 'dr-m1', phase: 'milestone_a', round: 1, reviewer_a: 'ma-a', reviewer_b: 'ma-b', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/ve/runs/${runId}/01_milestone_a_design.md` },
+          { review_round_id: 'dr-s3-1', phase: 'stage_3', round: 1, reviewer_a: 's3-a', reviewer_b: 's3-b', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, triggered_code_change: true, initial_p0_count: 0, initial_p1_count: 1, initial_p2_count: 0, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md` },
+          { review_round_id: 'dr-s3-2', phase: 'stage_3', round: 2, reviewer_a: 's3-c', reviewer_b: 's3-d', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, triggered_code_change: false, initial_p0_count: 0, initial_p1_count: 0, initial_p2_count: 0, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/ve/runs/${runId}/02_team_pre_pass.md` },
+          { review_round_id: 'dr-s4', phase: 'stage_4_compare', round: 1, reviewer_a: 's4-a', reviewer_b: 's4-b', focus_a: 'arch', focus_b: 'security', mode: 'swapped_focus', swapped_focus_completed: true, small_scope_exemption: null, p0_count: 0, p1_count: 0, p2_count: 0, cross_exam_completed: true, report_ref: `.memory/ve/runs/${runId}/04_compare_team_vs_degraded.md` },
         ],
       }, null, 2),
       'utf8',
@@ -409,7 +409,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
 
     const roles = ['foreman', 'audit-lead', 'impl-lead'] as const
     for (const role of roles) {
-      const dir = join(repo, '.memory/ve/roles', role)
+      const dir = join(repo, '.memory/ve/lessons/roles', role)
       await mkdir(dir, { recursive: true })
       await writeFile(
         join(dir, 'lessons.md'),
@@ -440,7 +440,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
     expect(preCheck.issues).toEqual([])
     expect(preCheck.ok).toBe(true)
     for (const role of roles) {
-      const text = await readFile(join(repo, '.memory/ve/roles', role, 'lessons.md'), 'utf8')
+      const text = await readFile(join(repo, '.memory/ve/lessons/roles', role, 'lessons.md'), 'utf8')
       expect(text).toContain(`[同行同意: peer-${role} @ 2026-12-14]`)
     }
 
@@ -453,7 +453,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
     expect(rendered[0]?.text).toContain('Layer 2 role lessons auto-promoted (3):')
 
     for (const role of roles) {
-      const text = await readFile(join(repo, '.memory/ve/roles', role, 'lessons.md'), 'utf8')
+      const text = await readFile(join(repo, '.memory/ve/lessons/roles', role, 'lessons.md'), 'utf8')
       expect(text).toContain(`[同行判定通过: peer-${role} @ 2026-12-14]`)
       expect(text).not.toContain('[同行同意:')
       expect(text).toContain('[待同行判定]')
@@ -462,7 +462,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
 
   it('does NOT promote when ve_check_artifacts stage_6_finalize fails (ok === false) and warns on unsafe history target without flipping ok', async () => {
     const repo = await makeTempDir('ve-stage6-fail-')
-    const roleDir = join(repo, '.memory/ve/roles/impl-lead')
+    const roleDir = join(repo, '.memory/ve/lessons/roles/impl-lead')
     await mkdir(roleDir, { recursive: true })
     const lessonsPath = join(roleDir, 'lessons.md')
     await writeFile(
@@ -488,11 +488,11 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
     expect(unchanged).toContain('[同行同意: peer-b @ 2026-12-14]')
     expect(unchanged).not.toContain('[同行判定通过:')
 
-    // Passing stage_6_finalize with unsafe symlink .memory/ve/history appends warning while keeping ok === true
+    // Passing stage_6_finalize with unsafe symlink .memory/ve/lessons/history appends warning while keeping ok === true
     const repo2 = await makeTempDir('ve-stage6-unsafe-warn-')
     const runId2 = '2026-12-14_1500_stage6_unsafe'
     await writeValidFinalizedRun(repo2, runId2)
-    const roleDir2 = join(repo2, '.memory/ve/roles/foreman')
+    const roleDir2 = join(repo2, '.memory/ve/lessons/roles/foreman')
     await mkdir(roleDir2, { recursive: true })
     await writeFile(
       join(roleDir2, 'lessons.md'),
@@ -506,7 +506,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
     )
     const outsideTarget = join(repo2, 'outside-history-dir')
     await mkdir(outsideTarget, { recursive: true })
-    await symlink(outsideTarget, join(repo2, '.memory/ve/history'))
+    await symlink(outsideTarget, join(repo2, '.memory/ve/lessons/history'))
 
     const warnRes = await tool.execute({ cwd: repo2, run_id: runId2, stage: 'stage_6_finalize' })
     expect(warnRes.ok).toBe(true)
@@ -518,7 +518,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
     const repo = await makeTempDir('ve-stage6-stale-note-')
     const runId = '2026-12-14_1600_stage6_stale'
     await writeValidFinalizedRun(repo, runId)
-    const roleDir = join(repo, '.memory/ve/roles/foreman')
+    const roleDir = join(repo, '.memory/ve/lessons/roles/foreman')
     await mkdir(roleDir, { recursive: true })
     await writeFile(
       join(roleDir, 'lessons.md'),
@@ -542,7 +542,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
     expect(passRes.ok).toBe(true)
 
     // 2. Corrupt the same run's manifest so repoRoot/runId/stage/checkedCount match while ok flips to false.
-    await writeFile(join(repo, '.memory/DEGRADED_REVIEW', runId, 'manifest.json'), '{invalid-json', 'utf8')
+    await writeFile(join(repo, '.memory/ve/runs', runId, 'manifest.json'), '{invalid-json', 'utf8')
     const failRes = await tool.execute({ cwd: repo, run_id: runId, stage: 'stage_6_finalize' })
     expect(failRes.ok).toBe(false)
 
@@ -562,7 +562,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
     await writeValidFinalizedRun(repoA, runIdA)
     await writeValidFinalizedRun(repoB, runIdB)
 
-    const roleDirA = join(repoA, '.memory/ve/roles/impl-lead')
+    const roleDirA = join(repoA, '.memory/ve/lessons/roles/impl-lead')
     await mkdir(roleDirA, { recursive: true })
     await writeFile(
       join(roleDirA, 'lessons.md'),
@@ -575,7 +575,7 @@ describe('BUG_REPRO-2: ve_check_artifacts(stage_6_finalize) auto-promotion & rea
       'utf8',
     )
 
-    const roleDirB = join(repoB, '.memory/ve/roles/audit-lead')
+    const roleDirB = join(repoB, '.memory/ve/lessons/roles/audit-lead')
     await mkdir(roleDirB, { recursive: true })
     await writeFile(
       join(roleDirB, 'lessons.md'),
